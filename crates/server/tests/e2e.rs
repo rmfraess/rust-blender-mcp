@@ -2684,6 +2684,46 @@ fn mesh_edit_subelement_ops_and_verified_export() {
         json!({"action": "delete", "objects": ["E2E_Normals"]}),
     );
 
+    // Decimate rebuilds the mesh: without preserve_normals the reply says the
+    // custom normals were not kept, with it they are carried over.
+    let custom_sphere = json!({"code": "import bpy\nbpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=16, location=(5, 0, 0))\no = bpy.context.object\no.name = 'E2E_Normals'\nme = o.data\nfor p in me.polygons: p.use_smooth = True\nme.normals_split_custom_set([(0, 0, 1)] * len(me.loops))"});
+    let up = json!({"code": "me = D.objects['E2E_Normals'].data\n(me.has_custom_normals, sum(n.vector.z > 0.99 for n in me.corner_normals) == len(me.loops), len(D.objects), len(D.meshes))",
+                    "read_only": true});
+    let counts = json!({"code": "(len(D.objects), len(D.meshes))", "read_only": true});
+    for preserve in [false, true] {
+        mcp.ok("exec", custom_sphere.clone());
+        let before = mcp.ok("exec", counts.clone()).text;
+        let decimated = mcp.ok(
+            "mesh_edit",
+            json!({"objects": ["E2E_Normals"], "op": "decimate", "ratio": 0.5, "preserve_normals": preserve}),
+        );
+        let normals = mcp.ok("exec", up.clone()).text;
+        if preserve {
+            assert_eq!(
+                decimated.data["objects"][0]["custom_normals_preserved"], true,
+                "{}",
+                decimated.text
+            );
+            assert!(normals.contains("(True, True,"), "{normals}");
+            assert_eq!(
+                mcp.ok("exec", counts.clone()).text,
+                before,
+                "copy left behind"
+            );
+        } else {
+            assert!(
+                decimated.text.contains("custom normals were not kept"),
+                "{}",
+                decimated.text
+            );
+            assert!(normals.contains("(True, False,"), "{normals}");
+        }
+        mcp.ok(
+            "object",
+            json!({"action": "delete", "objects": ["E2E_Normals"]}),
+        );
+    }
+
     // A boolean that stays a live modifier, with the cutter kept.
     mcp.ok(
         "object",
@@ -6355,6 +6395,44 @@ tuple(round(c, 4) for c in m.node_tree.nodes['Principled BSDF'].inputs['Base Col
         o.text.contains("viewport colour") && o.text.contains("Material"),
         "{}",
         o.text
+    );
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn check_game_collapsed_uvs_on_plain_colour_material() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    // The startup cube's material is a plain Principled BSDF.
+    mcp.ok(
+        "exec",
+        json!({"code": "for l in D.objects['Cube'].data.uv_layers.active.data: l.uv = (0.5, 0.5)"}),
+    );
+    let check = json!({"action": "check", "objects": ["Cube"], "profile": "game"});
+    let plain = mcp.ok("measure", check.clone());
+    assert!(
+        plain
+            .text
+            .contains("6 faces have no area in UV space (no material here")
+            && plain.text.contains("0 warning(s)"),
+        "{}",
+        plain.text
+    );
+
+    // Once the material samples an image, collapsed UVs are a warning again.
+    mcp.ok(
+        "exec",
+        json!({"code": "t = D.objects['Cube'].material_slots[0].material.node_tree\nn = t.nodes.new('ShaderNodeTexImage')\nn.image = D.images.new('E2E_Tex', 8, 8)\nt.links.new(n.outputs[0], t.nodes['Principled BSDF'].inputs['Base Color'])"}),
+    );
+    let textured = mcp.ok("measure", check);
+    assert!(
+        textured
+            .text
+            .contains("WARN  6 faces have no area in UV space")
+            && textured.text.contains("1 warning(s)"),
+        "{}",
+        textured.text
     );
     mcp.ok("session", json!({"action": "close"}));
 }

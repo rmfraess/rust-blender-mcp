@@ -12,7 +12,7 @@ use crate::rna::assign;
 use crate::{kwargs, lookup};
 use bmcp_proto::{MeshEditArgs, MeshEditOp, Reply};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PySet};
 use serde_json::{Value, json};
 use std::ffi::CStr;
 
@@ -303,9 +303,26 @@ def extrude(bm, faces, distance, delta, individual):
 "#;
 
 /// Defines capture(me) and restore(me): custom split normals parked in a
-/// corner attribute that bmesh carries through topology edits.
+/// corner attribute that bmesh carries through topology edits. For edits that
+/// rebuild the mesh (decimate), source(o) keeps an unmodified copy to transfer
+/// them back from, and drop(k) removes it.
 const NORMALS: &CStr = cr#"
+import bpy
+
 NAME = "_bmcp_normals"
+
+def source(o):
+    k = o.copy()
+    k.data = o.data.copy()
+    k.modifiers.clear()
+    bpy.context.scene.collection.objects.link(k)
+    return k
+
+def drop(k):
+    me = k.data
+    bpy.data.objects.remove(k)
+    if me.users == 0:
+        bpy.data.meshes.remove(me)
 
 def capture(me):
     buf = [0.0] * (3 * len(me.loops))
@@ -325,6 +342,29 @@ def restore(me):
     me.normals_split_custom_set([buf[i:i + 3] for i in range(0, len(buf), 3)])
     return bool(me.has_custom_normals)
 "#;
+
+/// Copies custom normals from `source` onto `o` by nearest face corner.
+fn transfer_normals(py: Python<'_>, o: &Obj<'_>, source: &Obj<'_>) -> Result<(), OpErr> {
+    const NAME: &str = "_bmcp_normals";
+    let mods = o.g("modifiers")?;
+    let m = mods.call_method1("new", (NAME, "DATA_TRANSFER"))?;
+    m.setattr("object", source)?;
+    m.setattr("use_object_transform", false)?;
+    m.setattr("use_loop_data", true)?;
+    m.setattr("data_types_loops", PySet::new(py, ["CUSTOM_NORMAL"])?)?;
+    m.setattr("loop_mapping", "POLYINTERP_NEAREST")?;
+    let last = mods.len()? - 1;
+    if last > 0 {
+        mods.call_method1("move", (last, 0))?;
+    }
+    apply_one(py, o, NAME)?;
+    let left = mods.call_method1("get", (NAME,))?;
+    if !left.is_none() {
+        mods.call_method1("remove", (left,))?;
+        return Err(invalid("could not carry the custom normals over"));
+    }
+    Ok(())
+}
 
 fn normals_call<'py>(py: Python<'py>, func: &str, mesh: &Obj<'py>) -> Result<Obj<'py>, OpErr> {
     let scope = PyDict::new(py);
@@ -360,7 +400,7 @@ fn keeps_normals(op: MeshEditOp) -> bool {
     use MeshEditOp::*;
     matches!(
         op,
-        Triangulate | Dissolve | Quads | Merge | Degenerate | ShadeSmooth | ShadeAuto
+        Triangulate | Dissolve | Quads | Merge | Degenerate | ShadeSmooth | ShadeAuto | Decimate
     )
 }
 
@@ -524,6 +564,9 @@ struct Done {
     modifier: Option<String>,
     /// Elements changed, for ops that do not change counts.
     changed: Option<usize>,
+    /// The mesh had custom normals that the edit rebuilt without being asked
+    /// to keep them.
+    normals_changed: bool,
 }
 
 fn one(
@@ -534,15 +577,39 @@ fn one(
 ) -> Result<Done, OpErr> {
     let mesh = o.g("data")?;
     let pick = resolve_pick(a, o)?;
-    let had_normals = a.preserve_normals && mesh.b("has_custom_normals")?;
+    let custom = mesh.b("has_custom_normals")?;
+    let had_normals = a.preserve_normals && custom;
+    // Decimate rebuilds the mesh, so corners cannot be matched by index.
+    let rebuilt = a.op == MeshEditOp::Decimate;
+    let mut source = None;
     if had_normals {
-        normals_call(py, "capture", &mesh)?;
+        if rebuilt {
+            source = Some(normals_call(py, "source", o)?);
+        } else {
+            normals_call(py, "capture", &mesh)?;
+        }
     }
     let mut done = Done::default();
-    edit(py, a, o, cutter, pick.as_ref(), &mut done)?;
+    let mut edited = edit(py, a, o, cutter, pick.as_ref(), &mut done);
+    if let Some(k) = source {
+        if edited.is_ok() {
+            edited = transfer_normals(py, o, &k);
+        }
+        normals_call(py, "drop", &k)?;
+    }
+    edited?;
     if a.preserve_normals {
         let mesh = o.g("data")?;
-        done.normals = Some(had_normals && normals_call(py, "restore", &mesh)?.is_truthy()?);
+        done.normals = Some(
+            had_normals
+                && if rebuilt {
+                    mesh.b("has_custom_normals")?
+                } else {
+                    normals_call(py, "restore", &mesh)?.is_truthy()?
+                },
+        );
+    } else {
+        done.normals_changed = rebuilt && custom;
     }
     Ok(done)
 }
@@ -915,7 +982,7 @@ fn check_args(a: &MeshEditArgs) -> Result<(), OpErr> {
     }
     if a.preserve_normals && !keeps_normals(a.op) {
         return Err(invalid(format!(
-            "preserve_normals does not work with {:?}; it works with triangulate, dissolve, quads, merge, degenerate, shade_smooth and shade_auto",
+            "preserve_normals does not work with {:?}; it works with triangulate, dissolve, quads, merge, degenerate, decimate, shade_smooth and shade_auto",
             a.op
         )));
     }
@@ -1001,6 +1068,9 @@ pub fn run(py: Python<'_>, a: &MeshEditArgs) -> OpResult {
         match done.normals {
             Some(true) => line.push_str("; custom normals preserved"),
             Some(false) => line.push_str("; no custom normals to preserve"),
+            None if done.normals_changed => line.push_str(
+                "; custom normals were not kept (preserve_normals=true carries them over)",
+            ),
             None => {}
         }
         let mut evaluated = Value::Null;

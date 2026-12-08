@@ -244,6 +244,22 @@ fn audit_scene(py: Python<'_>, a: &CheckArgs) -> OpResult {
     Ok(Reply::text(out))
 }
 
+/// Whether a material's node tree (or a node group in it) has an image
+/// texture node with an image.
+fn samples_image(tree_owner: &Obj<'_>, depth: usize) -> bool {
+    let Ok(Some(tree)) = tree_owner.opt("node_tree") else {
+        return false;
+    };
+    let Ok(nodes) = tree.g("nodes").and_then(|n| n.each()) else {
+        return false;
+    };
+    nodes.iter().any(|n| match n.string("type").as_deref() {
+        Ok("TEX_IMAGE") => n.opt("image").is_ok_and(|i| i.is_some()),
+        Ok("GROUP") => depth < 8 && samples_image(n, depth + 1),
+        _ => false,
+    })
+}
+
 pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
     if a.profile == CheckProfile::Scene {
         return audit_scene(py, a);
@@ -271,12 +287,16 @@ pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
     for object in &objects {
         let borrowed = Borrowed::get(py, object, evaluated)?;
         let data = read(&borrowed.mesh, true);
-        let slots: Vec<bool> = borrowed
+        let materials: Vec<Obj<'_>> = borrowed
             .mesh
             .g("materials")
             .and_then(|m| m.each())
-            .map(|v| v.iter().map(|m| m.is_none()).collect())
             .unwrap_or_default();
+        let slots: Vec<bool> = materials.iter().map(|m| m.is_none()).collect();
+        // Plain-colour materials do not read UVs, so collapsed UVs there are
+        // often on purpose.
+        let untextured = materials.iter().any(|m| !m.is_none())
+            && !materials.iter().any(|m| samples_image(m, 0));
         borrowed.done();
         let s = analyze(&data?);
         total_tris += s.tris;
@@ -344,7 +364,12 @@ pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
             match &s.uv {
                 None => warn.push("no UV map".into()),
                 Some(uv) => {
-                    if uv.collapsed_faces > 0 {
+                    if uv.collapsed_faces > 0 && untextured {
+                        info.push(format!(
+                            "{} faces have no area in UV space (no material here samples an image texture)",
+                            uv.collapsed_faces
+                        ));
+                    } else if uv.collapsed_faces > 0 {
                         warn.push(format!(
                             "{} faces have no area in UV space",
                             uv.collapsed_faces

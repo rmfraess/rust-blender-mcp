@@ -1505,8 +1505,8 @@ pub struct MeshEditArgs {
     /// assign (must exist).
     #[serde(default)]
     pub material: Option<String>,
-    /// For triangulate, dissolve, quads and shade_auto: keep the mesh's
-    /// custom split normals as they were.
+    /// For triangulate, dissolve, quads, decimate and shade_auto: keep the
+    /// mesh's custom split normals as they were.
     #[serde(default)]
     pub preserve_normals: bool,
     /// For boolean: add the modifier without applying it (the cutter is kept,
