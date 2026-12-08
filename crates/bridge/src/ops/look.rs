@@ -11,6 +11,8 @@ use crate::px::{Obj, Px, Saved, bpy, num};
 use crate::{ctx, kwargs, lookup, runtime};
 use bmcp_proto::{Blob, LookArgs, LookView, Reply, Shading};
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
+use std::ffi::CStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) type V3 = [f64; 3];
@@ -379,7 +381,8 @@ fn srgb_to_linear(c: f64) -> f64 {
 
 /// Every material on a rendered object gets a distinct flat colour for the
 /// capture (Workbench draws the viewport display colour). Returns the legend.
-fn material_ids<'py>(scene: &Obj<'py>, saved: &mut Saved<'py>) -> PyResult<Vec<serde_json::Value>> {
+/// Materials on the objects a render shows, each once.
+fn shown_materials<'py>(scene: &Obj<'py>) -> PyResult<Vec<(String, Obj<'py>)>> {
     let mut mats: Vec<(String, Obj<'py>)> = Vec::new();
     for o in scene.g("objects")?.each()? {
         if o.b("hide_render").unwrap_or(false) {
@@ -397,6 +400,62 @@ fn material_ids<'py>(scene: &Obj<'py>, saved: &mut Saved<'py>) -> PyResult<Vec<s
             }
         }
     }
+    Ok(mats)
+}
+
+const BASE_COLOR: &CStr = cr#"
+def base_color(m):
+    if not getattr(m, "use_nodes", True) or m.node_tree is None:
+        return None
+    nodes = m.node_tree.nodes
+    p = None
+    for n in nodes:
+        if n.type == "OUTPUT_MATERIAL" and n.is_active_output:
+            s = n.inputs["Surface"]
+            if s.is_linked and s.links[0].from_node.type == "BSDF_PRINCIPLED":
+                p = s.links[0].from_node
+            break
+    if p is None:
+        p = next((n for n in nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if p is None:
+        return None
+    s = p.inputs["Base Color"]
+    if s.is_linked:
+        return s.links[0].from_node.type
+    return tuple(s.default_value)
+"#;
+
+/// Workbench colours a material by its viewport colour, which stays grey
+/// when only the node tree's Base Color was set. Shows each unlinked
+/// Principled Base Color instead, and names the materials whose colour comes
+/// from other nodes and so cannot be shown.
+fn node_colors<'py>(
+    py: Python<'py>,
+    scene: &Obj<'py>,
+    saved: &mut Saved<'py>,
+    textures: bool,
+) -> PyResult<Vec<String>> {
+    let scope = PyDict::new(py);
+    py.run(BASE_COLOR, Some(&scope), None)?;
+    let Some(base_color) = scope.get_item("base_color")? else {
+        return Ok(Vec::new());
+    };
+    let mut unshown = Vec::new();
+    for (name, m) in shown_materials(scene)? {
+        let c = base_color.call1((&m,))?;
+        if let Ok(from) = c.extract::<String>() {
+            if !(textures && from == "TEX_IMAGE") {
+                unshown.push(name);
+            }
+        } else if !c.is_none() {
+            saved.try_set(&m, "diffuse_color", c);
+        }
+    }
+    Ok(unshown)
+}
+
+fn material_ids<'py>(scene: &Obj<'py>, saved: &mut Saved<'py>) -> PyResult<Vec<serde_json::Value>> {
+    let mut mats = shown_materials(scene)?;
     // Sorted by name, so the same materials always get the same colours.
     mats.sort_by(|a, b| a.0.cmp(&b.0));
     let mut legend = Vec::new();
@@ -692,6 +751,15 @@ fn shoot<'py>(
                         .is_err()
                     {
                         saved.try_set(&shading, "light", "STUDIO");
+                    }
+                }
+                if matches!(other, Shading::Solid | Shading::Material) {
+                    let unshown = node_colors(py, scene, saved, other == Shading::Material)?;
+                    if !unshown.is_empty() {
+                        note.push_str(&format!(
+                            " Shown in their viewport colour (Base Color comes from other nodes): {}.",
+                            unshown.join(", ")
+                        ));
                     }
                 }
                 if other == Shading::MaterialId {

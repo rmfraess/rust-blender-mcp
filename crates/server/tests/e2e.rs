@@ -6297,3 +6297,64 @@ fn instance_argument_routes_a_call_whatever_is_active() {
     mcp.ok("scene", json!({"instance": second}));
     mcp.ok("session", json!({"action": "close"}));
 }
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn look_material_shows_principled_base_color() {
+    use base64::Engine;
+
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    // Set only the node colour, as a script or a node edit does; the
+    // material's viewport colour stays the default grey.
+    let colours = json!({"read_only": true, "code": "\
+m = D.objects['Cube'].material_slots[0].material\n\
+(tuple(round(c, 4) for c in m.diffuse_color), \
+tuple(round(c, 4) for c in m.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value))"});
+    mcp.ok(
+        "exec",
+        json!({"code": "D.objects['Cube'].material_slots[0].material.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = (0.8, 0.05, 0.02, 1)"}),
+    );
+    let before = mcp.ok("exec", colours.clone()).text;
+    assert!(before.contains("(0.8, 0.8, 0.8, 1.0)"), "{before}");
+
+    for shading in ["material", "solid"] {
+        let reply = mcp.request(
+            "tools/call",
+            json!({"name": "look", "arguments": {"view": "camera", "shading": shading, "size": 128}, "_meta": {}}),
+        );
+        let content = reply["result"]["content"].as_array().cloned().unwrap();
+        let image = content.iter().find(|c| c["type"] == "image").unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(image["data"].as_str().unwrap())
+            .unwrap();
+        let img = image::load_from_memory(&bytes).unwrap().to_rgb8();
+        let [r, g, b] = img.get_pixel(img.width() / 2, img.height() / 2).0;
+        assert!(
+            r > 60 && r > 3 * g && r > 3 * b,
+            "{shading}: the cube shows its red Base Color, got {:?}",
+            [r, g, b]
+        );
+    }
+    assert_eq!(
+        mcp.ok("exec", colours).text,
+        before,
+        "look left the viewport colour changed"
+    );
+
+    // A Base Color fed by other nodes cannot be shown, and look says so.
+    mcp.ok(
+        "exec",
+        json!({"code": "t = D.objects['Cube'].material_slots[0].material.node_tree\nn = t.nodes.new('ShaderNodeRGB')\nt.links.new(n.outputs[0], t.nodes['Principled BSDF'].inputs['Base Color'])"}),
+    );
+    let o = mcp.ok(
+        "look",
+        json!({"view": "camera", "shading": "material", "size": 64}),
+    );
+    assert!(
+        o.text.contains("viewport colour") && o.text.contains("Material"),
+        "{}",
+        o.text
+    );
+    mcp.ok("session", json!({"action": "close"}));
+}
