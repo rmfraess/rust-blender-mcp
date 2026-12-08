@@ -96,7 +96,7 @@ pub enum AssetsAction {
     /// type, catalog, tags, description, author.
     InspectFile,
     /// Append (or link) one asset from a .blend (`path`, `name`, `type`)
-    /// into `collection`; instance=true adds a collection as an instance.
+    /// into `collection`; as_instance=true adds a collection as an instance.
     ImportAsset,
 }
 
@@ -158,8 +158,9 @@ pub struct AssetsArgs {
     #[serde(default)]
     pub collection: Option<String>,
     /// For import_asset of a collection: add an instance empty of it.
+    /// Not `instance`: on every tool that is the Blender the call is for.
     #[serde(default)]
-    pub instance: bool,
+    pub as_instance: bool,
 }
 
 fn text_result(text: impl Into<String>) -> CallToolResult {
@@ -799,7 +800,7 @@ impl BlenderServer {
                 id_type: args.id_type.clone(),
                 link: args.link,
                 collection: args.collection.clone(),
-                instance: args.instance,
+                instance: args.as_instance,
             })
         };
         match args.action {

@@ -190,7 +190,7 @@ def import_asset(a):
     out = {"name": item.name, "type": k, "linked": item.library is not None, "reused": reused,
            "collection": target.name}
     if a.get("instance") and k != "collection":
-        raise ValueError("instance=true needs a collection asset; '%s' is a %s" % (name, k))
+        raise ValueError("as_instance=true needs a collection asset; '%s' is a %s" % (name, k))
     if k == "object":
         if item.name not in target.objects:
             target.objects.link(item)

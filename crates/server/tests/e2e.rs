@@ -6722,7 +6722,7 @@ len(c.objects)"}),
     let inst = mcp.ok(
         "assets",
         json!({"action": "import_asset", "path": p("lib/assets.blend"), "name": "AL_Chairs",
-               "instance": true, "collection": "AL_Imported"}),
+               "as_instance": true, "collection": "AL_Imported"}),
     );
     assert_eq!(inst.data["type"], "collection");
     let empty = inst.data["instance"].as_str().unwrap().to_string();
