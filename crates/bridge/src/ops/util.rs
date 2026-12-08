@@ -219,3 +219,43 @@ pub fn real_users(data: &Obj<'_>) -> PyResult<i64> {
 pub fn rad(v: f64) -> f64 {
     v.to_radians()
 }
+
+/// Runs `func` of an embedded Python helper module with JSON arguments and
+/// returns its result as JSON. The helper raises ValueError for bad
+/// arguments, which becomes an Invalid failure with its message; anything
+/// else stays a Python error (a cancel stays a cancel).
+pub fn py_helper(
+    py: Python<'_>,
+    module: &std::ffi::CStr,
+    func: &str,
+    args: &serde_json::Value,
+) -> Result<serde_json::Value, OpErr> {
+    let scope = pyo3::types::PyDict::new(py);
+    py.run(module, Some(&scope), None)?;
+    let f = scope
+        .get_item(func)?
+        .ok_or_else(|| invalid(format!("bridge bug: helper '{func}' is missing")))?;
+    let out = f.call1((crate::px::json_to_py(py, args)?,)).map_err(|e| {
+        if e.is_instance_of::<pyo3::exceptions::PyValueError>(py) {
+            invalid(e.value(py).str().map(|s| s.to_string()).unwrap_or_default())
+        } else {
+            OpErr::Py(e)
+        }
+    })?;
+    let text: String = py
+        .import("json")?
+        .call_method1("dumps", (out,))?
+        .extract()?;
+    serde_json::from_str(&text).map_err(|e| invalid(format!("bridge bug: helper '{func}': {e}")))
+}
+
+/// An embedded Python source as the C string `py.run` takes.
+#[macro_export]
+macro_rules! py_source {
+    ($file:literal) => {
+        match std::ffi::CStr::from_bytes_with_nul(concat!(include_str!($file), "\0").as_bytes()) {
+            Ok(c) => c,
+            Err(_) => panic!("embedded Python must not contain NUL bytes"),
+        }
+    };
+}

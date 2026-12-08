@@ -76,11 +76,7 @@ fn set(py: Python<'_>, a: &MaterialArgs) -> OpResult {
                 "unknown texture channel '{channel}' (base_color, roughness, metallic, normal, emission, alpha)"
             )));
         }
-        if !value.is_string() {
-            return Err(invalid(format!(
-                "textures.{channel} must be an image file path or image name"
-            )));
-        }
+        texture_source(channel, value)?;
     }
     let existed = !data.g("materials")?.call_method1("get", (name,))?.is_none();
     let (tree, label) = nodes::resolve(py, &format!("material:{name}"), true, "ShaderNodeTree")?;
@@ -208,12 +204,23 @@ fn set(py: Python<'_>, a: &MaterialArgs) -> OpResult {
         links.push(json!(["Texture Coordinate", "UV", "Mapping", "Vector"]));
     }
     for (channel, id, input, is_data) in CHANNELS {
-        let Some(image) = a.textures.get(*channel) else {
+        let Some(value) = a.textures.get(*channel) else {
             continue;
         };
+        let (image, part) = texture_source(channel, value)?;
         node_list.push(json!({"id": id, "type": "ShaderNodeTexImage", "props": {"image": image}}));
         links.push(json!(["Mapping", "Vector", id, "Vector"]));
-        if *channel == "normal" {
+        if let Some(part) = part {
+            // One channel of a packed image (e.g. roughness in green).
+            if part == "Alpha" {
+                links.push(json!([id, "Alpha", bsdf, input]));
+            } else {
+                let split = format!("{id} Channels");
+                node_list.push(json!({"id": split, "type": "ShaderNodeSeparateColor"}));
+                links.push(json!([id, "Color", split, "Color"]));
+                links.push(json!([split, part, bsdf, input]));
+            }
+        } else if *channel == "normal" {
             node_list.push(json!({"id": "Normal Map", "type": "ShaderNodeNormalMap"}));
             links.push(json!([id, "Color", "Normal Map", "Color"]));
             links.push(json!(["Normal Map", "Normal", bsdf, "Normal"]));
@@ -303,6 +310,43 @@ fn set(py: Python<'_>, a: &MaterialArgs) -> OpResult {
         data: Some(Value::Object(out)),
         blobs: Vec::new(),
     })
+}
+
+/// The image of a textures entry and, for {"image", "channel"}, the
+/// output that carries that channel (Red, Green, Blue or Alpha).
+fn texture_source<'a>(
+    channel: &str,
+    value: &'a Value,
+) -> Result<(&'a str, Option<&'static str>), crate::error::OpErr> {
+    let shape = || {
+        invalid(format!(
+            "textures.{channel} must be an image file path or image name, or {{\"image\": ..., \"channel\": \"r\"|\"g\"|\"b\"|\"a\"}}"
+        ))
+    };
+    match value {
+        Value::String(s) => Ok((s.as_str(), None)),
+        Value::Object(o) => {
+            let image = o.get("image").and_then(Value::as_str).ok_or_else(shape)?;
+            let part = match o.get("channel").and_then(Value::as_str) {
+                None => None,
+                Some(c) => Some(match c.trim().to_ascii_lowercase().as_str() {
+                    "r" | "red" => "Red",
+                    "g" | "green" => "Green",
+                    "b" | "blue" => "Blue",
+                    "a" | "alpha" => "Alpha",
+                    "rgb" | "color" | "colour" => return Ok((image, None)),
+                    _ => return Err(shape()),
+                }),
+            };
+            if part.is_some() && channel == "normal" {
+                return Err(invalid(
+                    "textures.normal needs the whole RGB image, not one of its channels",
+                ));
+            }
+            Ok((image, part))
+        }
+        _ => Err(shape()),
+    }
 }
 
 /// Principled input names and the texture channel that drives each.
@@ -1064,6 +1108,9 @@ pub fn run(py: Python<'_>, a: &MaterialArgs) -> OpResult {
         MaterialAction::Manifest => material_inv::manifest(py, a),
         MaterialAction::Replace => replace(py, a),
         MaterialAction::Textures => textures(py, a),
+        MaterialAction::TextureSet => Err(invalid(
+            "texture_set runs in the MCP server on image files; call the material tool itself, not through a batch",
+        )),
         MaterialAction::Assign => {
             let name = a
                 .name

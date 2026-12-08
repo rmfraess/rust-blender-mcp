@@ -1238,6 +1238,7 @@ pub fn file(py: Python<'_>, a: &FileArgs) -> OpResult {
         FileAction::Import => import(py, &a.to_import()),
         FileAction::Diff => crate::ops::filediff::run(py, a),
         FileAction::Dedupe => crate::ops::dedupe::run(py, a),
+        FileAction::Merge => super::merge::merge(py, a),
     }
 }
 

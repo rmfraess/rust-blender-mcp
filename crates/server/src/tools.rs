@@ -8,9 +8,9 @@ use crate::sessions::{Sessions, discover, routed, routed_pid};
 use base64::Engine;
 use bmcp_proto::{
     AnimateArgs, AssetArgs, BakeArgs, BatchArgs, ExecArgs, FailKind, FileAction, FileArgs,
-    InspectArgs, LookArgs, MaterialArgs, MeasureArgs, MeshEditArgs, ModifierArgs, NodesArgs,
-    ObjectArgs, Op, RenderAction, RenderArgs, Reply, SceneArgs, SetArgs, StageArgs, UndoArgs,
-    UvArgs,
+    InspectArgs, LibraryAction, LibraryArgs, LookArgs, MaterialAction, MaterialArgs, MeasureArgs,
+    MeshEditArgs, ModifierArgs, NodesArgs, ObjectArgs, Op, RenderAction, RenderArgs, Reply,
+    SceneArgs, SetArgs, StageArgs, UndoArgs, UvArgs,
 };
 use rmcp::handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::Parameters};
 use rmcp::model::{
@@ -78,12 +78,26 @@ pub struct SessionArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum AssetsAction {
     /// Find assets by words in their name, categories and tags.
     Search,
     /// Download an asset and bring it into the scene.
     Import,
+    /// Mark `targets` as assets of the open file with catalog, tags,
+    /// description and author, and render their previews.
+    Mark,
+    /// Clear the asset mark of `targets`.
+    Unmark,
+    /// List the catalogs of the library holding the open file (or `path`);
+    /// with catalog, create that catalog first.
+    Catalogs,
+    /// List the assets of a .blend (`path`) without opening it: name,
+    /// type, catalog, tags, description, author.
+    InspectFile,
+    /// Append (or link) one asset from a .blend (`path`, `name`, `type`)
+    /// into `collection`; instance=true adds a collection as an instance.
+    ImportAsset,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -107,6 +121,45 @@ pub struct AssetsArgs {
     /// For search: maximum results (default 20).
     #[serde(default)]
     pub limit: Option<usize>,
+    /// For mark and unmark: "kind:Name" (object, collection, material,
+    /// node_group, world, action); Name may be a glob.
+    #[serde(default)]
+    pub targets: Vec<String>,
+    /// For mark and catalogs: catalog path such as "Furniture/Chairs",
+    /// created in blender_assets.cats.txt when missing.
+    #[serde(default)]
+    pub catalog: Option<String>,
+    /// For mark: tags added to each asset.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// For mark.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// For mark.
+    #[serde(default)]
+    pub author: Option<String>,
+    /// For mark: render previews (default true).
+    #[serde(default)]
+    pub preview: Option<bool>,
+    /// For catalogs, inspect_file and import_asset: the .blend file.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// For import_asset: the asset's name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// For inspect_file and import_asset: object, collection, material,
+    /// node_group, world or action.
+    #[serde(default, rename = "type")]
+    pub id_type: Option<String>,
+    /// For import_asset: link instead of append.
+    #[serde(default)]
+    pub link: bool,
+    /// For import_asset: collection that receives it (created if missing).
+    #[serde(default)]
+    pub collection: Option<String>,
+    /// For import_asset of a collection: add an instance empty of it.
+    #[serde(default)]
+    pub instance: bool,
 }
 
 fn text_result(text: impl Into<String>) -> CallToolResult {
@@ -315,6 +368,72 @@ impl BlenderServer {
         Ok(result)
     }
 
+    /// material action=texture_set: the image work runs here; only assign
+    /// reaches Blender, as a material set with the written file.
+    async fn texture_set(&self, args: MaterialArgs) -> Result<CallToolResult, McpError> {
+        if self.sessions.cfg.read_only {
+            return Ok(error_result("Denied: the server is in read-only mode."));
+        }
+        if !args.assign.is_empty() {
+            if args.name.is_none() {
+                return Ok(error_result(
+                    "texture_set assign needs name: the material that receives the image",
+                ));
+            }
+            if self.sessions.cfg.remote.is_some() {
+                return Ok(error_result(
+                    "texture_set writes files on this machine, which a --connect Blender cannot read; run it without assign and copy the file over",
+                ));
+            }
+        }
+        let work = args.clone();
+        let done = tokio::task::spawn_blocking(move || crate::texsets::run(&work))
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let (mut text, mut data) = match done {
+            Ok(v) => v,
+            Err(e) => return Ok(error_result(format!("{e:#}"))),
+        };
+        if !args.assign.is_empty() {
+            let path = data["output"]["path"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let textures = match crate::texsets::assign_textures(&args.assign, &path) {
+                Ok(t) => t,
+                Err(e) => {
+                    return Ok(error_result(format!(
+                        "{e:#}\n(the image was written: {text})"
+                    )));
+                }
+            };
+            let set = MaterialArgs {
+                action: MaterialAction::Set,
+                name: args.name.clone(),
+                textures,
+                objects: args.objects.clone(),
+                slot: args.slot,
+                ..Default::default()
+            };
+            match self.call(Op::Material(set)).await {
+                Ok(reply) => {
+                    text.push('\n');
+                    text.push_str(&reply.text);
+                    data["assigned"] = reply.data.unwrap_or(Value::Null);
+                }
+                Err(mut e) => {
+                    e.content.push(ContentBlock::text(format!(
+                        "The image was written but not assigned: {text}"
+                    )));
+                    return Ok(e);
+                }
+            }
+        }
+        let mut res = text_result(text);
+        res.structured_content = Some(data);
+        Ok(res)
+    }
+
     async fn run(&self, op: Op) -> Result<CallToolResult, McpError> {
         Ok(match self.call(op).await {
             Ok(reply) => reply_to_result(reply),
@@ -368,7 +487,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Final render with the scene's engine (or an override): blocking still or animation (action=run, default), or a background worker from a checkpoint (start, then status, image with optional crop, cell and pass, or cancel). cameras or viewpoints render as cells, passes (with light groups and exposure variants) go to a multilayer EXR or PNGs, skip_existing resumes. settings reads the effective configuration (fields picks groups) and warns about conflicts such as GPU without a compute device; configure applies the typed fields and raw scene paths in `settings` as one undo step, returning the changes, what the engine cannot take, warnings and the effective result. For quick checks use look."
+        description = "Final render with the scene's engine (or an override): blocking still or animation (action=run, default), or a background worker from a checkpoint (start, then status, image with optional crop, cell and pass, or cancel). cameras or viewpoints render as cells, passes (with light groups and exposure variants) go to a multilayer EXR or PNGs, skip_existing resumes. settings reads the effective configuration (fields picks groups) and warns about conflicts such as GPU without a compute device; configure applies the typed fields and raw scene paths in `settings` as one undo step, returning the changes, what the engine cannot take, warnings and the effective result. buffer lists the layers and passes of the last foreground render with size and min/max/mean, and with output writes them (or `passes`) as EXR or PNG files. For quick checks use look."
     )]
     async fn render(
         &self,
@@ -602,7 +721,9 @@ impl BlenderServer {
                     Err(e) => Ok(error_result(format!("{e:#}"))),
                 }
             }
-            RenderAction::Settings | RenderAction::Configure => self.run(Op::Render(args)).await,
+            RenderAction::Settings | RenderAction::Configure | RenderAction::Buffer => {
+                self.run(Op::Render(args)).await
+            }
             RenderAction::Run => {
                 // Clients that sent a progress token get one notification per frame.
                 let progress = meta.get_progress_token().map(|token| {
@@ -636,7 +757,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Files: the .blend (info, open, save, save_as, save_copy, new, deps, relink, purge, dedupe, validate, diff) and 3D exchange (export, import). save_copy leaves the working file alone (a checkpoint); atomic=true makes save_as and save_copy write a temporary file, check it and rename it into place, so a failed save never damages an existing file. Opening or starting a new file refuses to drop unsaved changes unless told to. export: presets for unity, unreal, godot, web and print; verify_reimport reads the file back and compares objects, triangles and materials; exports the given objects, else the selection with selected=true, else the whole scene. import: a 3D file, or objects or collections appended or linked from a .blend (one undo step)."
+        description = "Files: the .blend (info, open, save, save_as, save_copy, new, deps, relink, purge, dedupe, validate, diff, merge) and 3D exchange (export, import). save_copy leaves the working file alone (a checkpoint); atomic=true makes save_as and save_copy write a temporary file, check it and rename it into place, so a failed save never damages an existing file. Opening or starting a new file refuses to drop unsaved changes unless told to. export: presets for unity, unreal, godot, web and print; verify_reimport reads the file back and compares objects, triangles and materials; exports the given objects, else the selection with selected=true, else the whole scene. import: a 3D file, or objects or collections appended or linked from a .blend (one undo step). merge brings collections of several .blend files (sources, append or link) into the scene, resolving name clashes by on_conflict (rename, replace, skip), and can save_as atomically and cold-reopen the result."
     )]
     async fn file(
         &self,
@@ -656,7 +777,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Free CC0 assets from Poly Haven. search finds HDRIs, PBR textures or models; import downloads one (cached) and sets it up: an HDRI becomes the world lighting, a texture becomes a full PBR material (optionally assigned to an object), a model is added to the scene."
+        description = "Assets. Poly Haven (free CC0): search finds HDRIs, PBR textures or models; import downloads one (cached) and sets it up: an HDRI becomes the world lighting, a texture becomes a full PBR material (optionally assigned to an object), a model is added to the scene. Blender's asset library: mark and unmark objects, collections, materials and node groups as assets of the open file (catalog, tags, description, author, previews); catalogs lists or creates catalogs in the library's blender_assets.cats.txt; inspect_file lists the assets of another .blend without opening it; import_asset appends or links one of them, a collection optionally as an instance. User preferences are never written."
     )]
     async fn assets(
         &self,
@@ -664,7 +785,29 @@ impl BlenderServer {
     ) -> Result<CallToolResult, McpError> {
         let blocking_err =
             |e: tokio::task::JoinError| McpError::internal_error(e.to_string(), None);
+        let library = |action| {
+            Op::Library(LibraryArgs {
+                action,
+                targets: args.targets.clone(),
+                catalog: args.catalog.clone(),
+                tags: args.tags.clone(),
+                description: args.description.clone(),
+                author: args.author.clone(),
+                preview: args.preview,
+                path: args.path.clone(),
+                name: args.name.clone(),
+                id_type: args.id_type.clone(),
+                link: args.link,
+                collection: args.collection.clone(),
+                instance: args.instance,
+            })
+        };
         match args.action {
+            AssetsAction::Mark => self.run(library(LibraryAction::Mark)).await,
+            AssetsAction::Unmark => self.run(library(LibraryAction::Unmark)).await,
+            AssetsAction::Catalogs => self.run(library(LibraryAction::Catalogs)).await,
+            AssetsAction::InspectFile => self.run(library(LibraryAction::InspectFile)).await,
+            AssetsAction::ImportAsset => self.run(library(LibraryAction::ImportAsset)).await,
             AssetsAction::Search => {
                 let kind = args.kind.unwrap_or(AssetKind::Texture);
                 let query = args.query.unwrap_or_default();
@@ -752,7 +895,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Objects without a script: create primitives, lights, cameras, empties, text, curves from points or splines and collection instances; transform (yaw_only keeps objects upright); duplicate; delete; parent; join; apply transforms; move the origin; collections (move, create, rename, reparent, flags); select; show or hide; rename; convert to mesh; drop onto the surface below; drape onto chosen surface objects (rigidly by origin or lowest point, optionally tilted to the surface normal, or vertex by vertex); scatter seeded copies (linked by default) over surface meshes, avoiding exclude footprints, with structured placement data; set or remove custom properties; proxy (lighter viewport only). shared_policy decides what apply, origin, convert and join do to data shared with other objects. Takes names or globs. One undo step."
+        description = "Objects without a script: create primitives, lights, cameras, empties, text, curves from points or splines and collection instances; transform (yaw_only keeps objects upright); duplicate; delete; parent; join; apply transforms; move the origin; collections (move, create, rename, reparent, flags); select; show or hide; rename; convert to mesh; drop onto the surface below; drape onto chosen surface objects (rigidly by origin or lowest point, optionally tilted to the surface normal, or vertex by vertex); scatter seeded copies (linked by default) over surface meshes, avoiding exclude footprints, with structured placement data; set or remove custom properties; proxy (lighter viewport only); swap_prototype (what collection-instance empties and Geometry Nodes instancers instance, dry_run counts); cloth (preset or settings, pinning, colliders, bounded bake, apply_at_frame keeps UVs and materials). shared_policy decides what apply, origin, convert and join do to data shared with other objects. Takes names or globs. One undo step."
     )]
     async fn object(
         &self,
@@ -779,12 +922,15 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Principled materials from plain values: colour, metallic, roughness, emission, alpha, transmission, and image textures per channel (correct colour spaces and normal map wired), with tiling via uv_scale, uv_offset and uv_rotation. set creates or updates and can assign to objects; linked_policy decides what happens to values aimed at texture-driven inputs. assign and list do the rest; replace swaps one material for another keeping slots; textures lists, packs, unpacks, recolours, repoints or reloads images; repair fixes imported FBX and OBJ materials; manifest gives JSON. For anything more elaborate use nodes."
+        description = "Principled materials from plain values: colour, metallic, roughness, emission, alpha, transmission, and image textures per channel (correct colour spaces and normal map wired), with tiling via uv_scale, uv_offset and uv_rotation. set creates or updates and can assign to objects; linked_policy decides what happens to values aimed at texture-driven inputs. assign and list do the rest; replace swaps one material for another keeping slots; textures lists, packs, unpacks, recolours, repoints or reloads images; repair fixes imported FBX and OBJ materials; manifest gives JSON. texture_set processes image files in the server (pack channels such as ORM, invert, height_to_normal, resize, seamless, to_8bit, to_16bit), writes a PNG with its sha256, and assign wires it into material name. For anything more elaborate use nodes."
     )]
     async fn material(
         &self,
         Parameters(args): Parameters<MaterialArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if args.action == MaterialAction::TextureSet {
+            return self.texture_set(args).await;
+        }
         self.run(Op::Material(args)).await
     }
 

@@ -7,6 +7,7 @@ mod review;
 mod schema;
 mod sessions;
 mod setup;
+mod texsets;
 mod tools;
 
 use anyhow::Context;

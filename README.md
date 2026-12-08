@@ -50,10 +50,10 @@ the bridge status, connected clients, and Blender PID.
 | | |
 |---|---|
 | See | `scene` `inspect` (datablocks, the Blender API, mesh data) `look` `measure` (distances, rays, sections and mesh checks) |
-| Build | `object` `modifier` `mesh_edit` (and raw geometry) `set` |
-| Shade | `material` `nodes` `uv` `bake` `assets` (Poly Haven) |
+| Build | `object` (including cloth and instance swaps) `modifier` `mesh_edit` (and raw geometry) `set` |
+| Shade | `material` `nodes` `uv` `bake` `assets` (Poly Haven, Blender asset library) |
 | Animate and render | `animate` `stage` `render` |
-| Files and sessions | `file` (open, save, export, import, validate) `undo` `session` |
+| Files and sessions | `file` (open, save, export, import, validate, merge) `undo` `session` |
 | Anything else | `exec` (Python, as a transaction) `batch` (many calls, one undo step) |
 
 Also four prompts (`game_asset`, `product_render`, `print_ready`, `review_scene`) and three resources (`blender://scene`, `blender://file`, `blender://instances`).

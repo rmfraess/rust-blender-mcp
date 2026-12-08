@@ -36,6 +36,8 @@ pub enum Op {
     Stage(StageArgs),
     Measure(MeasureArgs),
     Batch(BatchArgs),
+    /// Blender asset library work behind the assets tool.
+    Library(LibraryArgs),
 }
 
 impl Op {
@@ -63,6 +65,7 @@ impl Op {
             Op::Stage(_) => "stage",
             Op::Measure(_) => "measure",
             Op::Batch(_) => "batch",
+            Op::Library(_) => "library",
         }
     }
 
@@ -74,6 +77,8 @@ impl Op {
             Op::Measure(_) => false,
             Op::Material(a) => match a.action {
                 MaterialAction::List => false,
+                // Writes image files (and with assign, a material).
+                MaterialAction::TextureSet => true,
                 MaterialAction::Textures => !matches!(a.mode.as_deref(), None | Some("list")),
                 MaterialAction::Repair => !a.dry_run,
                 // Writes a file, never the scene.
@@ -83,7 +88,10 @@ impl Op {
             Op::Uv(a) => a.method != UvMethod::Audit,
             Op::Animate(a) => !matches!(a.action, AnimateAction::Get),
             Op::Modifier(a) => !matches!(a.action, ModifierAction::List),
-            Op::Object(a) => !(a.action == ObjectAction::Delete && a.dry_run),
+            Op::Object(a) => {
+                !(a.dry_run
+                    && matches!(a.action, ObjectAction::Delete | ObjectAction::SwapPrototype))
+            }
             Op::Set(_) | Op::MeshEdit(_) | Op::Bake(_) => true,
             // Plain staging always changes the scene; only listing viewpoints reads.
             Op::Stage(a) => a.viewpoint_action.is_none() || !is_list(&a.viewpoint_action),
@@ -108,10 +116,17 @@ impl Op {
                         Err(_) => true,
                     })
             }
+            // buffer only writes files when given an output.
+            Op::Render(a) if a.action == RenderAction::Buffer => a.output.is_some(),
             Op::Render(a) => !matches!(
                 a.action,
                 RenderAction::Status | RenderAction::Image | RenderAction::Settings
             ),
+            Op::Library(a) => match a.action {
+                LibraryAction::InspectFile => false,
+                LibraryAction::Catalogs => a.catalog.is_some(),
+                _ => true,
+            },
             Op::Undo(_) | Op::Asset(_) => true,
         }
     }
@@ -450,6 +465,8 @@ pub enum RenderAction {
     Settings,
     /// Apply typed fields and raw scene paths in `settings` as one undo step.
     Configure,
+    /// The last foreground render (action=run): its layers and passes with size and min/max/mean; with output, write `passes` (default all) as EXR or PNG files (depth normalised for PNG).
+    Buffer,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -481,7 +498,8 @@ pub struct RenderArgs {
     /// Animation [start, end, step]; configure sets the scene range.
     #[serde(default)]
     pub frames: Option<[i32; 3]>,
-    /// File for a still, prefix for frames, directory for cameras or viewpoints.
+    /// File for a still, prefix for frames, directory for cameras or viewpoints
+    /// and for buffer.
     #[serde(default)]
     pub output: Option<String>,
     /// Longer side of the image returned to you (default 1024, 0 = none).
@@ -523,7 +541,8 @@ pub struct RenderArgs {
     /// configure: scene properties by path, e.g. {"render.use_motion_blur": false}.
     #[serde(default)]
     pub settings: Option<Map<String, Value>>,
-    /// z, mist, normal, position, vector, ao, diffuse_color, glossy_color, emission, shadow, object_index, material_index, cryptomatte_object|material|asset, denoising_albedo|normal, uv, light_groups.
+    /// z, mist, normal, position, vector, ao, diffuse_color, glossy_color, emission, shadow, object_index, material_index, cryptomatte_object|material|asset, denoising_albedo|normal, uv, light_groups. buffer: render result pass names ("Combined", "Depth",
+    /// "ViewLayer.Normal"), default all.
     #[serde(default)]
     pub passes: Vec<String>,
     /// exr_multilayer (default) or png (`<stem>_<pass>.png`; depth and mist normalized, ids as colours with a legend).
@@ -544,7 +563,8 @@ pub struct RenderArgs {
     /// Keep an existing output that passes a header and size check.
     #[serde(default)]
     pub skip_existing: bool,
-    /// png, jpeg, exr, exr_multilayer, tiff, or mp4 (frames only).
+    /// png, jpeg, exr, exr_multilayer, tiff, or mp4 (frames only); buffer: exr
+    /// (default) or png.
     #[serde(default)]
     pub file_format: Option<String>,
     /// Bits per channel: 8 or 16 (png, tiff), 8 (jpeg, mp4), 16 or 32 (exr).
@@ -863,6 +883,24 @@ pub enum FileAction {
     /// copies ("Wood.001") with the same node tree. What is not provably
     /// identical stays and is reported. dry_run only plans.
     Dedupe,
+    /// Assemble the open scene from collections of other .blend files
+    /// (sources), resolving name clashes with on_conflict, into `collection`;
+    /// optionally save_as atomically (cold_reopen validates it). One undo step.
+    Merge,
+}
+
+/// One .blend file a merge takes collections from.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MergeSource {
+    /// The .blend file.
+    pub path: String,
+    /// Collection names or globs (default: the file's top-level collections).
+    #[serde(default)]
+    pub collections: Vec<String>,
+    /// append (default) or link.
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -904,8 +942,8 @@ pub struct FileArgs {
     /// an existing file.
     #[serde(default)]
     pub atomic: bool,
-    /// For validate: also open the file in a fresh background Blender to
-    /// prove it loads (takes a few seconds).
+    /// For validate (and merge with save_as): also open the file in a fresh
+    /// background Blender to prove it loads (takes a few seconds).
     #[serde(default)]
     pub cold_reopen: bool,
     /// For export: object names or globs to export (default: the whole scene).
@@ -946,8 +984,8 @@ pub struct FileArgs {
     /// instead of raw objects.
     #[serde(default)]
     pub collections: Vec<String>,
-    /// For import: collection to place the imported objects or collections
-    /// into (created if missing).
+    /// For import and merge: collection to place the imported objects or
+    /// collections into (created if missing).
     #[serde(default)]
     pub collection: Option<String>,
     /// For export and import: extra keyword arguments for the operator; for
@@ -957,6 +995,15 @@ pub struct FileArgs {
     /// For dedupe: meshes, images, materials (default all).
     #[serde(default)]
     pub kinds: Vec<String>,
+    /// For merge: the .blend files and collections to bring in.
+    #[serde(default)]
+    pub sources: Vec<MergeSource>,
+    /// For merge: on a collection name clash: rename (default), replace or skip.
+    #[serde(default)]
+    pub on_conflict: Option<String>,
+    /// For merge: save the result here afterwards, atomically.
+    #[serde(default)]
+    pub save_as: Option<String>,
 }
 
 impl FileArgs {
@@ -1011,6 +1058,60 @@ pub struct AssetArgs {
     pub object: Option<String>,
 }
 
+/// What the assets tool asks of Blender's own asset system.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryAction {
+    #[default]
+    Mark,
+    Unmark,
+    Catalogs,
+    InspectFile,
+    ImportAsset,
+}
+
+/// Internal: the Blender asset library actions of the assets tool.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LibraryArgs {
+    pub action: LibraryAction,
+    /// For mark and unmark: "kind:Name" (object, collection, material,
+    /// node_group, world, action), Name may be a glob.
+    #[serde(default)]
+    pub targets: Vec<String>,
+    /// Catalog path such as "Furniture/Chairs".
+    #[serde(default)]
+    pub catalog: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    /// For mark: generate previews (default true).
+    #[serde(default)]
+    pub preview: Option<bool>,
+    /// For catalogs, inspect_file and import_asset: the .blend file.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// For import_asset: the asset's name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// For inspect_file and import_asset: datablock kind (object,
+    /// collection, material, node_group, world, action).
+    #[serde(default)]
+    pub id_type: Option<String>,
+    /// For import_asset: link instead of append.
+    #[serde(default)]
+    pub link: bool,
+    /// For import_asset: collection that receives the objects.
+    #[serde(default)]
+    pub collection: Option<String>,
+    /// For import_asset of a collection: add an instance empty of it
+    /// instead of its objects.
+    #[serde(default)]
+    pub instance: bool,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -1060,6 +1161,14 @@ pub enum ObjectAction {
     /// Lighter viewport, same render: options.display (bounds, wire) or
     /// options.decimate (ratio 0-1; export, measure and tris see it too); options.clear=true restores.
     Proxy,
+    /// Make collection-instance empties (and Geometry Nodes instancers'
+    /// Object/Collection inputs) among `objects` use `prototype` instead,
+    /// optionally only where they use from_prototype; dry_run reports only.
+    SwapPrototype,
+    /// Turn mesh `objects` into cloth: preset, options (cloth settings), pin,
+    /// colliders in `surface`, frames; bake simulates them, apply_at_frame
+    /// keeps that frame's shape as the mesh (UVs and materials stay).
+    Cloth,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1174,12 +1283,37 @@ pub struct ObjectArgs {
     /// For create of a light: kelvin, 800-20000 (Blender 4.5+).
     #[serde(default)]
     pub temperature: Option<f64>,
-    /// For delete: only list what goes and what refers to it.
+    /// For delete: only list what goes and what refers to it; for
+    /// swap_prototype: report what would change without changing it.
     #[serde(default)]
     pub dry_run: bool,
     /// For delete: delete the children too.
     #[serde(default)]
     pub include_children: bool,
+    /// For swap_prototype: the collection (or object, for Object inputs) to instance instead.
+    #[serde(default)]
+    pub prototype: Option<String>,
+    /// For swap_prototype: only where this collection or object (glob) is instanced now.
+    #[serde(default)]
+    pub from_prototype: Option<String>,
+    /// For swap_prototype: Geometry Nodes input name or identifier (default: all Object/Collection inputs).
+    #[serde(default)]
+    pub socket: Option<String>,
+    /// For cloth: cotton, silk, denim, leather or rubber (Blender's presets).
+    #[serde(default)]
+    pub preset: Option<String>,
+    /// For cloth: what stays put: vertex group name, "selection" or {"above_z": metres}.
+    #[serde(default)]
+    pub pin: Option<Value>,
+    /// For cloth: [start, end] simulated (default 1 to 60, at most 1000 frames).
+    #[serde(default)]
+    pub frames: Option<[i32; 2]>,
+    /// For cloth: simulate the frame range now.
+    #[serde(default)]
+    pub bake: bool,
+    /// For cloth: keep this frame's shape as the mesh, removing the Cloth modifier.
+    #[serde(default)]
+    pub apply_at_frame: Option<i32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1273,6 +1407,12 @@ pub enum MaterialAction {
     /// tiles, nodes between) and mapping. Returned, or written to `path`.
     /// Scope as list.
     Manifest,
+    /// Image files processed by the server, no Blender needed: `mode` pack
+    /// (channels into one image), invert, height_to_normal, resize,
+    /// seamless, to_8bit or to_16bit; writes a PNG (output) and reports its
+    /// size and sha256. assign wires it into material `name`.
+    #[serde(rename = "texture_set")]
+    TextureSet,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1302,7 +1442,8 @@ pub struct MaterialArgs {
     #[serde(default)]
     pub ior: Option<f64>,
     /// Image files or image names by channel: base_color, roughness,
-    /// metallic, normal, emission, alpha.
+    /// metallic, normal, emission, alpha. {"image": ..., "channel": "g"}
+    /// feeds one channel of the image (r, g, b or a).
     #[serde(default)]
     pub textures: Map<String, Value>,
     /// Objects (names or globs) that get the material; for list, repair and
@@ -1331,6 +1472,8 @@ pub struct MaterialArgs {
     #[serde(default)]
     pub replace_with: Option<String>,
     /// For textures: list (default), pack, unpack, set_colorspace, replace, reload.
+    /// For texture_set: pack, invert, height_to_normal, resize, seamless,
+    /// to_8bit or to_16bit.
     #[serde(default)]
     pub mode: Option<String>,
     /// For textures: image names or globs. Default: every image.
@@ -1363,6 +1506,35 @@ pub struct MaterialArgs {
     /// For reload: also images with unsaved edits.
     #[serde(default)]
     pub discard_changes: bool,
+    /// For texture_set: the input image (PNG or JPEG) of every mode but pack.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// For texture_set pack: r/g/b/a to a file, a constant 0-1 or {path, channel: r|g|b|a|luma,
+    /// invert}. For invert: channels to flip, e.g. {"g": true} (default rgb).
+    #[serde(default)]
+    pub channels: Map<String, Value>,
+    /// For texture_set: the PNG to write. Default: next to the input.
+    #[serde(default)]
+    pub output: Option<String>,
+    /// For texture_set resize: [w, h] (default: nearest powers of two); for pack: one common size.
+    #[serde(default)]
+    pub size: Option<[u32; 2]>,
+    /// For texture_set resize: nearest, linear, cubic or lanczos (default).
+    #[serde(default)]
+    pub filter: Option<String>,
+    /// For texture_set height_to_normal: bump strength (default 1).
+    #[serde(default)]
+    pub strength: Option<f64>,
+    /// For texture_set height_to_normal: opengl (default, Blender) or directx.
+    #[serde(default)]
+    pub normal_format: Option<String>,
+    /// For texture_set seamless: blended border, fraction of the image (default 0.15, max 0.5).
+    #[serde(default)]
+    pub blend: Option<f64>,
+    /// For texture_set: wire the result into material `name`, input to image channel,
+    /// e.g. {"roughness": "g", "metallic": "b"} or {"normal": "rgb"}.
+    #[serde(default)]
+    pub assign: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2093,7 +2265,16 @@ impl BatchStep {
             "object" => Op::Object(parse(a)?),
             "set" => Op::Set(parse(a)?),
             "modifier" => Op::Modifier(parse(a)?),
-            "material" => Op::Material(parse(a)?),
+            "material" => {
+                let args: MaterialArgs = parse(a)?;
+                if args.action == MaterialAction::TextureSet {
+                    return Err(
+                        "material action=texture_set runs in the server, not in a batch; call it on its own"
+                            .into(),
+                    );
+                }
+                Op::Material(args)
+            }
             "mesh_edit" => Op::MeshEdit(parse(a)?),
             "nodes" => Op::Nodes(parse(a)?),
             "uv" => Op::Uv(parse(a)?),
@@ -2365,6 +2546,65 @@ mod tests {
         assert!(ok(json!({"action": "settings"})));
         assert!(!ok(json!({"action": "run"})));
         assert!(!ok(json!({})));
+    }
+
+    #[test]
+    fn new_actions_parse_and_say_whether_they_change_anything() {
+        let object = |v: Value| Op::Object(Box::new(serde_json::from_value(v).unwrap()));
+        assert!(!object(json!({"action": "swap_prototype", "dry_run": true})).mutates());
+        assert!(object(json!({"action": "swap_prototype", "prototype": "B"})).mutates());
+        assert!(object(json!({"action": "cloth", "preset": "silk", "frames": [1, 20]})).mutates());
+        // dry_run belongs to delete and swap_prototype; other actions ignore it.
+        assert!(!object(json!({"action": "delete", "dry_run": true})).mutates());
+        assert!(object(json!({"action": "join", "dry_run": true})).mutates());
+
+        let render = |v: Value| Op::Render(serde_json::from_value(v).unwrap());
+        assert!(!render(json!({"action": "buffer"})).mutates());
+        assert!(render(json!({"action": "buffer", "output": "/tmp/x"})).mutates());
+        assert!(!step("render", json!({"action": "buffer"})).to_op().is_ok());
+
+        let file: FileArgs = serde_json::from_value(json!({
+            "action": "merge",
+            "sources": [{"path": "a.blend", "collections": ["Set*"], "mode": "link"}],
+            "on_conflict": "skip", "save_as": "out.blend"}))
+        .unwrap();
+        assert_eq!(file.action, FileAction::Merge);
+        assert_eq!(file.sources[0].collections, vec!["Set*"]);
+        assert!(Op::File(file).mutates());
+
+        let m: MaterialArgs = serde_json::from_value(json!({
+            "action": "texture_set", "mode": "pack",
+            "channels": {"r": "ao.png", "g": {"path": "r.png", "invert": true}, "b": 0}}))
+        .unwrap();
+        assert_eq!(m.action, MaterialAction::TextureSet);
+        assert!(Op::Material(m).mutates());
+        let err = step(
+            "material",
+            json!({"action": "texture_set", "mode": "invert"}),
+        )
+        .to_op()
+        .unwrap_err();
+        assert!(err.contains("runs in the server"), "{err}");
+        assert!(step("material", json!({"action": "list"})).to_op().is_ok());
+
+        let lib = |action, catalog: Option<&str>| {
+            Op::Library(LibraryArgs {
+                action,
+                catalog: catalog.map(String::from),
+                ..Default::default()
+            })
+        };
+        assert!(!lib(LibraryAction::InspectFile, None).mutates());
+        assert!(!lib(LibraryAction::Catalogs, None).mutates());
+        assert!(lib(LibraryAction::Catalogs, Some("A/B")).mutates());
+        for action in [
+            LibraryAction::Mark,
+            LibraryAction::Unmark,
+            LibraryAction::ImportAsset,
+        ] {
+            assert!(lib(action, None).mutates(), "{action:?}");
+        }
+        assert_eq!(lib(LibraryAction::Mark, None).name(), "library");
     }
 
     #[test]

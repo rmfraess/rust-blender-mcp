@@ -74,6 +74,7 @@ pub fn run(py: Python<'_>, job: &Job, a: &RenderArgs) -> OpResult {
         RenderAction::Settings => super::render_cfg::settings(py, a),
         RenderAction::Configure => super::render_cfg::configure(py, a),
         RenderAction::Start => plan(py, a),
+        RenderAction::Buffer => super::buffer::run(py, a),
         other => Err(invalid(format!(
             "render action={} is answered by the server, not by Blender",
             serde_json::to_value(other)

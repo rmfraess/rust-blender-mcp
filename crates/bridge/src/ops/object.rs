@@ -1222,9 +1222,9 @@ fn drape(py: Python<'_>, a: &ObjectArgs, objs: &[Obj<'_>]) -> OpResult {
 pub fn run(py: Python<'_>, a: &ObjectArgs) -> OpResult {
     // Before anything runs: an action without a dry run must not run when one
     // was asked for.
-    if a.dry_run && a.action != ObjectAction::Delete {
+    if a.dry_run && !matches!(a.action, ObjectAction::Delete | ObjectAction::SwapPrototype) {
         return Err(invalid(format!(
-            "dry_run is only for delete; {:?} has no dry run (use batch dry_run to check arguments)",
+            "dry_run is only for delete and swap_prototype; {:?} has no dry run (use batch dry_run to check arguments)",
             a.action
         )));
     }
@@ -1546,5 +1546,7 @@ pub fn run(py: Python<'_>, a: &ObjectArgs) -> OpResult {
         ObjectAction::Drape => drape(py, a, &objs),
         ObjectAction::Scatter => crate::ops::scatter::run(py, a, &objs),
         ObjectAction::Proxy => crate::ops::object_admin::proxy(a, &objs),
+        ObjectAction::SwapPrototype => crate::ops::swap::run(py, a, &objs),
+        ObjectAction::Cloth => crate::ops::cloth::run(py, a, &objs),
     }
 }

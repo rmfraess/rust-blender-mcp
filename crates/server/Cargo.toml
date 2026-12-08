@@ -29,6 +29,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 base64 = "0.22"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+sha2 = "0.11"
 
 [dev-dependencies]
 serde_json.workspace = true

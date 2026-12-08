@@ -9,6 +9,12 @@
 ### Changed
 
 - The server keeps a connection to every instance it launched or addressed. A headless instance used to exit 2 s after another one became active; it now runs until `session action=close` or until the server stops.
+- `material action=texture_set` works on texture files in the server, without Blender: `pack` channels of several images into one (ORM and any other mapping, with constants, per-channel inversion and a common `size`), `invert` (gloss to roughness, or one channel such as the green of a DirectX normal map), `height_to_normal` (Sobel, `strength`, OpenGL or DirectX green), `resize` (nearest powers of two by default, `filter`), `seamless` (offset and edge blend, with the seam error before and after) and `to_8bit` / `to_16bit`. It writes a PNG, reports its size and SHA-256, and `assign` wires it into a material with the right colour space. `material set` textures take `{"image", "channel"}` to feed one channel of a packed image.
+- `assets` drives Blender's asset library: `mark` and `unmark` objects, collections, materials and node groups (catalog path, tags, description, author, previews), `catalogs` lists or creates catalogs in the library's `blender_assets.cats.txt`, `inspect_file` lists the assets of another .blend without opening it, and `import_asset` appends or links one of them (a collection optionally as an instance). User preferences are only read.
+- `object action=swap_prototype` changes what collection-instance empties and Geometry Nodes Object/Collection inputs instance (`prototype`, `from_prototype`, `socket`), with `dry_run` and counts before and after.
+- `object action=cloth`: Cloth with Blender's presets or explicit settings, `pin` by vertex group, height or selection, colliders, `frames`, a bounded `bake` (at most 1000 frames) and `apply_at_frame`, reporting the simulation time.
+- `render action=buffer` lists the layers and passes of the last foreground render with their size and min/max/mean, and writes them (or `passes`) as EXR or PNG files, depth normalised for PNG.
+- `file action=merge` assembles the open scene from collections of several .blend files (append or link) into a target collection, resolving name clashes with `on_conflict` (rename, replace, skip), then optionally saves atomically (`save_as`) and cold-reopens the result.
 
 ## 0.5.0
 

@@ -2,8 +2,10 @@ pub mod animate;
 pub mod asset;
 pub mod bake;
 pub mod batch;
+pub mod buffer;
 pub mod camera_path;
 pub mod check;
+pub mod cloth;
 pub mod curve_spec;
 pub mod dedupe;
 pub mod docs;
@@ -14,11 +16,13 @@ pub mod identity;
 pub mod inspect;
 pub mod inventory;
 pub mod io;
+pub mod library;
 pub mod look;
 pub mod look_sheets;
 pub mod material;
 pub mod material_inv;
 pub mod measure;
+pub mod merge;
 pub mod mesh;
 pub mod mesh_edit;
 pub mod modifier;
@@ -33,6 +37,7 @@ pub mod scene;
 pub mod scene_inventory;
 pub mod set;
 pub mod stage;
+pub mod swap;
 pub mod util;
 pub mod uv;
 
@@ -113,6 +118,12 @@ pub fn dispatch(py: Python<'_>, job: &Job) -> OpResult {
 pub fn run_op(py: Python<'_>, job: &Job, op: &Op) -> OpResult {
     match op {
         Op::Batch(a) => batch::run(py, job, a),
+        // The save comes after the merge's undo step, so a failed save
+        // leaves an undoable merge and the saved file is the merged scene.
+        Op::File(a) if a.action == FileAction::Merge => {
+            let reply = transaction(py, "merge", || merge::merge(py, a))?;
+            merge::save(py, a, reply)
+        }
         op => match undo_label(op) {
             Some(label) => transaction(py, label, || run_body(py, job, op)),
             None => run_body(py, job, op),
@@ -129,6 +140,9 @@ fn undo_label(op: &Op) -> Option<&'static str> {
         Op::MeshEdit(a) if a.op == MeshEditOp::SetGeometry => "mesh_set",
         Op::Asset(_) => "asset",
         Op::Object(_) if op.mutates() => "object",
+        Op::Library(a) if op.mutates() && a.action != bmcp_proto::LibraryAction::Catalogs => {
+            "assets"
+        }
         Op::Set(_) => "set",
         Op::Modifier(a) if !matches!(a.action, bmcp_proto::ModifierAction::List) => "modifier",
         // A manifest writes a file, not the scene: no undo step, no revision.
@@ -172,7 +186,11 @@ pub fn run_body(py: Python<'_>, job: &Job, op: &Op) -> OpResult {
         Op::Look(a) => look::run(py, a),
         Op::Render(a) => render::run(py, job, a),
         Op::Nodes(a) => nodes::run(py, a),
+        Op::File(a) if a.action == FileAction::Merge => {
+            merge::merge(py, a).and_then(|reply| merge::save(py, a, reply))
+        }
         Op::File(a) => io::file(py, a),
+        Op::Library(a) => library::run(py, a),
         Op::Undo(a) => io::undo(py, a),
         Op::Asset(a) => asset::run(py, a),
         Op::Object(a) => object::run(py, a),

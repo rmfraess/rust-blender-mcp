@@ -6436,3 +6436,745 @@ fn check_game_collapsed_uvs_on_plain_colour_material() {
     );
     mcp.ok("session", json!({"action": "close"}));
 }
+
+fn grey_png(path: &std::path::Path, w: u32, h: u32, sixteen: bool, f: impl Fn(u32, u32) -> f32) {
+    if sixteen {
+        image::ImageBuffer::from_fn(w, h, |x, y| {
+            image::Luma([(f(x, y).clamp(0.0, 1.0) * 65535.0).round() as u16])
+        })
+        .save(path)
+        .unwrap();
+    } else {
+        image::ImageBuffer::from_fn(w, h, |x, y| {
+            image::Luma([(f(x, y).clamp(0.0, 1.0) * 255.0).round() as u8])
+        })
+        .save(path)
+        .unwrap();
+    }
+}
+
+fn sha256_hex(path: &std::path::Path) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(std::fs::read(path).unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// texture_set runs in the server: no Blender session exists yet.
+fn texture_sets_without_blender(mcp: &mut Mcp, dir: &std::path::Path) {
+    let p = |n: &str| dir.join(n).to_string_lossy().to_string();
+    grey_png(&dir.join("ao.png"), 64, 64, false, |_, _| 0.75);
+    grey_png(&dir.join("rough.png"), 64, 64, false, |x, _| {
+        x as f32 / 63.0
+    });
+    grey_png(&dir.join("metal.png"), 64, 64, true, |_, y| {
+        if y < 32 { 1.0 } else { 0.0 }
+    });
+    grey_png(&dir.join("small.png"), 32, 32, false, |_, _| 0.5);
+    let packed = mcp.ok(
+        "material",
+        json!({"action": "texture_set", "mode": "pack", "output": p("orm.png"),
+               "channels": {"r": p("ao.png"), "g": p("rough.png"),
+                            "b": {"path": p("metal.png"), "channel": "luma"}}}),
+    );
+    let out = &packed.data["output"];
+    assert_eq!(
+        (out["width"].as_u64(), out["height"].as_u64()),
+        (Some(64), Some(64))
+    );
+    assert_eq!(out["bits"], 16, "a 16-bit input makes a 16-bit pack");
+    assert_eq!(out["channels"], 3);
+    assert_eq!(
+        out["sha256"].as_str().unwrap(),
+        sha256_hex(&dir.join("orm.png"))
+    );
+    assert!(packed.text.contains("sha256"), "{}", packed.text);
+    let orm = image::open(dir.join("orm.png")).unwrap().to_rgb16();
+    let px = orm.get_pixel(63, 0).0;
+    assert!((px[0] as f32 / 65535.0 - 0.75).abs() < 0.01, "{px:?}");
+    assert!(px[1] > 65000 && px[2] > 65000, "{px:?}");
+    assert!(orm.get_pixel(0, 63).0[1] < 300 && orm.get_pixel(0, 63).0[2] < 300);
+
+    let mismatch = mcp.call(
+        "material",
+        json!({"action": "texture_set", "mode": "pack", "output": p("bad.png"),
+               "channels": {"r": p("ao.png"), "g": p("small.png")}}),
+    );
+    assert!(
+        mismatch.error && mismatch.text.contains("differ in size"),
+        "{}",
+        mismatch.text
+    );
+    let resized = mcp.ok(
+        "material",
+        json!({"action": "texture_set", "mode": "pack", "output": p("mixed.png"), "size": [32, 32],
+               "channels": {"r": p("ao.png"), "g": p("small.png"), "b": 0.0, "a": 1.0}}),
+    );
+    assert_eq!(resized.data["output"]["channels"], 4);
+    assert_eq!(resized.data["output"]["width"], 32);
+
+    let inverted = mcp.ok(
+        "material",
+        json!({"action": "texture_set", "mode": "invert", "source": p("rough.png"), "output": p("gloss.png")}),
+    );
+    assert_eq!(inverted.data["inverted"], json!(["r", "g", "b"]));
+    let gloss = image::open(dir.join("gloss.png")).unwrap().to_luma8();
+    assert_eq!(
+        (gloss.get_pixel(0, 0).0[0], gloss.get_pixel(63, 0).0[0]),
+        (255, 0)
+    );
+
+    let normal = mcp.ok(
+        "material",
+        json!({"action": "texture_set", "mode": "height_to_normal", "source": p("rough.png"),
+               "strength": 4, "normal_format": "directx"}),
+    );
+    let npath = normal.data["output"]["path"].as_str().unwrap().to_string();
+    assert!(npath.ends_with("rough_normal.png"), "{npath}");
+    let n = image::open(&npath).unwrap().to_rgb8();
+    let c = n.get_pixel(32, 32).0;
+    assert!(
+        c[0] < 120 && (c[1] as i32 - 128).abs() <= 1 && c[2] > 128,
+        "{c:?}"
+    );
+
+    grey_png(&dir.join("odd.png"), 100, 60, false, |x, y| {
+        ((x + y) % 7) as f32 / 6.0
+    });
+    let pow2 = mcp.ok(
+        "material",
+        json!({"action": "texture_set", "mode": "resize", "source": p("odd.png"), "filter": "cubic"}),
+    );
+    assert_eq!(pow2.data["to"], json!([128, 64]));
+    assert_eq!(pow2.data["output"]["width"], 128);
+
+    let seamless = mcp.ok(
+        "material",
+        json!({"action": "texture_set", "mode": "seamless", "source": p("rough.png"), "blend": 0.25}),
+    );
+    let e = &seamless.data["seam_error"];
+    assert!(
+        e["after"].as_f64().unwrap() < e["before"].as_f64().unwrap() / 5.0,
+        "{}",
+        seamless.text
+    );
+    let deep = mcp.ok(
+        "material",
+        json!({"action": "texture_set", "mode": "to_16bit", "source": p("ao.png")}),
+    );
+    assert_eq!(deep.data["output"]["bits"], 16);
+    let over = mcp.call(
+        "material",
+        json!({"action": "texture_set", "mode": "invert", "source": p("ao.png"), "output": p("ao.png")}),
+    );
+    assert!(
+        over.error && over.text.contains("overwrite"),
+        "{}",
+        over.text
+    );
+    let in_batch = mcp.call(
+        "batch",
+        json!({"steps": [{"op": "material", "args": {"action": "texture_set", "mode": "invert"}}]}),
+    );
+    assert!(in_batch.error, "{}", in_batch.text);
+}
+
+fn texture_set_assign(mcp: &mut Mcp, dir: &std::path::Path) {
+    let p = |n: &str| dir.join(n).to_string_lossy().to_string();
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "TS_Box"}),
+    );
+    let assigned = mcp.ok(
+        "material",
+        json!({"action": "texture_set", "mode": "pack", "output": p("orm2.png"),
+               "channels": {"r": p("ao.png"), "g": p("rough.png"), "b": p("metal.png")},
+               "name": "TS_ORM", "assign": {"roughness": "g", "metallic": "b"}, "objects": ["TS_Box"]}),
+    );
+    assert_eq!(
+        assigned.data["assigned"]["material"], "TS_ORM",
+        "{}",
+        assigned.text
+    );
+    let wired = mcp.ok(
+        "exec",
+        json!({"read_only": true, "code": "m = D.materials['TS_ORM']; b = m.node_tree.nodes['Principled BSDF']\n\
+(b.inputs['Roughness'].links[0].from_socket.name, b.inputs['Roughness'].links[0].from_node.type,\n\
+ b.inputs['Metallic'].links[0].from_socket.name,\n\
+ sorted({n.image.colorspace_settings.name for n in m.node_tree.nodes if n.type == 'TEX_IMAGE'}),\n\
+ D.objects['TS_Box'].active_material.name)"}),
+    );
+    assert!(
+        wired
+            .text
+            .contains("('Green', 'SEPARATE_COLOR', 'Blue', ['Non-Color'], 'TS_ORM')"),
+        "{}",
+        wired.text
+    );
+}
+
+fn asset_library(mcp: &mut Mcp, dir: &std::path::Path) {
+    let p = |n: &str| dir.join(n).to_string_lossy().to_string();
+    mcp.ok("file", json!({"action": "new", "discard_changes": true}));
+    mcp.ok(
+        "exec",
+        json!({"code": "c = D.collections.new('AL_Chairs'); C.scene.collection.children.link(c)\n\
+me = D.meshes.new('AL_ChairMesh'); me.from_pydata([(0,0,0),(1,0,0),(0,1,0)], [], [(0,1,2)])\n\
+o = D.objects.new('AL_Chair', me); c.objects.link(o)\n\
+D.materials.new('AL_Oak')\n\
+len(c.objects)"}),
+    );
+    let unsaved = mcp.call(
+        "assets",
+        json!({"action": "mark", "targets": ["object:AL_Chair"], "catalog": "Furniture/Chairs"}),
+    );
+    assert!(
+        unsaved.error && unsaved.text.contains("save it first"),
+        "{}",
+        unsaved.text
+    );
+    mcp.ok(
+        "file",
+        json!({"action": "save_as", "path": p("lib/assets.blend")}),
+    );
+    let marked = mcp.ok(
+        "assets",
+        json!({"action": "mark", "targets": ["object:AL_Chair", "collection:AL_Ch*", "material:AL_Oak"],
+               "catalog": "Furniture//Chairs/", "tags": ["wood", "e2e"], "author": "tester",
+               "description": "a test chair"}),
+    );
+    assert_eq!(
+        marked.data["assets"].as_array().unwrap().len(),
+        3,
+        "{}",
+        marked.text
+    );
+    assert_eq!(marked.data["catalog"]["path"], "Furniture/Chairs");
+    assert_eq!(marked.data["catalog"]["created"], true);
+    let uuid = marked.data["catalog"]["uuid"].as_str().unwrap().to_string();
+    let cats = std::fs::read_to_string(dir.join("lib/blender_assets.cats.txt")).unwrap();
+    assert!(
+        cats.contains(&format!("{uuid}:Furniture/Chairs:Furniture-Chairs")),
+        "{cats}"
+    );
+    assert!(cats.contains("VERSION 1"), "{cats}");
+    let again = mcp.ok(
+        "assets",
+        json!({"action": "mark", "targets": ["object:AL_Chair"], "catalog": "Furniture/Chairs", "preview": false}),
+    );
+    assert_eq!(again.data["catalog"]["created"], false);
+    assert_eq!(again.data["catalog"]["uuid"], uuid.as_str());
+    let listed = mcp.ok("assets", json!({"action": "catalogs"}));
+    let row = &listed.data["catalogs"][0];
+    assert_eq!(
+        (row["path"].as_str(), row["assets"].as_u64()),
+        (Some("Furniture/Chairs"), Some(3))
+    );
+    let made = mcp.ok(
+        "assets",
+        json!({"action": "catalogs", "catalog": "Lights/Ceiling"}),
+    );
+    assert_eq!(made.data["catalog"]["created"], true);
+    assert_eq!(made.data["catalogs"].as_array().unwrap().len(), 2);
+    let unmarked = mcp.ok(
+        "assets",
+        json!({"action": "unmark", "targets": ["material:AL_Oak"]}),
+    );
+    assert_eq!(unmarked.data["cleared"], 1);
+    let bad = mcp.call("assets", json!({"action": "mark", "targets": ["chair"]}));
+    assert!(bad.error && bad.text.contains("kind:Name"), "{}", bad.text);
+    mcp.ok("file", json!({"action": "save"}));
+
+    mcp.ok("file", json!({"action": "new", "discard_changes": true}));
+    let count = "(len(D.objects), len(D.collections), len(D.libraries))";
+    let scene_before = mcp.ok("exec", json!({"read_only": true, "code": count}));
+    let seen = mcp.ok(
+        "assets",
+        json!({"action": "inspect_file", "path": p("lib/assets.blend")}),
+    );
+    let assets = seen.data["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 2, "{}", seen.text);
+    let chair = assets.iter().find(|a| a["name"] == "AL_Chair").unwrap();
+    assert_eq!(chair["type"], "object");
+    assert_eq!(chair["catalog"], "Furniture/Chairs");
+    assert_eq!(chair["tags"], json!(["wood", "e2e"]));
+    assert_eq!(
+        (chair["author"].as_str(), chair["description"].as_str()),
+        (Some("tester"), Some("a test chair"))
+    );
+    let scene_now = mcp.ok("exec", json!({"read_only": true, "code": count}));
+    assert_eq!(
+        scene_now.text, scene_before.text,
+        "inspect_file leaves nothing behind"
+    );
+    assert!(
+        scene_now.text.trim_end().ends_with(", 0)"),
+        "{}",
+        scene_now.text
+    );
+    let only_colls = mcp.ok(
+        "assets",
+        json!({"action": "inspect_file", "path": p("lib/assets.blend"), "type": "collection"}),
+    );
+    assert_eq!(only_colls.data["assets"].as_array().unwrap().len(), 1);
+
+    let inst = mcp.ok(
+        "assets",
+        json!({"action": "import_asset", "path": p("lib/assets.blend"), "name": "AL_Chairs",
+               "instance": true, "collection": "AL_Imported"}),
+    );
+    assert_eq!(inst.data["type"], "collection");
+    let empty = inst.data["instance"].as_str().unwrap().to_string();
+    let linked = mcp.ok(
+        "assets",
+        json!({"action": "import_asset", "path": p("lib/assets.blend"), "name": "AL_Chair", "link": true}),
+    );
+    assert_eq!(linked.data["linked"], true);
+    let check = mcp.ok(
+        "exec",
+        json!({"read_only": true, "code": format!("e = D.objects['{empty}']\n(e.instance_type, e.instance_collection.name, e.users_collection[0].name, D.collections['AL_Chairs'].asset_data is None, sorted(o.library is not None for o in D.objects if o.name == 'AL_Chair'))")}),
+    );
+    assert!(
+        check
+            .text
+            .contains("('COLLECTION', 'AL_Chairs', 'AL_Imported', True, [False, True])"),
+        "{}",
+        check.text
+    );
+    let missing = mcp.call(
+        "assets",
+        json!({"action": "import_asset", "path": p("lib/assets.blend"), "name": "Nope"}),
+    );
+    assert!(
+        missing.error && missing.text.contains("AL_Chair"),
+        "{}",
+        missing.text
+    );
+}
+
+/// Python that defines coll(name, obj): a collection with one small mesh
+/// object, linked to the scene.
+const MAKE_COLL: &str = r#"
+def coll(name, obj):
+    c = D.collections.new(name)
+    C.scene.collection.children.link(c)
+    me = D.meshes.new(obj + 'Mesh')
+    me.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+    c.objects.link(D.objects.new(obj, me))
+    return c
+"#;
+
+fn make_source(mcp: &mut Mcp, path: &str, code: &str) {
+    mcp.ok("file", json!({"action": "new", "discard_changes": true}));
+    mcp.ok(
+        "exec",
+        json!({"code": format!("for o in list(D.objects): D.objects.remove(o)\nfor c in list(D.collections): D.collections.remove(c)\n{MAKE_COLL}\n{code}\nlen(D.collections)")}),
+    );
+    mcp.ok("file", json!({"action": "save_as", "path": path}));
+}
+
+fn merge_files(mcp: &mut Mcp, dir: &std::path::Path) {
+    let p = |n: &str| dir.join(n).to_string_lossy().to_string();
+    make_source(
+        mcp,
+        &p("a.blend"),
+        "coll('MG_Furniture', 'MG_Table'); coll('MG_Lights', 'MG_Lamp')",
+    );
+    make_source(
+        mcp,
+        &p("b.blend"),
+        "f = coll('MG_Furniture', 'MG_Sofa'); f.children.link(coll('MG_Cushions', 'MG_Cushion')); C.scene.collection.children.unlink(D.collections['MG_Cushions']); coll('MG_Plants', 'MG_Fern')",
+    );
+    make_source(mcp, &p("base.blend"), "coll('MG_Furniture', 'MG_OldTable')");
+    let renamed = mcp.ok(
+        "file",
+        json!({"action": "merge", "collection": "MG_Assembled", "save_as": p("merged.blend"), "cold_reopen": true,
+               "sources": [{"path": p("a.blend")},
+                           {"path": p("b.blend"), "collections": ["MG_Pl*", "MG_Furniture"]}]}),
+    );
+    let brought = renamed.data["brought"].as_array().unwrap();
+    let names: Vec<(&str, &str)> = brought
+        .iter()
+        .map(|b| (b["name"].as_str().unwrap(), b["as"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            ("MG_Furniture", "MG_Furniture.001"),
+            ("MG_Lights", "MG_Lights"),
+            ("MG_Furniture", "MG_Furniture.002"),
+            ("MG_Plants", "MG_Plants"),
+        ],
+        "{}",
+        renamed.text
+    );
+    assert!(brought[0]["source"].as_str().unwrap().ends_with("a.blend"));
+    assert_eq!(
+        brought[2]["objects"], 2,
+        "a collection comes with its children"
+    );
+    assert_eq!(renamed.data["saved"]["atomic"], true, "{}", renamed.text);
+    assert_eq!(
+        renamed.data["saved"]["sha256"].as_str().unwrap(),
+        sha256_hex(&dir.join("merged.blend"))
+    );
+    assert!(renamed.data["validated"].is_object(), "{}", renamed.text);
+    let info = mcp.ok("file", json!({}));
+    assert!(info.text.contains("merged.blend"), "{}", info.text);
+    mcp.ok("undo", json!({}));
+    let undone = mcp.ok(
+        "exec",
+        json!({"read_only": true, "code": "sorted(c.name for c in D.collections)"}),
+    );
+    assert!(
+        undone.text.contains("['MG_Furniture']"),
+        "one undo step takes the merge back: {}",
+        undone.text
+    );
+
+    let skipped = mcp.ok(
+        "file",
+        json!({"action": "merge", "on_conflict": "skip", "sources": [{"path": p("a.blend")}]}),
+    );
+    assert_eq!(
+        skipped.data["skipped"].as_array().unwrap().len(),
+        1,
+        "{}",
+        skipped.text
+    );
+    assert_eq!(skipped.data["brought"][0]["as"], "MG_Lights");
+    mcp.ok("undo", json!({}));
+    let replaced = mcp.ok(
+        "file",
+        json!({"action": "merge", "on_conflict": "replace", "sources": [{"path": p("b.blend"), "collections": ["MG_Furniture"], "mode": "link"}]}),
+    );
+    assert_eq!(
+        replaced.data["brought"][0]["replaced_objects"], 1,
+        "{}",
+        replaced.text
+    );
+    let after = mcp.ok(
+        "exec",
+        json!({"read_only": true, "code": "('MG_OldTable' in D.objects, D.collections['MG_Furniture'].library is not None)"}),
+    );
+    assert!(after.text.contains("(False, True)"), "{}", after.text);
+    let bad = mcp.call(
+        "file",
+        json!({"action": "merge", "sources": [{"path": p("a.blend"), "collections": ["Nothing*"]}]}),
+    );
+    assert!(bad.error && bad.text.contains("MG_Lights"), "{}", bad.text);
+    let bad_rule = mcp.call(
+        "file",
+        json!({"action": "merge", "on_conflict": "merge", "sources": [{"path": p("a.blend")}]}),
+    );
+    assert!(
+        bad_rule.error && bad_rule.text.contains("rename, replace, skip"),
+        "{}",
+        bad_rule.text
+    );
+}
+
+fn swap_prototypes(mcp: &mut Mcp) {
+    mcp.ok("file", json!({"action": "new", "discard_changes": true}));
+    let setup = r#"
+a = coll('SW_ProtoA', 'SW_ProtoAObj')
+coll('SW_ProtoB', 'SW_ProtoBObj')
+c = coll('SW_ProtoC', 'SW_ProtoCObj')
+for i in range(3):
+    e = D.objects.new('SW_Inst_%d' % i, None)
+    e.instance_type = 'COLLECTION'
+    e.instance_collection = a
+    C.scene.collection.objects.link(e)
+other = D.objects.new('SW_Other', None)
+other.instance_type = 'COLLECTION'
+other.instance_collection = c
+C.scene.collection.objects.link(other)
+ng = D.node_groups.new('SW_Instancer', 'GeometryNodeTree')
+ng.interface.new_socket('Geometry', in_out='OUTPUT', socket_type='NodeSocketGeometry')
+s = ng.interface.new_socket('Proto', in_out='INPUT', socket_type='NodeSocketCollection')
+info = ng.nodes.new('GeometryNodeCollectionInfo')
+out = ng.nodes.new('NodeGroupOutput')
+gin = ng.nodes.new('NodeGroupInput')
+ng.links.new(gin.outputs['Proto'], info.inputs['Collection'])
+ng.links.new(info.outputs[0], out.inputs[0])
+o = D.objects.new('SW_Scatterer', D.meshes.new('SW_Base'))
+C.scene.collection.objects.link(o)
+m = o.modifiers.new('GN', 'NODES')
+m.node_group = ng
+getattr(m.properties.inputs, s.identifier).value = a
+len(D.objects)
+"#;
+    mcp.ok("exec", json!({"code": format!("{MAKE_COLL}\n{setup}")}));
+    let dry = mcp.ok(
+        "object",
+        json!({"action": "swap_prototype", "objects": ["SW_*"], "prototype": "SW_ProtoB",
+               "from_prototype": "SW_ProtoA", "dry_run": true}),
+    );
+    assert_eq!(dry.data["swapped"], 4, "{}", dry.text);
+    assert_eq!(dry.data["before"]["SW_ProtoA"], 4);
+    assert_eq!(dry.data["after"]["SW_ProtoB"], 4);
+    assert_eq!(
+        dry.data["after"]["SW_ProtoC"], 1,
+        "the other prototype is left alone"
+    );
+    assert!(
+        !dry.text.contains("changes:"),
+        "a dry run changes nothing: {}",
+        dry.text
+    );
+    let still = mcp.ok(
+        "exec",
+        json!({"read_only": true, "code": "D.objects['SW_Inst_0'].instance_collection.name"}),
+    );
+    assert!(still.text.contains("SW_ProtoA"), "{}", still.text);
+    let done = mcp.ok(
+        "object",
+        json!({"action": "swap_prototype", "objects": ["SW_*"], "prototype": "SW_ProtoB", "from_prototype": "SW_ProtoA"}),
+    );
+    assert_eq!(done.data["swapped"], 4, "{}", done.text);
+    let now = mcp.ok(
+        "exec",
+        json!({"read_only": true, "code": "o = D.objects['SW_Scatterer']; m = o.modifiers['GN']\n\
+(sorted({D.objects['SW_Inst_%d' % i].instance_collection.name for i in range(3)}), getattr(m.properties.inputs, D.node_groups['SW_Instancer'].interface.items_tree['Proto'].identifier).value.name, D.objects['SW_Other'].instance_collection.name)"}),
+    );
+    assert!(
+        now.text
+            .contains("(['SW_ProtoB'], 'SW_ProtoB', 'SW_ProtoC')"),
+        "{}",
+        now.text
+    );
+    let bad_socket = mcp.call(
+        "object",
+        json!({"action": "swap_prototype", "objects": ["SW_Scatterer"], "prototype": "SW_ProtoA", "socket": "Nope"}),
+    );
+    assert!(
+        bad_socket.error && bad_socket.text.contains("Nope"),
+        "{}",
+        bad_socket.text
+    );
+    let bad_proto = mcp.call(
+        "object",
+        json!({"action": "swap_prototype", "objects": ["SW_*"], "prototype": "SW_Missing"}),
+    );
+    assert!(
+        bad_proto.error && bad_proto.text.contains("SW_ProtoA"),
+        "{}",
+        bad_proto.text
+    );
+}
+
+fn render_buffer(mcp: &mut Mcp, dir: &std::path::Path) {
+    mcp.ok("file", json!({"action": "new", "discard_changes": true}));
+    mcp.ok(
+        "set",
+        json!({"target": "scene", "values": {"view_layers[0].use_pass_z": true, "view_layers[0].use_pass_normal": true}}),
+    );
+    mcp.ok(
+        "render",
+        json!({"engine": "CYCLES", "samples": 2, "resolution": [48, 32], "preview_size": 0}),
+    );
+    let listed = mcp.ok("render", json!({"action": "buffer"}));
+    let passes = listed.data["passes"].as_array().unwrap();
+    let find = |name: &str| passes.iter().find(|p| p["pass"] == name).cloned();
+    let combined = find("Combined").unwrap_or_else(|| panic!("{}", listed.text));
+    assert_eq!(combined["size"], json!([48, 32]));
+    assert_eq!(combined["channels"], "RGBA");
+    let depth = find("Depth").unwrap();
+    let z = &depth["stats"]["Z"];
+    assert!(
+        z["min"].as_f64().unwrap() > 0.0 && z["max"].as_f64().unwrap() < 1e6,
+        "{}",
+        listed.text
+    );
+    assert!(
+        depth["background_pixels"].as_u64().unwrap() > 0,
+        "{}",
+        listed.text
+    );
+    assert!(find("Normal").is_some());
+    assert_eq!(listed.data["written"], 0);
+
+    let out = dir.join("passes");
+    let pngs = mcp.ok(
+        "render",
+        json!({"action": "buffer", "output": out, "file_format": "png", "passes": ["Depth", "ViewLayer.Combined"]}),
+    );
+    assert_eq!(pngs.data["written"], 2, "{}", pngs.text);
+    let dpng = image::open(out.join("ViewLayer_Depth.png"))
+        .unwrap()
+        .to_luma16();
+    let (lo, hi) = dpng
+        .pixels()
+        .fold((u16::MAX, 0), |(l, h), p| (l.min(p.0[0]), h.max(p.0[0])));
+    assert_eq!((lo, hi), (0, 65535), "depth is normalised for PNG");
+    assert_eq!(
+        image::open(out.join("ViewLayer_Combined.png"))
+            .unwrap()
+            .width(),
+        48
+    );
+    let exrs = mcp.ok("render", json!({"action": "buffer", "output": out}));
+    assert_eq!(
+        exrs.data["written"].as_u64(),
+        Some(passes.len() as u64),
+        "{}",
+        exrs.text
+    );
+    let head = std::fs::read(out.join("ViewLayer_Normal.exr")).unwrap();
+    assert_eq!(&head[..4], &[0x76, 0x2f, 0x31, 0x01], "an OpenEXR file");
+    let bad = mcp.call("render", json!({"action": "buffer", "passes": ["Nope"]}));
+    assert!(bad.error && bad.text.contains("Combined"), "{}", bad.text);
+    let file_out = mcp.call(
+        "render",
+        json!({"action": "buffer", "output": dir.join("x.exr")}),
+    );
+    assert!(
+        file_out.error && file_out.text.contains("directory"),
+        "{}",
+        file_out.text
+    );
+    let in_batch = mcp.call(
+        "batch",
+        json!({"steps": [{"op": "render", "args": {"action": "buffer"}}]}),
+    );
+    assert!(in_batch.error, "{}", in_batch.text);
+}
+
+fn cloth_drape(mcp: &mut Mcp) {
+    mcp.ok("file", json!({"action": "new", "discard_changes": true}));
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "grid", "name": "CL_Sheet", "location": [0, 0, 1.6],
+               "options": {"x_subdivisions": 16, "y_subdivisions": 16, "size": 3}}),
+    );
+    mcp.ok(
+        "material",
+        json!({"name": "CL_Fabric", "base_color": [0.6, 0.2, 0.2], "objects": ["CL_Sheet"]}),
+    );
+    let baked = mcp.ok(
+        "object",
+        json!({"action": "cloth", "objects": ["CL_Sheet"], "preset": "cotton", "surface": ["Cube"],
+               "frames": [1, 30], "bake": true}),
+    );
+    let o = &baked.data["objects"][0];
+    assert_eq!(o["settings"]["mass"], 0.3, "{}", baked.text);
+    assert_eq!(baked.data["colliders"][0]["added"], true);
+    assert!(
+        o["sim_seconds"].as_f64().is_some() && o["baked"] == true,
+        "{}",
+        baked.text
+    );
+    let (rest, end) = (
+        o["rest_z"][0].as_f64().unwrap(),
+        o["end_z"][0].as_f64().unwrap(),
+    );
+    assert!(end < rest - 0.2, "the sheet falls: {}", baked.text);
+    assert!(baked.text.contains("simulated in"), "{}", baked.text);
+    let applied = mcp.ok(
+        "object",
+        json!({"action": "cloth", "objects": ["CL_Sheet"], "apply_at_frame": 30}),
+    );
+    let a = &applied.data["objects"][0];
+    assert_eq!(a["uv_layers"], json!(["UVMap"]), "{}", applied.text);
+    assert_eq!(a["materials"], json!(["CL_Fabric"]));
+    let low = a["applied_z"][0].as_f64().unwrap();
+    assert!(
+        low < 1.5 && low > 0.0,
+        "draped over the cube, not through the floor: {}",
+        applied.text
+    );
+    let mesh = mcp.ok(
+        "exec",
+        json!({"read_only": true, "code": "o = D.objects['CL_Sheet']; (len(o.modifiers), round(min((o.matrix_world @ v.co).z for v in o.data.vertices), 2) < 1.5, C.scene.frame_current)"}),
+    );
+    assert!(mesh.text.contains("(0, True, 1)"), "{}", mesh.text);
+
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "grid", "name": "CL_Banner", "location": [4, 0, 2], "rotation": [90, 0, 0],
+               "options": {"x_subdivisions": 6, "y_subdivisions": 6, "size": 1}}),
+    );
+    let pinned = mcp.ok(
+        "object",
+        json!({"action": "cloth", "objects": ["CL_Banner"], "preset": "silk", "pin": {"above_z": 2.45},
+               "frames": [1, 12], "bake": true, "options": {"use_self_collision": false, "air_damping": 2}}),
+    );
+    let b = &pinned.data["objects"][0];
+    assert_eq!(
+        b["pin"]["vertices"], 7,
+        "the top row of a 6x6-cut grid: {}",
+        pinned.text
+    );
+    assert_eq!(b["settings"]["air_damping"], 2.0);
+    assert!(
+        (b["end_z"][1].as_f64().unwrap() - b["rest_z"][1].as_f64().unwrap()).abs() < 1e-3,
+        "{}",
+        pinned.text
+    );
+    let too_long = mcp.call(
+        "object",
+        json!({"action": "cloth", "objects": ["CL_Banner"], "frames": [1, 5000], "bake": true}),
+    );
+    assert!(
+        too_long.error && too_long.text.contains("at most 1000"),
+        "{}",
+        too_long.text
+    );
+    let bad_option = mcp.call(
+        "object",
+        json!({"action": "cloth", "objects": ["CL_Banner"], "options": {"stiffness": 3}}),
+    );
+    assert!(
+        bad_option.error && bad_option.text.contains("tension_stiffness"),
+        "{}",
+        bad_option.text
+    );
+    let bad_preset = mcp.call(
+        "object",
+        json!({"action": "cloth", "objects": ["CL_Banner"], "preset": "wool"}),
+    );
+    assert!(
+        bad_preset.error && bad_preset.text.contains("cotton"),
+        "{}",
+        bad_preset.text
+    );
+    // Cloth has no dry run: asking for one refuses instead of simulating.
+    let no_dry = mcp.call(
+        "object",
+        json!({"action": "cloth", "objects": ["CL_Banner"], "dry_run": true}),
+    );
+    assert!(
+        no_dry.error
+            && no_dry
+                .text
+                .contains("dry_run is only for delete and swap_prototype"),
+        "{}",
+        no_dry.text
+    );
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn texture_sets_asset_library_swap_buffer_merge_and_cloth() {
+    let dir = std::env::temp_dir().join(format!("bmcp_e2e_assets_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut mcp = Mcp::start();
+    texture_sets_without_blender(&mut mcp, &dir);
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    let early = mcp.call("render", json!({"action": "buffer"}));
+    assert!(
+        early.error && early.text.contains("render"),
+        "{}",
+        early.text
+    );
+    texture_set_assign(&mut mcp, &dir);
+    asset_library(&mut mcp, &dir);
+    merge_files(&mut mcp, &dir);
+    swap_prototypes(&mut mcp);
+    render_buffer(&mut mcp, &dir);
+    cloth_drape(&mut mcp);
+    mcp.ok("session", json!({"action": "close"}));
+    let _ = std::fs::remove_dir_all(&dir);
+}
