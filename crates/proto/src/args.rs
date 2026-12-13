@@ -2642,7 +2642,7 @@ mod tests {
         let render = |v: Value| Op::Render(serde_json::from_value(v).unwrap());
         assert!(!render(json!({"action": "buffer"})).mutates());
         assert!(render(json!({"action": "buffer", "output": "/tmp/x"})).mutates());
-        assert!(!step("render", json!({"action": "buffer"})).to_op().is_ok());
+        assert!(step("render", json!({"action": "buffer"})).to_op().is_err());
 
         let file: FileArgs = serde_json::from_value(json!({
             "action": "merge",
