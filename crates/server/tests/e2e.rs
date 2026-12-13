@@ -7474,18 +7474,35 @@ fn merge_files(mcp: &mut Mcp, dir: &std::path::Path) {
     );
     assert_eq!(skipped.data["brought"][0]["as"], "MG_Lights");
     mcp.ok("undo", json!({}));
+    // Only the private branch should disappear when we replace Furniture.
+    let setup = r#"
+old = D.collections['MG_Furniture']
+other = coll('MG_Other', 'MG_Bench')
+shared = coll('MG_Shared', 'MG_Chair')
+other.children.link(shared)
+old.children.link(shared)
+C.scene.collection.children.unlink(shared)
+private = coll('MG_Private', 'MG_Stool')
+old.children.link(private)
+C.scene.collection.children.unlink(private)
+"#;
+    mcp.ok("exec", json!({"code": format!("{MAKE_COLL}\n{setup}")}));
     let replaced = mcp.ok(
         "file",
         json!({"action": "merge", "on_conflict": "replace", "sources": [{"path": p("b.blend"), "collections": ["MG_Furniture"], "mode": "link"}]}),
     );
     assert_eq!(
-        replaced.data["brought"][0]["replaced_objects"], 1,
+        replaced.data["brought"][0]["replaced_objects"], 2,
         "{}",
         replaced.text
     );
     let after = mcp.ok(
         "exec",
-        json!({"read_only": true, "code": "('MG_OldTable' in D.objects, D.collections['MG_Furniture'].library is not None)"}),
+        json!({"read_only": true, "code": r#"
+assert 'MG_Private' not in D.collections and 'MG_Stool' not in D.objects
+assert 'MG_Chair' in D.collections['MG_Other'].children['MG_Shared'].objects
+('MG_OldTable' in D.objects, D.collections['MG_Furniture'].library is not None)
+"#}),
     );
     assert!(after.text.contains("(False, True)"), "{}", after.text);
     let bad = mcp.call(

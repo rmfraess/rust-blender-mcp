@@ -7,7 +7,7 @@
 - `object action=swap_prototype` changes what collection-instance empties and Geometry Nodes Object/Collection inputs instance (`prototype`, `from_prototype`, `socket`), with `dry_run` and counts before and after.
 - `object action=cloth`: Cloth with Blender's presets or explicit settings, `pin` by vertex group, height or selection, colliders, `frames`, a bounded `bake` (at most 1000 frames) and `apply_at_frame`, reporting the simulation time.
 - `render action=buffer` lists the layers and passes of the last foreground render with their size and min/max/mean, and writes them (or `passes`) as EXR or PNG files, depth normalised for PNG.
-- `file action=merge` assembles the open scene from collections of several .blend files (append or link) into a target collection, resolving name clashes with `on_conflict` (rename, replace, skip), then optionally saves atomically (`save_as`) and cold-reopens the result.
+- `file action=merge` assembles the open scene from collections of several .blend files (append or link) into a target collection, resolving name clashes with `on_conflict` (rename, replace, skip), then optionally saves atomically (`save_as`) and cold-reopens the result. Replacing a collection preserves child collections and objects still used elsewhere.
 
 ## 0.5.5
 

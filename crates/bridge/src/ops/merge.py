@@ -37,27 +37,24 @@ def local_collections(a):
 
 
 def remove_collection(name):
-    """Removes a local collection, its child collections and the objects
-    that live only inside them. Returns how many objects went."""
+    """Remove the local collection and count the objects orphaned and deleted."""
     coll = bpy.data.collections.get(name)
     if coll is None or coll.library is not None:
         return 0
-    tree = [coll]
-    i = 0
-    while i < len(tree):
-        for ch in tree[i].children:
-            if ch.library is None and ch not in tree:
-                tree.append(ch)
-        i += 1
-    inside = set(c.name for c in tree)
-    objs = [o for o in coll.all_objects
-            if all(uc.name in inside for uc in o.users_collection)]
-    n = len(objs)
-    for o in objs:
-        bpy.data.objects.remove(o)
-    for c in reversed(tree):
-        bpy.data.collections.remove(c)
-    return n
+    pending = [coll]
+    removed = 0
+    while pending:
+        parent = pending.pop()
+        children = list(parent.children)
+        objects = list(parent.objects)
+        # Unlink first: a child shared with another parent still has users.
+        bpy.data.collections.remove(parent)
+        for obj in objects:
+            if obj.library is None and obj.users == 0:
+                bpy.data.objects.remove(obj)
+                removed += 1
+        pending.extend(c for c in children if c.library is None and c.users == 0)
+    return removed
 
 
 def execute(a):
