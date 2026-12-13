@@ -151,8 +151,10 @@ pub struct ExecArgs {
     /// Short name for the undo step, shown in Blender's undo history.
     #[serde(default)]
     pub label: Option<String>,
-    /// Set when the script only inspects: skips the undo step and the diff.
-    /// It does not limit the script, so a read-only server refuses exec anyway.
+    /// Set when the script only inspects (use it for every query): skips the
+    /// undo step and the diff, and leaves the file unmarked. A read-write
+    /// call marks the file changed even when no change is detected. It does
+    /// not limit the script, so a read-only server refuses exec anyway.
     #[serde(default)]
     pub read_only: bool,
     /// Seconds before the script is interrupted (default 300, 0 = no limit).
@@ -184,7 +186,9 @@ pub struct SceneArgs {
     /// Only selected objects.
     #[serde(default)]
     pub selected: bool,
-    /// Maximum objects listed (default 100).
+    /// Maximum objects listed (default 100; a long reply also stops near
+    /// 100 KB and names the next offset; a row bigger than that alone is
+    /// left out with a note).
     #[serde(default)]
     pub limit: Option<usize>,
     /// Objects to skip, for paging.
@@ -467,6 +471,11 @@ pub enum RenderAction {
     Configure,
     /// The last foreground render (action=run): its layers and passes with size and min/max/mean; with output, write `passes` (default all) as EXR or PNG files (depth normalised for PNG).
     Buffer,
+    /// Post-process saved images (files) in a background Blender, scene untouched:
+    /// denoise (guides default to a multilayer EXR's denoising passes), effects,
+    /// view transform, look, exposures, .cube LUT. Writes exr for linear input
+    /// without display settings, else 16-bit png.
+    Post,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -514,7 +523,7 @@ pub struct RenderArgs {
     /// configure: resolution scale in percent (1..1000).
     #[serde(default)]
     pub percentage: Option<u32>,
-    /// Denoise the render (Cycles).
+    /// Denoise the render (Cycles); post: OIDN denoise.
     #[serde(default)]
     pub denoise: Option<bool>,
     /// configure: Cycles adaptive sampling noise threshold; 0 turns it off.
@@ -532,10 +541,10 @@ pub struct RenderArgs {
     /// Render only [x0, y0, x1, y1] in 0..1 from the top-left; configure [0,0,1,1] clears.
     #[serde(default)]
     pub region: Option<[f32; 4]>,
-    /// configure: colour management view transform, e.g. AgX, Filmic, Standard.
+    /// configure, post: colour management view transform, e.g. AgX, Filmic, Standard.
     #[serde(default)]
     pub view_transform: Option<String>,
-    /// configure: exposure in EV.
+    /// configure, post: exposure in EV.
     #[serde(default)]
     pub exposure: Option<f32>,
     /// configure: scene properties by path, e.g. {"render.use_motion_blur": false}.
@@ -563,8 +572,8 @@ pub struct RenderArgs {
     /// Keep an existing output that passes a header and size check.
     #[serde(default)]
     pub skip_existing: bool,
-    /// png, jpeg, exr, exr_multilayer, tiff, or mp4 (frames only); buffer: exr
-    /// (default) or png.
+    /// png, jpeg, exr, exr_multilayer, tiff, or mp4 (frames only).
+    /// buffer: exr (default) or png; post: exr, png or jpeg.
     #[serde(default)]
     pub file_format: Option<String>,
     /// Bits per channel: 8 or 16 (png, tiff), 8 (jpeg, mp4), 16 or 32 (exr).
@@ -573,12 +582,72 @@ pub struct RenderArgs {
     /// With region: write only the region's pixels.
     #[serde(default)]
     pub crop_to_region: Option<bool>,
-    /// Extra tonemapped copies in stops, e.g. [-1, 1].
+    /// Extra tonemapped copies in stops, e.g. [-1, 1]; post: one output per offset.
     #[serde(default)]
     pub exposures: Vec<f64>,
     /// image: a pass PNG instead of the beauty.
     #[serde(default)]
     pub pass: Option<String>,
+    /// post: image files or globs (* and ? in the file name) to process.
+    #[serde(default)]
+    pub files: Option<Vec<String>>,
+    /// post: folder for the results. Default: next to each input.
+    #[serde(default)]
+    pub output_dir: Option<String>,
+    /// post: added to each output name (default "_post", plus _ev-1 etc. for exposures).
+    #[serde(default)]
+    pub suffix: Option<String>,
+    /// post denoise: albedo guide, a pass of the input or an image file.
+    #[serde(default)]
+    pub albedo: Option<String>,
+    /// post denoise: normal guide, given like albedo (needs an albedo).
+    #[serde(default)]
+    pub normal: Option<String>,
+    /// post denoise: none, fast or accurate (default) guide prefiltering.
+    #[serde(default)]
+    pub prefilter: Option<String>,
+    /// post: look of the view transform, e.g. "AgX - Punchy".
+    #[serde(default)]
+    pub look: Option<String>,
+    /// post: display gamma (default 1).
+    #[serde(default)]
+    pub gamma: Option<f32>,
+    /// post: .cube LUT (3D or 1D) for the display image (png or jpg).
+    #[serde(default)]
+    pub lut: Option<String>,
+    /// post: glare, vignette, chromatic aberration and sharpening.
+    #[serde(default)]
+    pub effects: Option<PostEffects>,
+    /// post: also save and return a before/after contact sheet.
+    #[serde(default)]
+    pub sheet: bool,
+}
+
+/// Effects of render action=post, applied after the denoise in this order.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PostEffects {
+    /// Glare type: fog_glow, streaks, bloom, ghosts or simple_star.
+    #[serde(default)]
+    pub glare: Option<String>,
+    /// Glare: linear brightness above which pixels glow (default 1).
+    #[serde(default)]
+    pub threshold: Option<f32>,
+    /// Glare: strength 0..1 (default 1).
+    #[serde(default)]
+    pub strength: Option<f32>,
+    /// Chromatic aberration: lens dispersion 0..1.
+    #[serde(default)]
+    pub dispersion: Option<f32>,
+    /// Sharpening 0..1.
+    #[serde(default)]
+    pub sharpen: Option<f32>,
+    /// Darkening of the corners 0..1.
+    #[serde(default)]
+    pub vignette: Option<f32>,
+    /// Vignette shape: 0 follows the frame, 1 is a circle (default 0.5).
+    #[serde(default)]
+    pub roundness: Option<f32>,
 }
 
 /// What the bridge handler takes; the tool argument is the action in the merged struct.
@@ -2172,6 +2241,13 @@ pub struct MeasureArgs {
     /// For check heavy: report render subdivision above this (default 2).
     #[serde(default)]
     pub max_subdiv: Option<u32>,
+    /// For bounds: most objects listed (default 200; a long reply also
+    /// stops near 100 KB).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// For bounds: objects to skip, for paging.
+    #[serde(default)]
+    pub offset: usize,
 }
 
 impl MeasureArgs {
@@ -2541,10 +2617,15 @@ mod tests {
         assert!(!render("status").mutates());
         assert!(render("configure").mutates());
         assert!(render("run").mutates());
+        // post writes files, and only the server runs it.
+        assert!(render("post").mutates());
         let ok = |args: Value| step("render", args).to_op().is_ok();
         assert!(ok(json!({"action": "configure", "samples": 8})));
         assert!(ok(json!({"action": "settings"})));
         assert!(!ok(json!({"action": "run"})));
+        assert!(!ok(
+            json!({"action": "post", "files": ["a.exr"], "denoise": true})
+        ));
         assert!(!ok(json!({})));
     }
 
@@ -2605,6 +2686,28 @@ mod tests {
             assert!(lib(action, None).mutates(), "{action:?}");
         }
         assert_eq!(lib(LibraryAction::Mark, None).name(), "library");
+    }
+
+    #[test]
+    fn post_arguments_parse_with_nested_effects() {
+        let a: RenderArgs = serde_json::from_value(json!({
+            "action": "post",
+            "files": ["renders/*.exr"],
+            "denoise": true,
+            "exposures": [-1, 0, 1],
+            "effects": {"glare": "fog_glow", "vignette": 0.3},
+            "sheet": true
+        }))
+        .unwrap();
+        assert_eq!(a.action, RenderAction::Post);
+        assert_eq!(a.files.as_deref(), Some(&["renders/*.exr".to_string()][..]));
+        assert_eq!(a.exposures, [-1.0, 0.0, 1.0]);
+        let fx = a.effects.unwrap();
+        assert_eq!(fx.glare.as_deref(), Some("fog_glow"));
+        assert_eq!(fx.vignette, Some(0.3));
+        assert!(fx.sharpen.is_none() && a.sheet);
+        let plain: RenderArgs = serde_json::from_value(json!({})).unwrap();
+        assert!(!plain.sheet && plain.effects.is_none());
     }
 
     #[test]
@@ -2748,5 +2851,19 @@ mod tests {
         assert!(!render(RenderAction::Image).mutates());
         assert!(render(RenderAction::Run).mutates());
         assert!(render(RenderAction::Start).mutates());
+    }
+    #[test]
+    fn bounds_pagination_is_optional_and_read_only() {
+        let old: MeasureArgs =
+            serde_json::from_value(serde_json::json!({"action": "bounds"})).unwrap();
+        assert_eq!(old.limit, None);
+        assert_eq!(old.offset, 0);
+        let paged: MeasureArgs = serde_json::from_value(serde_json::json!({
+            "action": "bounds", "limit": 17, "offset": 200
+        }))
+        .unwrap();
+        assert_eq!(paged.limit, Some(17));
+        assert_eq!(paged.offset, 200);
+        assert!(!Op::Measure(paged).mutates());
     }
 }

@@ -7,8 +7,8 @@ use crate::ops::io::{call_op, op_kwargs};
 use crate::ops::look::bounds;
 use crate::ops::measure::{Surfaces, clearance, depsgraph, j3, r6, tilt_deg, unit, world_points};
 use crate::ops::util::{
-    assign_material, ensure_collection, matrix, move_to_collection, object_mode, rad, real_users,
-    remove_orphans, select_only, set_parent, update,
+    UsersCollection, assign_material, ensure_collection, matrix, move_to_collection, object_mode,
+    rad, real_users, remove_orphans, select_only, set_parent, update,
 };
 use crate::px::{Obj, Px, bpy, foreach_get_f32, foreach_set_f32, json_to_py, num, py_to_json};
 use crate::rna::{assign, floats};
@@ -712,6 +712,10 @@ fn duplicate(py: Python<'_>, a: &ObjectArgs, objs: &[Obj<'_>]) -> OpResult {
         None => None,
     };
     let linked = a.linked.unwrap_or(false);
+    let holders = target
+        .is_none()
+        .then(|| UsersCollection::new(py))
+        .transpose()?;
     let mut made = Vec::new();
     for o in objs {
         let copy = o.call_method0("copy")?;
@@ -721,12 +725,13 @@ fn duplicate(py: Python<'_>, a: &ObjectArgs, objs: &[Obj<'_>]) -> OpResult {
         match &target {
             Some(c) => c.g("objects")?.call_method1("link", (&copy,))?,
             None => {
-                let colls = o.g("users_collection")?.each()?;
+                let colls = holders.as_ref().map(|h| h.of(o)).transpose()?;
+                let colls = colls.unwrap_or_default();
                 if colls.is_empty() {
                     scene_coll.g("objects")?.call_method1("link", (&copy,))?;
                 }
-                for c in colls {
-                    c.g("objects")?.call_method1("link", (&copy,))?;
+                for h in colls {
+                    h.coll.g("objects")?.call_method1("link", (&copy,))?;
                 }
                 copy.clone()
             }
@@ -1359,8 +1364,9 @@ pub fn run(py: Python<'_>, a: &ObjectArgs) -> OpResult {
             let cname = coll.string("name")?;
             let reply = match mode.as_str() {
                 "move" => {
+                    let holders = UsersCollection::new(py)?;
                     for o in &objs {
-                        move_to_collection(o, &coll)?;
+                        holders.move_to(o, &coll)?;
                     }
                     Ok(Reply::text(format!(
                         "Moved {} object(s) into collection {cname}.",

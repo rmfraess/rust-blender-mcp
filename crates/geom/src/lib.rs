@@ -245,14 +245,14 @@ pub fn analyze(m: &MeshData) -> Analysis {
     // Edges: boundary, non-manifold, wire, zero length. Shells via union-find.
     let mut parent: Vec<u32> = (0..nv as u32).collect();
     let mut used = vec![false; nv];
-    for e in 0..ne {
+    for (e, &faces) in edge_faces.iter().enumerate() {
         let (v0, v1) = (m.edges[e * 2] as usize, m.edges[e * 2 + 1] as usize);
         if v0 >= nv || v1 >= nv {
             continue;
         }
         used[v0] = true;
         used[v1] = true;
-        match edge_faces[e] {
+        match faces {
             0 => a.wire_edges += 1,
             1 => a.boundary_edges += 1,
             2 => {}
@@ -565,6 +565,17 @@ pub fn plane_section(
                 pa[2] + (pb[2] - pa[2]) * t,
             ]);
         }
+        // A concave face can cross the plane more than twice. Its pieces
+        // pair up in order along the cut line, not in order around the face.
+        if hits.len() > 2 {
+            let o = hits[0];
+            let along = hits
+                .iter()
+                .map(|h| sub(*h, o))
+                .max_by(|a, b| dot(*a, *a).total_cmp(&dot(*b, *b)))
+                .unwrap_or_default();
+            hits.sort_by(|a, b| dot(sub(*a, o), along).total_cmp(&dot(sub(*b, o), along)));
+        }
         for [a, b] in hits.as_chunks::<2>().0 {
             out.push((*a, *b));
         }
@@ -822,6 +833,35 @@ mod tests {
         assert!(plane_section(&co, &faces, [0.0, 0.0, 2.0], [0.0, 0.0, 1.0]).is_empty());
         let diag = plane_section(&co, &faces, [0.5, 0.5, 0.5], [1.0, 1.0, 1.0]);
         assert_eq!(diag.len(), 6);
+    }
+
+    #[test]
+    fn section_of_a_concave_face_stays_inside_it() {
+        // An arch: two legs joined on top, one concave 8-gon. The plane y = 1
+        // cuts both legs and crosses the face four times.
+        let co: Vec<f64> = [
+            (0., 0.),
+            (1., 0.),
+            (1., 2.),
+            (2., 2.),
+            (2., 0.),
+            (3., 0.),
+            (3., 3.),
+            (0., 3.),
+        ]
+        .iter()
+        .flat_map(|(x, y)| [*x, *y, 0.0])
+        .collect();
+        let face: Vec<usize> = (0..8).collect();
+        for f in [face.clone(), face.into_iter().rev().collect()] {
+            let mut segs: Vec<[f64; 2]> =
+                plane_section(&co, &[f], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0])
+                    .iter()
+                    .map(|(a, b)| [a[0].min(b[0]), a[0].max(b[0])])
+                    .collect();
+            segs.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            assert_eq!(segs, vec![[0.0, 1.0], [2.0, 3.0]]);
+        }
     }
 
     #[test]

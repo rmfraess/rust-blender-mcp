@@ -5,7 +5,7 @@ use crate::error::{OpErr, OpResult, invalid};
 use crate::kwargs;
 use crate::lookup::by_name;
 use crate::ops::modifier::{gn_inputs, input_values};
-use crate::ops::util::{move_to_collection, remove_orphans, update};
+use crate::ops::util::{UsersCollection, remove_orphans, update};
 use crate::px::{Obj, Px, bpy};
 use bmcp_proto::{ObjectArgs, Reply};
 use pyo3::prelude::*;
@@ -472,10 +472,11 @@ pub fn delete(py: Python<'_>, a: &ObjectArgs, objs: &[Obj<'_>]) -> OpResult {
     }
     let mut datas = Vec::new();
     let objects = bpy(py)?.path("data.objects")?;
+    let holders = keep_data.then(|| UsersCollection::new(py)).transpose()?;
     for o in &doomed {
-        if keep_data {
-            for c in o.g("users_collection")?.each()? {
-                c.g("objects")?.call_method1("unlink", (o,))?;
+        if let Some(holders) = &holders {
+            for h in holders.of(o)? {
+                h.coll.g("objects")?.call_method1("unlink", (o,))?;
             }
             continue;
         }
@@ -728,8 +729,9 @@ pub fn collection(py: Python<'_>, a: &ObjectArgs, mode: &str, objs: &[Obj<'_>]) 
             }
             let made = colls.call_method1("new", (name,))?;
             parent.g("children")?.call_method1("link", (&made,))?;
+            let holders = UsersCollection::new(py)?;
             for o in objs {
-                move_to_collection(o, &made)?;
+                holders.move_to(o, &made)?;
             }
             let mut t = format!(
                 "Created collection {} under {}",

@@ -10,6 +10,7 @@ use crate::ops::identity::mesh_print;
 use crate::ops::inventory::{census, check_cancel, image_mem, render_extra_levels, used_images};
 use crate::ops::object_admin::PROXY_MODIFIER;
 use crate::ops::scene::mesh_counts;
+use crate::ops::util::UsersCollection;
 use crate::px::{Obj, Px, bpy};
 use bmcp_geom::{Fnv, human_bytes as mb, megabytes, render_bytes, subdivision_factor};
 use bmcp_proto::{CheckArgs, Reply};
@@ -42,16 +43,11 @@ fn rendered_collections(py: Python<'_>) -> PyResult<HashSet<String>> {
     Ok(out)
 }
 
-fn renders(o: &Obj<'_>, rendered: &HashSet<String>) -> PyResult<bool> {
+fn renders(o: &Obj<'_>, rendered: &HashSet<String>, colls: &UsersCollection<'_>) -> PyResult<bool> {
     if o.b("hide_render")? {
         return Ok(false);
     }
-    for c in o.g("users_collection")?.each()? {
-        if rendered.contains(&c.string("name_full")?) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(colls.of(o)?.iter().any(|h| rendered.contains(&h.name_full)))
 }
 
 fn count(n: u64) -> String {
@@ -112,6 +108,7 @@ pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
         ..
     } = dedupe::plan(py, dedupe::KINDS)?;
     let rendered = rendered_collections(py)?;
+    let colls = UsersCollection::new(py)?;
     let objects = bpy(py)?.path("context.scene.objects")?.each()?;
 
     let mut rows = Vec::new();
@@ -170,7 +167,7 @@ pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
                 }
             }
         };
-        let renders_now = renders(o, &rendered)?;
+        let renders_now = renders(o, &rendered, &colls)?;
         let visible = o
             .call_method0("visible_get")
             .and_then(|v| v.is_truthy())

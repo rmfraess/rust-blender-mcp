@@ -60,6 +60,12 @@ def _bmcp_curve_hash(cu):
 def _bmcp_fingerprint(scene):
     cache = {}
     out = {}
+    # Collections per object in one pass: users_collection rescans every
+    # collection on each call, which is quadratic on a big scene.
+    held = {}
+    for c in list(bpy.data.collections) + [s.collection for s in bpy.data.scenes]:
+        for ob in c.objects:
+            held.setdefault(ob.as_pointer(), []).append(c.name_full)
     for o in scene.objects:
         d = o.data
         geometry = None
@@ -93,7 +99,7 @@ def _bmcp_fingerprint(scene):
                            "hidden": hidden},
             "modifiers": [f"{m.name} ({m.type}{'' if m.show_viewport else ', off in viewport'}"
                           f"{'' if m.show_render else ', off in render'})" for m in o.modifiers],
-            "collections": sorted(c.name_full for c in o.users_collection),
+            "collections": sorted(held.get(o.as_pointer(), ())),
         }
     return out
 "#;

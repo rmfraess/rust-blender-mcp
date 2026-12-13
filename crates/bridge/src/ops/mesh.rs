@@ -111,9 +111,8 @@ fn get_inner(a: &MeshGetArgs, b: &Borrowed<'_>) -> OpResult {
         let m: Vec<Vec<f64>> = b.object.g("matrix_world")?.extract()?;
         for i in 0..d.verts() {
             let p = d.point(i);
-            for r in 0..3 {
-                d.co[i * 3 + r] =
-                    (m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3]) as f32;
+            for (r, row) in m.iter().take(3).enumerate() {
+                d.co[i * 3 + r] = (row[0] * p[0] + row[1] * p[1] + row[2] * p[2] + row[3]) as f32;
             }
         }
     }

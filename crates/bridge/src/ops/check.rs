@@ -5,12 +5,12 @@
 use crate::error::{OpErr, OpResult};
 use crate::lookup;
 use crate::ops::mesh::{Borrowed, read};
+use crate::ops::stat;
 use crate::px::{Obj, Px, bpy, num};
 use crate::rna::floats;
 use bmcp_geom::analyze;
 use bmcp_proto::{CheckArgs, CheckProfile, Reply};
 use pyo3::prelude::*;
-use std::path::Path;
 
 const GAME_TRIS: usize = 100_000;
 
@@ -45,7 +45,9 @@ fn audit_scene(py: Python<'_>, a: &CheckArgs) -> OpResult {
     let mut warnings = Vec::new();
     let mut info = Vec::new();
 
-    // 1. Missing external images & broken linked libraries
+    // 1. Missing external images & broken linked libraries. Paths are
+    // gathered first and stat'ed together off the main thread.
+    let mut external: Vec<(String, String)> = Vec::new();
     for img in data.g("images")?.each()? {
         let source = img.string("source").unwrap_or_default();
         if matches!(source.as_str(), "GENERATED" | "VIEWER") || !img.g("packed_file")?.is_none() {
@@ -56,9 +58,10 @@ fn audit_scene(py: Python<'_>, a: &CheckArgs) -> OpResult {
             continue;
         }
         let abs: String = abspath_fn.call1((&raw,))?.extract().unwrap_or(raw.clone());
-        if !Path::new(&abs).is_file() {
-            errors.push(format!("missing image '{}': {raw}", img.string("name")?));
-        }
+        external.push((
+            format!("missing image '{}': {raw}", img.string("name")?),
+            abs,
+        ));
     }
     for lib in data.g("libraries")?.each()? {
         let raw = lib.string("filepath").unwrap_or_default();
@@ -66,8 +69,15 @@ fn audit_scene(py: Python<'_>, a: &CheckArgs) -> OpResult {
             continue;
         }
         let abs: String = abspath_fn.call1((&raw,))?.extract().unwrap_or(raw.clone());
-        if !Path::new(&abs).is_file() {
-            errors.push(format!("missing library '{}': {raw}", lib.string("name")?));
+        external.push((
+            format!("missing library '{}': {raw}", lib.string("name")?),
+            abs,
+        ));
+    }
+    let checked = stat::check(py, external.iter().map(|e| e.1.clone()).collect());
+    for (message, abs) in external {
+        if !checked.is_file(&abs) {
+            errors.push(message);
         }
     }
 
@@ -223,7 +233,11 @@ fn audit_scene(py: Python<'_>, a: &CheckArgs) -> OpResult {
         info.push(format!("orphan datablocks: {}", orphan_parts.join(", ")));
     }
 
-    let mut out = format!("Scene audit ({} object(s)):\n", objects.len());
+    let mut out = format!(
+        "Scene audit ({} object(s){}):\n",
+        objects.len(),
+        checked.line()
+    );
     for e in &errors {
         out.push_str(&format!("  ERROR {e}\n"));
     }

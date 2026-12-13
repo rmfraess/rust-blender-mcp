@@ -243,22 +243,28 @@ impl Dump {
             }
             match kind.as_str() {
                 "COLLECTION" => {
-                    let items = value.each().unwrap_or_default();
-                    let labels: Vec<String> =
-                        items.iter().take(MAX_ITEMS).map(Self::item_label).collect();
-                    let more = if items.len() > MAX_ITEMS {
-                        format!(", ... {} more", items.len() - MAX_ITEMS)
+                    // Only the shown items are read: a mesh's vertices,
+                    // loops or corner normals run to millions, and making a
+                    // Python object of each took seconds and a gigabyte.
+                    let items: Vec<Obj<'_>> = value
+                        .try_iter()
+                        .map(|it| it.take(MAX_ITEMS).filter_map(Result::ok).collect())
+                        .unwrap_or_default();
+                    let count = value.len().unwrap_or(items.len());
+                    let labels: Vec<String> = items.iter().map(Self::item_label).collect();
+                    let more = if count > items.len() {
+                        format!(", ... {} more", count - items.len())
                     } else {
                         String::new()
                     };
                     if !self.line(
                         indent,
-                        &format!("{id}: [{}] {}{more}", items.len(), labels.join(", ")),
+                        &format!("{id}: [{count}] {}{more}", labels.join(", ")),
                     ) {
                         return Ok(());
                     }
                     if depth > 0 {
-                        for item in items.iter().take(MAX_ITEMS) {
+                        for item in &items {
                             if item.is_instance(&id_type)? {
                                 continue;
                             }

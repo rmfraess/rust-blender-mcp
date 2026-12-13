@@ -259,7 +259,11 @@ pub fn run(py: Python<'_>, job: &Job, a: &ExecArgs) -> OpResult {
                 crate::prof::mark("snapshot2");
                 match snapshot::diff(&before, &after) {
                     Some(d) => text.push_str(&format!("changes:\n{d}\n")),
-                    None => text.push_str("changes: none detected\n"),
+                    // The snapshot cannot see every change, so the file is
+                    // marked changed anyway; queries belong in read_only.
+                    None => text.push_str(
+                        "changes: none detected (file marked as changed; use read_only=true for queries)\n",
+                    ),
                 }
             }
             if text.is_empty() {

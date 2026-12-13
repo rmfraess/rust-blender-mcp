@@ -4,6 +4,7 @@ use crate::error::{OpErr, describe, invalid};
 use crate::kwargs;
 use crate::px::{Obj, Px, bpy};
 use pyo3::prelude::*;
+use std::collections::HashMap;
 
 /// Recomputes world matrices after data-level changes.
 pub fn update(py: Python<'_>) {
@@ -130,6 +131,76 @@ pub fn move_to_collection(o: &Obj<'_>, coll: &Obj<'_>) -> PyResult<()> {
     }
     coll.g("objects")?.call_method1("link", (o,))?;
     Ok(())
+}
+
+/// One collection of a [`UsersCollection`] map.
+pub struct Holder<'py> {
+    pub coll: Obj<'py>,
+    pub name: String,
+    pub name_full: String,
+}
+
+/// The collections that hold each object, in the order `users_collection`
+/// lists them: bpy.data.collections, then each scene's master collection.
+/// `users_collection` scans every collection on each call, so a loop that
+/// reads it per object is O(objects x collections) (minutes on a scene of
+/// 20,000 objects); this map reads every collection once per call.
+/// Valid until collections are added, removed or relinked, except that
+/// moving or unlinking an object leaves the other objects' entries right.
+pub struct UsersCollection<'py> {
+    holders: Vec<Holder<'py>>,
+    of: HashMap<usize, Vec<u32>>,
+}
+
+/// The address of a Blender struct, unique while it lives.
+pub fn pointer(o: &Obj<'_>) -> PyResult<usize> {
+    o.call_method0("as_pointer")?.extract()
+}
+
+impl<'py> UsersCollection<'py> {
+    pub fn new(py: Python<'py>) -> PyResult<Self> {
+        let data = bpy(py)?.g("data")?;
+        let mut colls = data.g("collections")?.each()?;
+        for scene in data.g("scenes")?.each()? {
+            colls.push(scene.g("collection")?);
+        }
+        let mut holders = Vec::with_capacity(colls.len());
+        let mut of: HashMap<usize, Vec<u32>> = HashMap::new();
+        for (at, coll) in colls.into_iter().enumerate() {
+            for o in coll.g("objects")?.try_iter()? {
+                of.entry(pointer(&o?)?).or_default().push(at as u32);
+            }
+            holders.push(Holder {
+                name: coll.string("name")?,
+                name_full: coll.string("name_full")?,
+                coll,
+            });
+        }
+        Ok(Self { holders, of })
+    }
+
+    /// The collections that hold `o` (none for an object in no collection).
+    pub fn of(&self, o: &Obj<'_>) -> PyResult<Vec<&Holder<'py>>> {
+        Ok(self
+            .of
+            .get(&pointer(o)?)
+            .map(|at| at.iter().map(|i| &self.holders[*i as usize]).collect())
+            .unwrap_or_default())
+    }
+
+    /// The names of the collections that hold `o`.
+    pub fn names(&self, o: &Obj<'_>) -> PyResult<Vec<String>> {
+        Ok(self.of(o)?.iter().map(|h| h.name.clone()).collect())
+    }
+
+    /// move_to_collection, with this map instead of users_collection.
+    pub fn move_to(&self, o: &Obj<'_>, coll: &Obj<'_>) -> PyResult<()> {
+        for h in self.of(o)? {
+            h.coll.g("objects")?.call_method1("unlink", (o,))?;
+        }
+        coll.g("objects")?.call_method1("link", (o,))?;
+        Ok(())
+    }
 }
 
 /// Sets or clears the parent without moving the child in world space.

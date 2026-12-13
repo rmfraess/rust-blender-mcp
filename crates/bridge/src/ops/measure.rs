@@ -3,6 +3,7 @@
 
 use crate::error::{OpErr, OpResult, describe, invalid};
 use crate::lookup;
+use crate::ops::budget::{Budget, REPLY_BYTES, more_line};
 use crate::ops::look::{Bounds, bounds, pick_targets};
 use crate::ops::util::{matrix, translation, update};
 use crate::px::{Obj, Px, bpy, foreach_get_i32, num};
@@ -720,9 +721,9 @@ impl Extent {
         }
     }
     fn add(&mut self, p: V3) {
-        for k in 0..3 {
-            self.min[k] = self.min[k].min(p[k]);
-            self.max[k] = self.max[k].max(p[k]);
+        for (k, c) in p.into_iter().enumerate() {
+            self.min[k] = self.min[k].min(c);
+            self.max[k] = self.max[k].max(c);
         }
     }
 }
@@ -1382,16 +1383,36 @@ pub fn run(py: Python<'_>, a: &MeasureArgs) -> OpResult {
             if objs.is_empty() {
                 return Ok(Reply::text("No visible objects."));
             }
+            if a.offset >= objs.len() {
+                return Err(invalid(format!(
+                    "offset {} is past the last of {} object(s)",
+                    a.offset,
+                    objs.len()
+                )));
+            }
+            // One line per object, up to limit (default 200) and the reply budget.
+            let mut budget = Budget::new(REPLY_BYTES);
             let mut lines = Vec::new();
-            for o in objs.iter().take(200) {
+            for o in objs
+                .iter()
+                .skip(a.offset)
+                .take(a.limit.unwrap_or(200).max(1))
+            {
                 let b = one_bounds(py, o)?;
-                lines.push(format!(
+                let line = format!(
                     "{}: min {} max {} size {}",
                     o.string("name")?,
                     p3(&b.min),
                     p3(&b.max),
                     p3(&b.size())
-                ));
+                );
+                if !budget.take(line.len() + 1) {
+                    break;
+                }
+                lines.push(line);
+            }
+            if let Some(more) = more_line(objs.len(), a.offset, lines.len(), budget.full()) {
+                lines.push(more);
             }
             if objs.len() > 1 {
                 let all = bounds(py, &objs)?.unwrap();

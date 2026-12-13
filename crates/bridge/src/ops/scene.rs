@@ -2,6 +2,8 @@
 
 use crate::error::{OpErr, OpResult, invalid};
 use crate::lookup::{by_name, glob};
+use crate::ops::budget::{Budget, REPLY_BYTES, left_out, more_line};
+use crate::ops::util::UsersCollection;
 use crate::px::{Obj, Px, bpy, num};
 use crate::rna::floats;
 use bmcp_proto::{Reply, SceneArgs};
@@ -58,7 +60,11 @@ fn collection_tree(coll: &Obj<'_>, depth: usize, out: &mut Vec<String>) -> PyRes
     Ok(())
 }
 
-fn object_line(o: &Obj<'_>, fields: &[String]) -> PyResult<String> {
+fn object_line(
+    o: &Obj<'_>,
+    fields: &[String],
+    colls: Option<&UsersCollection<'_>>,
+) -> PyResult<String> {
     let kind = o.string("type")?;
     let mut parts = vec![o.string("name")?, kind.clone()];
     for f in fields {
@@ -110,7 +116,11 @@ fn object_line(o: &Obj<'_>, fields: &[String]) -> PyResult<String> {
             }
             "coll" => parts.push(format!(
                 "in [{}]",
-                names(&o.g("users_collection")?)?.join(", ")
+                match colls {
+                    Some(map) => map.names(o)?,
+                    None => names(&o.g("users_collection")?)?,
+                }
+                .join(", ")
             )),
             "vis" => {
                 let mut flags = Vec::new();
@@ -321,41 +331,75 @@ pub fn run(py: Python<'_>, a: &SceneArgs) -> OpResult {
     } else {
         a.fields.clone()
     };
-    let shown: Vec<&(String, Obj<'_>)> = rows.iter().skip(a.offset).take(limit).collect();
     let rich = crate::ops::scene_inventory::Columns::new(py, &fields)?;
+    let holders = fields
+        .iter()
+        .any(|f| f == "coll")
+        .then(|| UsersCollection::new(py))
+        .transpose()?;
     let mut rich_rows = Vec::new();
     if total == 0 {
         out.push_str("objects: none match\n");
     } else {
+        // Rows stop at the caller's limit or at the reply budget, whichever
+        // comes first.
+        let mut budget = Budget::new(REPLY_BYTES);
+        let mut lines = String::new();
+        let mut shown = 0;
+        for (name, o) in rows.iter().skip(a.offset).take(limit) {
+            let mut line = object_line(o, &fields, holders.as_ref())?;
+            let mut row = None;
+            if let Some(cols) = &rich {
+                let (parts, data) = cols.row(o)?;
+                for p in parts {
+                    line.push_str("  ");
+                    line.push_str(&p);
+                }
+                row = Some(Value::Object(data));
+            }
+            line.push('\n');
+            let mut bytes = line.len() + row.as_ref().map_or(0, |r| r.to_string().len());
+            if budget.too_big(bytes) {
+                // One row over the whole budget (megabytes of custom
+                // properties): a short record takes its place.
+                let kind = o.string("type")?;
+                let note = left_out(bytes);
+                line = format!(
+                    "{name}  {kind}  {note}; read it with inspect target=\"object:{name}\"\n"
+                );
+                row = row.map(|_| json!({"name": name, "type": kind, "omitted_bytes": bytes}));
+                bytes = line.len() + row.as_ref().map_or(0, |r| r.to_string().len());
+            }
+            if !budget.take(bytes) {
+                break;
+            }
+            lines.push_str(&line);
+            rich_rows.extend(row);
+            shown += 1;
+        }
         out.push_str(&format!(
             "objects {}-{} of {}:\n",
             a.offset + 1,
-            a.offset + shown.len(),
+            a.offset + shown,
             total
         ));
-        for (_, o) in &shown {
-            out.push_str(&object_line(o, &fields)?);
-            if let Some(cols) = &rich {
-                let (parts, row) = cols.row(o)?;
-                for p in parts {
-                    out.push_str("  ");
-                    out.push_str(&p);
-                }
-                rich_rows.push(Value::Object(row));
-            }
+        out.push_str(&lines);
+        if let Some(more) = more_line(total, a.offset, shown, budget.full()) {
+            out.push_str(&more);
             out.push('\n');
-        }
-        if a.offset + shown.len() < total {
-            out.push_str(&format!(
-                "... {} more (use offset={})\n",
-                total - a.offset - shown.len(),
-                a.offset + shown.len()
-            ));
         }
     }
     Ok(Reply {
         text: out,
-        data: rich.map(|_| json!({"total": total, "offset": a.offset, "objects": rich_rows})),
+        data: rich.map(|_| {
+            let end = a.offset + rich_rows.len();
+            let mut data = json!({"total": total, "offset": a.offset, "objects": rich_rows});
+            // Absent at the end of the list, as in every other paged listing.
+            if end < total {
+                data["next_offset"] = json!(end);
+            }
+            data
+        }),
         ..Default::default()
     })
 }

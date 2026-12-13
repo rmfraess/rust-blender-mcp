@@ -3,6 +3,7 @@ mod client;
 mod images;
 mod jobs;
 mod order;
+mod post;
 mod review;
 mod schema;
 mod sessions;

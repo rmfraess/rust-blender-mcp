@@ -4,6 +4,7 @@
 //! variants), each with its size and SHA-256.
 
 use super::render::{Prepared, object, set_format};
+use super::util::UsersCollection;
 use crate::error::{OpErr, invalid};
 use crate::px::{Obj, Px, Saved, bpy};
 use crate::{kwargs, lookup};
@@ -395,16 +396,15 @@ pub fn make_light_groups<'py>(
     // What each light belongs to: its own name, or its first collection.
     let mut bases: Vec<String> = Vec::new();
     let mut of_light: Vec<usize> = Vec::new();
+    let holders = UsersCollection::new(scene.py())?;
     for light in &lights {
         let base = if mode == "per_light" {
             light.string("name")?
         } else {
-            light
-                .g("users_collection")?
-                .each()?
-                .first()
-                .map(|c| c.string("name"))
-                .transpose()?
+            holders
+                .names(light)?
+                .into_iter()
+                .next()
                 .unwrap_or_else(|| "Scene".into())
         };
         let at = bases.iter().position(|b| *b == base).unwrap_or_else(|| {

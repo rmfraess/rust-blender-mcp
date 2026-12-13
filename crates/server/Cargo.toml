@@ -16,7 +16,7 @@ name = "rust-blender-mcp"
 path = "src/main.rs"
 
 [dependencies]
-bmcp-proto = { package = "rust-blender-mcp-proto", path = "../proto", version = "0.5.0", features = ["schema"] }
+bmcp-proto = { package = "rust-blender-mcp-proto", path = "../proto", version = "0.5.5", features = ["schema"] }
 rmcp = { version = "3.12", default-features = false, features = ["server", "macros", "transport-io", "base64"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "io-std", "fs", "net"] }
 interprocess = { workspace = true, features = ["tokio"] }
@@ -28,8 +28,8 @@ clap = { version = "4", features = ["derive", "env"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 base64 = "0.22"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+sha2 = { version = "0.11", default-features = false }
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
-sha2 = "0.11"
 
 [dev-dependencies]
 serde_json.workspace = true

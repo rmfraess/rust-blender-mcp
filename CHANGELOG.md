@@ -1,10 +1,7 @@
 # Changelog
 
-## Unreleased
+## Harness additions
 
-### New
-
-- Every tool takes an optional `instance` (a Blender pid): the call goes to that instance without changing the active one, so several agents can share one server, each on its own Blender. `render` status, image and cancel with `instance` see only the jobs started from it. On a `batch` it goes on the call, not on a step.
 - `material action=texture_set` works on texture files in the server, without Blender: `pack` channels of several images into one (ORM and any other mapping, with constants, per-channel inversion and a common `size`), `invert` (gloss to roughness, or one channel such as the green of a DirectX normal map), `height_to_normal` (Sobel, `strength`, OpenGL or DirectX green), `resize` (nearest powers of two by default, `filter`), `seamless` (offset and edge blend, with the seam error before and after) and `to_8bit` / `to_16bit`. It writes a PNG, reports its size and SHA-256, and `assign` wires it into a material with the right colour space. `material set` textures take `{"image", "channel"}` to feed one channel of a packed image.
 - `assets` drives Blender's asset library: `mark` and `unmark` objects, collections, materials and node groups (catalog path, tags, description, author, previews), `catalogs` lists or creates catalogs in the library's `blender_assets.cats.txt`, `inspect_file` lists the assets of another .blend without opening it, and `import_asset` appends or links one of them (a collection optionally as an instance). User preferences are only read.
 - `object action=swap_prototype` changes what collection-instance empties and Geometry Nodes Object/Collection inputs instance (`prototype`, `from_prototype`, `socket`), with `dry_run` and counts before and after.
@@ -12,9 +9,31 @@
 - `render action=buffer` lists the layers and passes of the last foreground render with their size and min/max/mean, and writes them (or `passes`) as EXR or PNG files, depth normalised for PNG.
 - `file action=merge` assembles the open scene from collections of several .blend files (append or link) into a target collection, resolving name clashes with `on_conflict` (rename, replace, skip), then optionally saves atomically (`save_as`) and cold-reopens the result.
 
+## 0.5.5
+
+### New
+
+- Every tool takes an optional `instance` (a Blender pid): the call goes to that instance without changing the active one, so several agents can share one server, each on its own Blender. `render` status, image and cancel with `instance` see only the jobs started from it. On a `batch` it goes on the call, not on a step.
+- `render action=post` (Blender 5.0 or newer) post-processes saved images without touching the scene, in a background Blender (`--factory-startup`) that needs no session: OIDN denoise through the compositor's Denoise node with albedo and normal guides (passes of a multilayer EXR, found automatically, or separate files with a `{name}` placeholder) and `prefilter`; `effects` (glare with type, threshold and strength, lens dispersion for chromatic aberration, sharpening, a vignette with amount and roundness); `view_transform`, `look`, `exposure`, `gamma`; `exposures` (the field `run` uses for exposure copies) for several EV variants of one image; and a `.cube` LUT (3D or 1D, with its domain) applied by the server to the display images. `files` takes paths and globs; results go next to the inputs with a `suffix` or into `output_dir`, as EXR (scene-linear), 16-bit PNG or JPEG (`file_format`), written through a temporary name. Each output comes back with its size, SHA-256, mean luminance and a noise figure; a glob does not pick up the results of an earlier run. `sheet=true` adds a before/after contact sheet. Post-only fields given with another render action are refused instead of ignored.
+
 ### Changed
 
 - The server keeps a connection to every instance it launched or addressed. A headless instance used to exit 2 s after another one became active; it now runs until `session action=close` or until the server stops.
+
+### Fixed
+
+- `look` with `shading=material` or `solid` shows an unlinked Principled Base Color instead of the default grey (Workbench reads the viewport colour); materials whose colour comes from other nodes are named in the reply.
+- `mesh_edit op=decimate` with `preserve_normals=true` carries custom split normals over (Data Transfer from an unmodified copy); without it the reply says they were not kept.
+- `measure action=check profile=game` reports collapsed UVs as info, not a warning, when no material on the object samples an image texture.
+- `measure action=section` pairs the crossings of a concave face along the cut line instead of around the face, so it no longer returns segments through empty space.
+- `measure action=bounds` with an `offset` past the last object is an error, and `scene` leaves `next_offset` out at the end of a listing.
+
+### Performance
+
+- Heavy-scene collection lookups build one object-to-collections map per call, including scene master collections, instead of scanning all collections for every object.
+- `scene` listings and `measure action=bounds` stop near a 100 KB row budget and report the next offset. Bounds accepts `limit` and `offset`; oversized scene rows become short omission records so pagination advances.
+- File dependencies and scene audits deduplicate filesystem checks, check them up to eight at a time with the Python GIL released, and report the elapsed time when a check is slow or large.
+- Datablock inspection iterates only the displayed RNA collection items. Read-write `exec` calls with no detected change explain that the file is still marked changed and recommend `read_only=true` for scripts that only read.
 
 ## 0.5.0
 

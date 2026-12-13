@@ -1,5 +1,6 @@
 //! Files: export with engine presets, import, open/save, undo.
 
+use super::stat;
 use super::util::{ensure_collection, select_only, update};
 use crate::error::{OpErr, OpResult, describe, invalid};
 use crate::lookup::glob;
@@ -810,6 +811,10 @@ fn file_deps(py: Python<'_>) -> OpResult {
     let mut missing = Vec::new();
     let mut packed = Vec::new();
     let mut ok = Vec::new();
+    // Paths are gathered first and stat'ed together off the main thread: on
+    // a busy network share one stat at a time took minutes.
+    // (label, raw path, resolved path)
+    let mut external: Vec<(String, String, String)> = Vec::new();
     for img in data.g("images")?.each()? {
         let name = img.string("name")?;
         let source = img.string("source").unwrap_or_default();
@@ -829,10 +834,8 @@ fn file_deps(py: Python<'_>) -> OpResult {
         let abs = abspath(py, &raw, lib.as_ref()).unwrap_or_else(|_| raw.clone());
         if is_packed {
             packed.push(format!("image {name}: {raw} (packed)"));
-        } else if Path::new(&abs).is_file() {
-            ok.push(format!("image {name}: {abs}"));
         } else {
-            missing.push(format!("image {name}: {raw} (resolved: {abs})"));
+            external.push((format!("image {name}"), raw, abs));
         }
     }
     for lib in data.g("libraries")?.each()? {
@@ -840,17 +843,22 @@ fn file_deps(py: Python<'_>) -> OpResult {
         let raw = lib.string("filepath").unwrap_or_default();
         let parent = lib.g("library").ok();
         let abs = abspath(py, &raw, parent.as_ref()).unwrap_or_else(|_| raw.clone());
-        if Path::new(&abs).is_file() {
-            ok.push(format!("library {name}: {abs}"));
+        external.push((format!("library {name}"), raw, abs));
+    }
+    let checked = stat::check(py, external.iter().map(|e| e.2.clone()).collect());
+    for (label, raw, abs) in external {
+        if checked.is_file(&abs) {
+            ok.push(format!("{label}: {abs}"));
         } else {
-            missing.push(format!("library {name}: {raw} (resolved: {abs})"));
+            missing.push(format!("{label}: {raw} (resolved: {abs})"));
         }
     }
     let mut out = format!(
-        "Dependencies: {} missing, {} packed, {} ok external.\n",
+        "Dependencies: {} missing, {} packed, {} ok external{}.\n",
         missing.len(),
         packed.len(),
-        ok.len()
+        ok.len(),
+        checked.line()
     );
     if !missing.is_empty() {
         out.push_str("MISSING:\n");

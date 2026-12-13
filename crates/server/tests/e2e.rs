@@ -6226,6 +6226,105 @@ len(D.objects)"}),
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+#[ignore = "needs Blender installed"]
+fn look_material_shows_principled_base_color() {
+    use base64::Engine;
+
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    // Set only the node colour, as a script or a node edit does; the
+    // material's viewport colour stays the default grey.
+    let colours = json!({"read_only": true, "code": "\
+m = D.objects['Cube'].material_slots[0].material\n\
+(tuple(round(c, 4) for c in m.diffuse_color), \
+tuple(round(c, 4) for c in m.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value))"});
+    mcp.ok(
+        "exec",
+        json!({"code": "D.objects['Cube'].material_slots[0].material.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = (0.8, 0.05, 0.02, 1)"}),
+    );
+    let before = mcp.ok("exec", colours.clone()).text;
+    assert!(before.contains("(0.8, 0.8, 0.8, 1.0)"), "{before}");
+
+    for shading in ["material", "solid"] {
+        let reply = mcp.request(
+            "tools/call",
+            json!({"name": "look", "arguments": {"view": "camera", "shading": shading, "size": 128}, "_meta": {}}),
+        );
+        let content = reply["result"]["content"].as_array().cloned().unwrap();
+        let image = content.iter().find(|c| c["type"] == "image").unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(image["data"].as_str().unwrap())
+            .unwrap();
+        let img = image::load_from_memory(&bytes).unwrap().to_rgb8();
+        let [r, g, b] = img.get_pixel(img.width() / 2, img.height() / 2).0;
+        assert!(
+            r > 60 && u32::from(r) > 3 * u32::from(g) && u32::from(r) > 3 * u32::from(b),
+            "{shading}: the cube shows its red Base Color, got {:?}",
+            [r, g, b]
+        );
+    }
+    assert_eq!(
+        mcp.ok("exec", colours).text,
+        before,
+        "look left the viewport colour changed"
+    );
+
+    // A Base Color fed by other nodes cannot be shown, and look says so.
+    mcp.ok(
+        "exec",
+        json!({"code": "t = D.objects['Cube'].material_slots[0].material.node_tree\nn = t.nodes.new('ShaderNodeRGB')\nt.links.new(n.outputs[0], t.nodes['Principled BSDF'].inputs['Base Color'])"}),
+    );
+    let o = mcp.ok(
+        "look",
+        json!({"view": "camera", "shading": "material", "size": 64}),
+    );
+    assert!(
+        o.text.contains("viewport colour") && o.text.contains("Material"),
+        "{}",
+        o.text
+    );
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn check_game_collapsed_uvs_on_plain_colour_material() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    // The startup cube's material is a plain Principled BSDF.
+    mcp.ok(
+        "exec",
+        json!({"code": "for l in D.objects['Cube'].data.uv_layers.active.data: l.uv = (0.5, 0.5)"}),
+    );
+    let check = json!({"action": "check", "objects": ["Cube"], "profile": "game"});
+    let plain = mcp.ok("measure", check.clone());
+    assert!(
+        plain
+            .text
+            .contains("6 faces have no area in UV space (no material here")
+            && plain.text.contains("0 warning(s)"),
+        "{}",
+        plain.text
+    );
+
+    // Once the material samples an image, collapsed UVs are a warning again.
+    mcp.ok(
+        "exec",
+        json!({"code": "t = D.objects['Cube'].material_slots[0].material.node_tree\nn = t.nodes.new('ShaderNodeTexImage')\nn.image = D.images.new('E2E_Tex', 8, 8)\nt.links.new(n.outputs[0], t.nodes['Principled BSDF'].inputs['Base Color'])"}),
+    );
+    let textured = mcp.ok("measure", check);
+    assert!(
+        textured
+            .text
+            .contains("WARN  6 faces have no area in UV space")
+            && textured.text.contains("1 warning(s)"),
+        "{}",
+        textured.text
+    );
+    mcp.ok("session", json!({"action": "close"}));
+}
+
 /// Two agents on one server: instance sends a call to the instance it names,
 /// and an instance that is not the active one stays alive.
 #[test]
@@ -6338,105 +6437,6 @@ fn instance_argument_routes_a_call_whatever_is_active() {
     mcp.ok("session", json!({"action": "close"}));
 }
 
-#[test]
-#[ignore = "needs Blender installed"]
-fn look_material_shows_principled_base_color() {
-    use base64::Engine;
-
-    let mut mcp = Mcp::start();
-    mcp.ok("session", json!({"action": "launch", "headless": true}));
-    // Set only the node colour, as a script or a node edit does; the
-    // material's viewport colour stays the default grey.
-    let colours = json!({"read_only": true, "code": "\
-m = D.objects['Cube'].material_slots[0].material\n\
-(tuple(round(c, 4) for c in m.diffuse_color), \
-tuple(round(c, 4) for c in m.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value))"});
-    mcp.ok(
-        "exec",
-        json!({"code": "D.objects['Cube'].material_slots[0].material.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = (0.8, 0.05, 0.02, 1)"}),
-    );
-    let before = mcp.ok("exec", colours.clone()).text;
-    assert!(before.contains("(0.8, 0.8, 0.8, 1.0)"), "{before}");
-
-    for shading in ["material", "solid"] {
-        let reply = mcp.request(
-            "tools/call",
-            json!({"name": "look", "arguments": {"view": "camera", "shading": shading, "size": 128}, "_meta": {}}),
-        );
-        let content = reply["result"]["content"].as_array().cloned().unwrap();
-        let image = content.iter().find(|c| c["type"] == "image").unwrap();
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(image["data"].as_str().unwrap())
-            .unwrap();
-        let img = image::load_from_memory(&bytes).unwrap().to_rgb8();
-        let [r, g, b] = img.get_pixel(img.width() / 2, img.height() / 2).0;
-        assert!(
-            r > 60 && r > 3 * g && r > 3 * b,
-            "{shading}: the cube shows its red Base Color, got {:?}",
-            [r, g, b]
-        );
-    }
-    assert_eq!(
-        mcp.ok("exec", colours).text,
-        before,
-        "look left the viewport colour changed"
-    );
-
-    // A Base Color fed by other nodes cannot be shown, and look says so.
-    mcp.ok(
-        "exec",
-        json!({"code": "t = D.objects['Cube'].material_slots[0].material.node_tree\nn = t.nodes.new('ShaderNodeRGB')\nt.links.new(n.outputs[0], t.nodes['Principled BSDF'].inputs['Base Color'])"}),
-    );
-    let o = mcp.ok(
-        "look",
-        json!({"view": "camera", "shading": "material", "size": 64}),
-    );
-    assert!(
-        o.text.contains("viewport colour") && o.text.contains("Material"),
-        "{}",
-        o.text
-    );
-    mcp.ok("session", json!({"action": "close"}));
-}
-
-#[test]
-#[ignore = "needs Blender installed"]
-fn check_game_collapsed_uvs_on_plain_colour_material() {
-    let mut mcp = Mcp::start();
-    mcp.ok("session", json!({"action": "launch", "headless": true}));
-    // The startup cube's material is a plain Principled BSDF.
-    mcp.ok(
-        "exec",
-        json!({"code": "for l in D.objects['Cube'].data.uv_layers.active.data: l.uv = (0.5, 0.5)"}),
-    );
-    let check = json!({"action": "check", "objects": ["Cube"], "profile": "game"});
-    let plain = mcp.ok("measure", check.clone());
-    assert!(
-        plain
-            .text
-            .contains("6 faces have no area in UV space (no material here")
-            && plain.text.contains("0 warning(s)"),
-        "{}",
-        plain.text
-    );
-
-    // Once the material samples an image, collapsed UVs are a warning again.
-    mcp.ok(
-        "exec",
-        json!({"code": "t = D.objects['Cube'].material_slots[0].material.node_tree\nn = t.nodes.new('ShaderNodeTexImage')\nn.image = D.images.new('E2E_Tex', 8, 8)\nt.links.new(n.outputs[0], t.nodes['Principled BSDF'].inputs['Base Color'])"}),
-    );
-    let textured = mcp.ok("measure", check);
-    assert!(
-        textured
-            .text
-            .contains("WARN  6 faces have no area in UV space")
-            && textured.text.contains("1 warning(s)"),
-        "{}",
-        textured.text
-    );
-    mcp.ok("session", json!({"action": "close"}));
-}
-
 fn grey_png(path: &std::path::Path, w: u32, h: u32, sixteen: bool, f: impl Fn(u32, u32) -> f32) {
     if sixteen {
         image::ImageBuffer::from_fn(w, h, |x, y| {
@@ -6453,9 +6453,638 @@ fn grey_png(path: &std::path::Path, w: u32, h: u32, sixteen: bool, f: impl Fn(u3
     }
 }
 
+/// A headless look renders, which leaves a Render Result image behind. The
+/// next undo has to undo the agent's own edit, not that image (issue 33).
+#[test]
+#[ignore = "needs Blender installed"]
+fn undo_after_look_undoes_the_edit() {
+    let mut mcp = Mcp::start();
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "transform", "objects": ["Cube"], "location": [3, 0, 0]}),
+    );
+    mcp.ok(
+        "look",
+        json!({"view": "angles", "targets": ["Cube"], "shading": "material", "size": 128, "angles": ["front", "iso"]}),
+    );
+    let undone = mcp.ok("undo", json!({}));
+    assert!(
+        undone.text.contains("Cube: location"),
+        "undo spent itself on the look: {}",
+        undone.text
+    );
+    assert!(undone.text.contains("Undid 1 of 1"), "{}", undone.text);
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+/// A synthetic heavy scene: 25,000 objects sharing one triangle, spread over
+/// 150 collections nested 15 deep, some in two collections, some in the scene
+/// collection, some also in a collection outside the scene.
+const HEAVY_SCENE: &str = r#"
+sc = C.scene
+for o in list(D.objects):
+    D.objects.remove(o, do_unlink=True)
+for c in list(D.collections):
+    D.collections.remove(c)
+me = D.meshes.new('HeavyTri')
+me.from_pydata([(0, 0, 0), (0.1, 0, 0), (0, 0.1, 0)], [], [(0, 1, 2)])
+cols = []
+for t in range(10):
+    parent = sc.collection
+    for d in range(15):
+        c = D.collections.new(f'HC{t:02d}_{d:02d}')
+        parent.children.link(c)
+        parent = c
+        cols.append(c)
+outside = D.collections.new('HOutside')
+n = len(cols)
+for i in range(25000):
+    o = D.objects.new(f'H{i:05d}', me)
+    o.location = (i % 160 * 0.2, i // 160 * 0.2, 0)
+    cols[i % n].objects.link(o)
+    if i % 7 == 0:
+        cols[(i % n + 1 + i % 5) % n].objects.link(o)
+    if i % 11 == 0:
+        sc.collection.objects.link(o)
+    if i % 97 == 0:
+        outside.objects.link(o)
+(len(sc.objects), len(D.collections))
+"#;
+
+/// "name -> collections" of every object, built in Python from the
+/// collections' own object lists (bpy.data order, then scene collections),
+/// and the true users_collection of every 50th object.
+const HEAVY_REFERENCE: &str = r#"
+held = {}
+for c in list(D.collections) + [s.collection for s in D.scenes]:
+    for o in c.objects:
+        held.setdefault(o.name, []).append(c.name)
+truth = {o.name: [c.name for c in o.users_collection] for o in sorted(C.scene.objects, key=lambda o: o.name)[::50]}
+'\n'.join(f'{k}={"|".join(v)}' for k, v in held.items()) + '\n#\n' + '\n'.join(f'{k}={"|".join(v)}' for k, v in truth.items())
+"#;
+
+fn name_lists(block: &str) -> std::collections::HashMap<String, Vec<String>> {
+    block
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.split('|').map(String::from).collect()))
+        .collect()
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn heavy_scene_reads_are_fast_and_bounded() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    let began = Instant::now();
+    let built = mcp.ok("exec", json!({"code": HEAVY_SCENE, "read_only": true}));
+    assert!(built.text.contains("(25000, 151)"), "{}", built.text);
+    eprintln!(
+        "heavy scene built in {:.2} s",
+        began.elapsed().as_secs_f64()
+    );
+
+    // Every column, no practical limit: the reply stops at the byte budget.
+    let all = [
+        "loc", "rot", "scale", "dims", "geo", "mats", "mods", "parent", "coll", "vis", "data",
+        "anim", "matrix", "props", "light", "cam", "tris", "inst",
+    ];
+    let began = Instant::now();
+    let page = mcp.ok("scene", json!({"fields": all, "limit": 1_000_000}));
+    let secs = began.elapsed().as_secs_f64();
+    let bytes = page.text.len() + page.data.to_string().len();
+    eprintln!("scene, every field, no limit: {secs:.2} s, {bytes} bytes");
+    // Generous on purpose: shared CI runners take several times longer than a workstation
+    // (about 8 s on macOS). The byte budget below is the strict check; this only catches a
+    // return to building every row.
+    assert!(secs < 30.0, "scene took {secs:.2} s");
+    assert!(bytes < 115_000, "scene replied {bytes} bytes");
+    let shown = page.data["objects"].as_array().map_or(0, Vec::len);
+    assert!(shown > 10, "{}", page.text);
+    assert!(
+        page.text.contains(&format!("objects 1-{shown} of 25000:"))
+            && page.text.contains(&format!(
+                "{} more: {shown} of 25000 shown (the reply reached its 100 KB limit); next offset={shown}",
+                25000 - shown
+            )),
+        "{}",
+        &page.text[page.text.len().saturating_sub(400)..]
+    );
+    assert_eq!(page.data["total"], 25000);
+    assert_eq!(page.data["next_offset"], shown);
+    // A smaller limit still wins.
+    let small = mcp.ok("scene", json!({"fields": all, "limit": 5}));
+    assert!(
+        small.text.contains("objects 1-5 of 25000:")
+            && small
+                .text
+                .contains("24995 more: 5 of 25000 shown; next offset=5"),
+        "{}",
+        small.text
+    );
+
+    // Every row's collections, paged by next offset, match the reference.
+    let reference = mcp.ok(
+        "exec",
+        json!({"code": HEAVY_REFERENCE, "read_only": true, "max_output": 4_000_000}),
+    );
+    let body = reference
+        .text
+        .trim_start_matches("=> ")
+        .trim_matches(|c| c == '\'' || c == '\n');
+    let body = body.replace("\\n", "\n");
+    let (held, truth) = body.split_once("\n#\n").expect("reference has two parts");
+    let (held, truth) = (name_lists(held), name_lists(truth));
+    assert!(
+        truth.len() == 500 && held.len() == 25000,
+        "{} {}",
+        truth.len(),
+        held.len()
+    );
+    for (name, colls) in &truth {
+        assert_eq!(
+            &held[name], colls,
+            "the reference map differs from users_collection"
+        );
+    }
+    let mut rows = std::collections::HashMap::new();
+    let mut offset = 0;
+    let mut pages = 0;
+    let began = Instant::now();
+    loop {
+        let page = mcp.ok(
+            "scene",
+            json!({"fields": ["coll"], "limit": 1_000_000, "offset": offset}),
+        );
+        pages += 1;
+        for line in page.text.lines() {
+            if let Some((name, rest)) = line.split_once("  MESH  in [") {
+                let colls = rest.trim_end_matches(']');
+                rows.insert(
+                    name.to_string(),
+                    colls.split(", ").map(String::from).collect::<Vec<_>>(),
+                );
+            }
+        }
+        match page.text.split_once("next offset=") {
+            Some((_, n)) => offset = n.trim().parse().expect("next offset is a number"),
+            None => break,
+        }
+        assert!(pages < 100, "paging does not end");
+    }
+    eprintln!(
+        "scene coll column, every row in {pages} pages: {:.2} s",
+        began.elapsed().as_secs_f64()
+    );
+    let odd: Vec<_> = rows.keys().filter(|k| !held.contains_key(*k)).collect();
+    assert!(odd.is_empty(), "rows not in the reference: {odd:?}");
+    assert_eq!(rows.len(), 25000);
+    for (name, colls) in &held {
+        assert_eq!(rows.get(name), Some(colls), "collections of {name:?}");
+    }
+
+    // measure bounds of every visible object: budgeted and paged too.
+    let began = Instant::now();
+    let b = mcp.ok("measure", json!({"action": "bounds", "limit": 1_000_000}));
+    eprintln!(
+        "measure bounds, no object list: {:.2} s, {} bytes",
+        began.elapsed().as_secs_f64(),
+        b.text.len()
+    );
+    assert!(b.text.len() < 105_000, "{}", b.text.len());
+    let next: usize = b
+        .text
+        .split_once("(the reply reached its 100 KB limit); next offset=")
+        .and_then(|(_, n)| n.lines().next()?.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no next offset: {}", &b.text[b.text.len() - 400..]));
+    assert!(
+        b.text.contains("all 25000: min"),
+        "{}",
+        &b.text[b.text.len() - 400..]
+    );
+    let b2 = mcp.ok(
+        "measure",
+        json!({"action": "bounds", "offset": next, "limit": 2}),
+    );
+    assert!(
+        b2.text
+            .contains(&format!("2 of 25000 shown; next offset={}", next + 2)),
+        "{}",
+        b2.text
+    );
+
+    // File checks: distinct paths once each, off the main thread, timed.
+    let dir = std::env::temp_dir().join(format!("bmcp_e2e_heavy_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let present = dir.join("present.png");
+    std::fs::write(&present, b"not really a png").unwrap();
+    let missing = dir.join("missing.png");
+    mcp.ok(
+        "exec",
+        json!({"code": format!(
+            "for n, p in (('ImgA', {present:?}), ('ImgB', {present:?}), ('ImgC', {missing:?})):\n    i = D.images.new(n, 1, 1)\n    i.source = 'FILE'\n    i.filepath = p\n"
+        )}),
+    );
+    let deps = mcp.ok("file", json!({"action": "deps"}));
+    assert!(
+        deps.text.starts_with(
+            "Dependencies: 1 missing, 0 packed, 2 ok external.
+"
+        ),
+        "{}",
+        deps.text
+    );
+    let audit = mcp.ok("measure", json!({"action": "check", "profile": "scene"}));
+    assert!(
+        audit.text.starts_with("Scene audit (") && audit.text.contains("missing image 'ImgC'"),
+        "{}",
+        audit.text
+    );
+
+    // A read-write exec that changes nothing says the file is marked changed.
+    let rw = mcp.ok("exec", json!({"code": "1 + 1"}));
+    assert!(
+        rw.text.contains(
+            "changes: none detected (file marked as changed; use read_only=true for queries)"
+        ),
+        "{}",
+        rw.text
+    );
+
+    // inspect of a mesh datablock with a million vertices reads only what it shows.
+    mcp.ok(
+        "exec",
+        json!({"code": "bpy.ops.mesh.primitive_grid_add(x_subdivisions=1000, y_subdivisions=1000, size=10)\nD.objects['Grid'].data.name = 'BigGrid'"}),
+    );
+    let began = Instant::now();
+    let big = mcp.ok("inspect", json!({"target": "mesh:BigGrid"}));
+    let secs = began.elapsed().as_secs_f64();
+    eprintln!("inspect of a 1M-vertex mesh datablock: {secs:.2} s");
+    assert!(
+        big.text.contains("vertices: [1002001]") && big.text.contains("loops: [4000000]"),
+        "{}",
+        big.text
+    );
+    assert!(secs < 2.0, "inspect took {secs:.2} s");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+/// Objects whose custom properties alone outweigh a whole reply.
+const HUGE_PROPS: &str = r#"
+for o in list(D.objects):
+    D.objects.remove(o, do_unlink=True)
+me = D.meshes.new('PropTri')
+me.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+for name in ('A_Small', 'B_Big', 'C_Dict', 'D_Small'):
+    o = D.objects.new(name, me)
+    C.scene.collection.objects.link(o)
+D.objects['A_Small']['note'] = 'first'
+D.objects['B_Big']['blob'] = 'x' * 300000
+D.objects['C_Dict']['meta'] = {f'k{i:05d}': i for i in range(20000)}
+D.objects['D_Small']['note'] = 'last'
+len(C.scene.objects)
+"#;
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn scene_rows_too_big_for_one_reply_are_left_out() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    let built = mcp.ok("exec", json!({"code": HUGE_PROPS}));
+    assert!(built.text.contains("4"), "{}", built.text);
+
+    // Two rows of 300 KB and more: each comes back as a short record, and
+    // the page stays under the budget and still reaches the last row.
+    let page = mcp.ok("scene", json!({"fields": ["props"]}));
+    let bytes = page.text.len() + page.data.to_string().len();
+    assert!(bytes < 110_000, "scene replied {bytes} bytes");
+    assert!(page.text.contains("objects 1-4 of 4:"), "{}", page.text);
+    assert!(!page.text.contains("next offset"), "{}", page.text);
+    for name in ["B_Big", "C_Dict"] {
+        let line = page
+            .text
+            .lines()
+            .find(|l| l.starts_with(name))
+            .unwrap_or_else(|| panic!("no row of {name}: {}", page.text));
+        assert!(
+            line.contains("(row left out: ")
+                && line.contains("over the 100 KB reply limit")
+                && line.contains(&format!("inspect target=\"object:{name}\"")),
+            "{line}"
+        );
+    }
+    let rows = page.data["objects"].as_array().unwrap();
+    let names: Vec<&str> = rows.iter().map(|r| r["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["A_Small", "B_Big", "C_Dict", "D_Small"]);
+    assert_eq!(rows[0]["props"], json!({"note": "first"}));
+    assert_eq!(rows[3]["props"], json!({"note": "last"}));
+    for row in &rows[1..3] {
+        assert!(row.get("props").is_none(), "{row}");
+        assert_eq!(row["type"], "MESH");
+        assert!(row["omitted_bytes"].as_u64().unwrap() > 100_000, "{row}");
+    }
+
+    // Paged onto the big row, a one-row page still moves on.
+    let one = mcp.ok(
+        "scene",
+        json!({"fields": ["props"], "offset": 1, "limit": 1}),
+    );
+    assert!(
+        one.text.contains("objects 2-2 of 4:")
+            && one.text.contains("B_Big  MESH  (row left out: ")
+            && one.text.contains("next offset=2"),
+        "{}",
+        one.text
+    );
+    assert_eq!(one.data["next_offset"], 2);
+    assert!(one.text.len() + one.data.to_string().len() < 2_000);
+
+    // The default columns are unaffected.
+    let plain = mcp.ok("scene", json!({}));
+    assert!(
+        plain.text.contains("objects 1-4 of 4:") && !plain.text.contains("left out"),
+        "{}",
+        plain.text
+    );
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+/// The library: collections "Dup" (objects LibObj and Twin) and "LibOnly"
+/// (LibSolo).
+const MAP_LIBRARY: &str = r#"
+for o in list(D.objects):
+    D.objects.remove(o, do_unlink=True)
+for c in list(D.collections):
+    D.collections.remove(c)
+me = D.meshes.new('LibTri')
+me.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+for cname, onames in (('Dup', ('LibObj', 'Twin')), ('LibOnly', ('LibSolo',))):
+    c = D.collections.new(cname)
+    C.scene.collection.children.link(c)
+    for n in onames:
+        c.objects.link(D.objects.new(n, me))
+len(D.objects)
+"#;
+
+/// Links the library's collections into a fresh file next to a local "Dup"
+/// and a local "Twin" of the same names, an excluded nested collection and a
+/// second scene whose master collection shares objects with the first.
+const MAP_SCENE: &str = r#"
+sc = C.scene
+for o in list(D.objects):
+    D.objects.remove(o, do_unlink=True)
+for c in list(D.collections):
+    D.collections.remove(c)
+with D.libraries.load(LIB, link=True) as (src, dst):
+    dst.collections = ['Dup', 'LibOnly']
+lib_dup, lib_only = dst.collections
+dup = D.collections.new('Dup')
+outer = D.collections.new('Outer')
+excl = D.collections.new('ExclChild')
+outer.children.link(excl)
+for c in (dup, outer, lib_dup, lib_only):
+    sc.collection.children.link(c)
+s2 = D.scenes.new('Second')
+s2.collection.children.link(dup)
+C.view_layer.layer_collection.children['Outer'].children['ExclChild'].exclude = True
+me = D.meshes.new('MapTri')
+me.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+def local(name, *colls):
+    o = D.objects.new(name, me)
+    for c in colls:
+        c.objects.link(o)
+    return o
+for name in ('Shared', 'Mover', 'Unlinker', 'Dupe'):
+    local(name, s2.collection, excl, dup, sc.collection)
+local('Twin', excl, s2.collection)
+local('OnlySecond', s2.collection)
+lib_obj = lib_dup.objects['LibObj']
+for c in (s2.collection, excl, dup):
+    c.objects.link(lib_obj)
+(dup.name, lib_dup.name, lib_dup.library is not None, len(sc.objects), len(D.objects))
+"#;
+
+/// Every object of the current scene, sorted like the scene listing: its
+/// name, true users_collection names and their name_full.
+const MAP_TRUTH: &str = r#"
+import json
+rows = [[o.name, o.name_full, [c.name for c in o.users_collection], [c.name_full for c in o.users_collection]]
+        for o in sorted(C.scene.objects, key=lambda o: o.name)]
+print(json.dumps(rows))
+"#;
+
+fn printed_json(out: &Outcome) -> Value {
+    let line = out
+        .text
+        .lines()
+        .find(|l| l.starts_with('[') || l.starts_with('{'))
+        .unwrap_or_else(|| panic!("no JSON printed: {}", out.text));
+    serde_json::from_str(line).unwrap()
+}
+
+fn holders_of(truth: &Value, name_full: &str) -> Vec<String> {
+    truth
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r[1] == name_full)
+        .map(|r| {
+            r[3].as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c.as_str().unwrap().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn collection_map_matches_users_collection_across_scenes_and_libraries() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    let dir = std::env::temp_dir().join(format!("bmcp_e2e_collmap_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("lib.blend");
+    mcp.ok("exec", json!({"code": MAP_LIBRARY}));
+    mcp.ok("file", json!({"action": "save_as", "path": lib}));
+    mcp.ok("file", json!({"action": "new", "discard_changes": true}));
+    let built = mcp.ok(
+        "exec",
+        json!({"code": format!("LIB = {:?}\n{MAP_SCENE}", lib.to_string_lossy())}),
+    );
+    // Local and linked collections share the name "Dup"; objects "Twin" too.
+    assert!(
+        built.text.contains("('Dup', 'Dup', True, 8, 9)"),
+        "{}",
+        built.text
+    );
+
+    // The scene's collection column, row by row and in order, is exactly
+    // users_collection: local before linked, every scene's master collection,
+    // excluded collections included.
+    let truth = printed_json(&mcp.ok("exec", json!({"code": MAP_TRUTH, "read_only": true})));
+    let page = mcp.ok("scene", json!({"fields": ["coll"]}));
+    let listed: Vec<(String, Vec<String>)> = page
+        .text
+        .lines()
+        .filter_map(|l| l.split_once("  MESH  in ["))
+        .map(|(name, rest)| {
+            let colls = rest.trim_end_matches(']');
+            (
+                name.to_string(),
+                if colls.is_empty() {
+                    Vec::new()
+                } else {
+                    colls.split(", ").map(String::from).collect()
+                },
+            )
+        })
+        .collect();
+    let expected: Vec<(String, Vec<String>)> = truth
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r[0].as_str().unwrap().to_string(),
+                serde_json::from_value(r[2].clone()).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(listed, expected, "{}", page.text);
+    // The fixture really has the edge cases in it.
+    let shared = holders_of(&truth, "Shared");
+    assert_eq!(shared.len(), 4, "{shared:?}");
+    assert!(
+        shared.iter().filter(|c| *c == "Scene Collection").count() == 2
+            && shared.contains(&"ExclChild".to_string())
+            && shared.contains(&"Dup".to_string()),
+        "{shared:?}"
+    );
+    let lib_obj = truth
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r[0] == "LibObj")
+        .unwrap();
+    let lib_holders: Vec<&str> = lib_obj[3]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap())
+        .collect();
+    assert_eq!(lib_holders.len(), 4, "{lib_holders:?}");
+    assert!(
+        lib_holders.contains(&"Dup")
+            && lib_holders
+                .iter()
+                .any(|c| c.starts_with("Dup [") && c.contains("lib.blend")),
+        "a local and a linked Dup: {lib_holders:?}"
+    );
+
+    // Duplicate: the copy lands in the very collections of the original.
+    mcp.ok(
+        "object",
+        json!({"action": "duplicate", "objects": ["Dupe"]}),
+    );
+    let after = printed_json(&mcp.ok("exec", json!({"code": MAP_TRUTH, "read_only": true})));
+    assert_eq!(
+        holders_of(&after, "Dupe.001"),
+        holders_of(&truth, "Dupe"),
+        "duplicate"
+    );
+
+    // Move: out of every holder (the second scene's and the excluded one
+    // too) into the target only; nothing else moves.
+    mcp.ok(
+        "object",
+        json!({"action": "collection", "objects": ["Mover"], "collection": "Target", "options": {"mode": "move"}}),
+    );
+    // Unlink: out of every collection, kept as data.
+    mcp.ok(
+        "object",
+        json!({"action": "delete", "objects": ["Unlinker"], "mode": "unlink"}),
+    );
+    let after = printed_json(&mcp.ok("exec", json!({"code": MAP_TRUTH, "read_only": true})));
+    assert_eq!(holders_of(&after, "Mover"), ["Target"]);
+    assert!(
+        after.as_array().unwrap().iter().all(|r| r[0] != "Unlinker"),
+        "Unlinker is in no scene any more"
+    );
+    for name in ["Shared", "Dupe", "Twin", "LibObj", "LibSolo"] {
+        let full = truth
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r[0] == name)
+            .map(|r| r[1].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        for f in full {
+            assert_eq!(holders_of(&after, &f), holders_of(&truth, &f), "{f}");
+        }
+    }
+    let left = mcp.ok(
+        "exec",
+        json!({"code": "o = D.objects['Unlinker']\n(len(o.users_collection), o.users, len(D.scenes['Second'].collection.objects))", "read_only": true}),
+    );
+    // Second's master collection kept Shared, Dupe and its copy, Twin,
+    // OnlySecond and LibObj.
+    assert!(left.text.contains("=> (0, 0, 6)"), "{}", left.text);
+
+    // The scene listing agrees again after the edits.
+    let truth = printed_json(&mcp.ok("exec", json!({"code": MAP_TRUTH, "read_only": true})));
+    let page = mcp.ok("scene", json!({"fields": ["coll"]}));
+    for r in truth.as_array().unwrap() {
+        let colls: Vec<String> = serde_json::from_value(r[2].clone()).unwrap();
+        let row = format!(
+            "{}  MESH  in [{}]",
+            r[0].as_str().unwrap(),
+            colls.join(", ")
+        );
+        assert!(page.text.contains(&row), "{row}\n{}", page.text);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+/// Pixel [r, g, b] of a 16-bit PNG, scaled to 0..1.
+fn rgb16(img: &image::ImageBuffer<image::Rgba<u16>, Vec<u16>>, x: u32, y: u32) -> [f64; 3] {
+    let p = img.get_pixel(x, y).0;
+    [0, 1, 2].map(|c| f64::from(p[c]) / 65535.0)
+}
+
+/// Mean [r, g, b] of a square of 16-bit PNG pixels around (x, y).
+fn mean16(
+    img: &image::ImageBuffer<image::Rgba<u16>, Vec<u16>>,
+    x: u32,
+    y: u32,
+    r: u32,
+) -> [f64; 3] {
+    let mut sum = [0.0; 3];
+    let mut n = 0.0;
+    for yy in y.saturating_sub(r)..(y + r + 1).min(img.height()) {
+        for xx in x.saturating_sub(r)..(x + r + 1).min(img.width()) {
+            let p = rgb16(img, xx, yy);
+            for c in 0..3 {
+                sum[c] += p[c];
+            }
+            n += 1.0;
+        }
+    }
+    sum.map(|s| s / n)
+}
+
 fn sha256_hex(path: &std::path::Path) -> String {
-    use sha2::Digest;
-    sha2::Sha256::digest(std::fs::read(path).unwrap())
+    use sha2::{Digest, Sha256};
+    Sha256::digest(std::fs::read(path).unwrap())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
@@ -7177,4 +7806,225 @@ fn texture_sets_asset_library_swap_buffer_merge_and_cloth() {
     cloth_drape(&mut mcp);
     mcp.ok("session", json!({"action": "close"}));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn render_post_denoise_look_lut_vignette_and_exposures() {
+    let dir = std::env::temp_dir().join(format!("bmcp_e2e_post_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+
+    // A tiny, very noisy Cycles render with the denoising passes, as a multilayer EXR.
+    mcp.ok(
+        "exec",
+        json!({"code": "s = C.scene\ns.render.engine = 'CYCLES'\ns.cycles.device = 'CPU'\ns.cycles.samples = 4\ns.cycles.use_denoising = False\ns.cycles.use_adaptive_sampling = False\ns.render.resolution_x, s.render.resolution_y, s.render.resolution_percentage = 160, 120, 100\ns.view_layers[0].cycles.denoising_store_passes = True\nbpy.ops.mesh.primitive_plane_add(size=20, location=(0, 0, -1))\nD.objects['Light'].data.energy = 2000\nst = s.render.image_settings\nst.media_type = 'MULTI_LAYER_IMAGE'\nst.file_format = 'OPEN_EXR_MULTILAYER'\nst.color_depth = '32'"}),
+    );
+    let noisy = dir.join("noisy.exr");
+    mcp.ok("render", json!({"output": noisy, "preview_size": 0}));
+    assert!(noisy.is_file());
+
+    // Settings meant for post are refused elsewhere instead of being ignored.
+    let stray = mcp.call("render", json!({"action": "settings", "lut": "x.cube"}));
+    assert!(
+        stray.error && stray.text.contains("lut only apply to action=post"),
+        "{}",
+        stray.text
+    );
+
+    // Denoise a glob of files with the guides found in the multilayer EXR.
+    let pattern = dir.join("*.exr");
+    let den = mcp.ok(
+        "render",
+        json!({"action": "post", "files": [pattern], "denoise": true, "sheet": true, "preview_size": 256}),
+    );
+    assert_eq!(den.images, 1, "{}", den.text);
+    let file = &den.data["files"][0];
+    assert_eq!(file["size"], json!([160, 120]), "{}", den.text);
+    assert_eq!(file["albedo"], "Denoising Albedo", "{}", den.text);
+    assert_eq!(file["normal"], "Denoising Normal", "{}", den.text);
+    assert!(
+        file["passes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "Denoising Albedo")
+    );
+    let out = &file["outputs"][0];
+    let denoised = dir.join("noisy_post.exr");
+    assert_eq!(
+        std::path::Path::new(out["path"].as_str().unwrap()),
+        denoised
+    );
+    assert_eq!(out["format"], "exr");
+    assert_eq!(
+        out["size_bytes"],
+        std::fs::metadata(&denoised).unwrap().len()
+    );
+    assert_eq!(out["sha256"].as_str().unwrap(), sha256_hex(&denoised));
+    let (before, after) = (
+        file["stats"]["noise"].as_f64().unwrap(),
+        out["stats"]["noise"].as_f64().unwrap(),
+    );
+    assert!(
+        before > 0.02 && after < before / 3.0,
+        "noise {before} -> {after}"
+    );
+    let sheet = std::path::PathBuf::from(den.data["sheet"].as_str().unwrap());
+    assert_eq!(sheet, dir.join("contact_sheet_post.jpg"));
+    assert!(std::fs::read(&sheet).unwrap().starts_with(&[0xFF, 0xD8]));
+
+    // A second run over the same glob leaves the first run's result alone.
+    let again = mcp.ok(
+        "render",
+        json!({"action": "post", "files": [pattern], "denoise": true, "prefilter": "fast"}),
+    );
+    assert_eq!(again.data["skipped"], json!([denoised]), "{}", again.text);
+    assert_eq!(again.data["files"].as_array().unwrap().len(), 1);
+
+    // A missing pass fails that file and names the passes there are.
+    let bad = mcp.call(
+        "render",
+        json!({"action": "post", "files": [noisy], "denoise": true, "albedo": "Nope", "suffix": "_bad"}),
+    );
+    assert!(
+        bad.error && bad.text.contains("no pass 'Nope'") && bad.text.contains("Denoising Albedo"),
+        "{}",
+        bad.text
+    );
+    assert!(!dir.join("noisy_bad.exr").exists());
+    // Display settings make no sense for scene-linear output.
+    let exr_look = mcp.call(
+        "render",
+        json!({"action": "post", "files": [noisy], "file_format": "exr", "look": "Punchy"}),
+    );
+    assert!(
+        exr_look.error && exr_look.text.contains("png or jpeg"),
+        "{}",
+        exr_look.text
+    );
+
+    // A look with effects, then the same with a LUT (halves blue) and a vignette.
+    let lut = dir.join("half_blue.cube");
+    let mut cube = String::from("TITLE \"half blue\"\nLUT_3D_SIZE 2\n");
+    for b in 0..2 {
+        for g in 0..2 {
+            for r in 0..2 {
+                cube.push_str(&format!("{r} {g} {}\n", f64::from(b) * 0.5));
+            }
+        }
+    }
+    std::fs::write(&lut, cube).unwrap();
+    let effects = json!({"glare": "fog_glow", "threshold": 0.8, "strength": 0.3, "dispersion": 0.05, "sharpen": 0.1});
+    let plain = mcp.ok(
+        "render",
+        json!({"action": "post", "files": [denoised], "view_transform": "AgX", "look": "Punchy",
+               "effects": effects, "suffix": "_look"}),
+    );
+    assert_eq!(
+        plain.data["files"][0]["view"]["look"], "AgX - Punchy",
+        "{}",
+        plain.text
+    );
+    let mut graded_fx = effects.clone();
+    graded_fx["vignette"] = json!(0.6);
+    graded_fx["roundness"] = json!(0.0);
+    let graded = mcp.ok(
+        "render",
+        json!({"action": "post", "files": [denoised], "view_transform": "AgX", "look": "Punchy",
+               "effects": graded_fx, "lut": lut, "suffix": "_graded"}),
+    );
+    let graded_out = &graded.data["files"][0]["outputs"][0];
+    let graded_png = dir.join("noisy_post_graded.png");
+    assert_eq!(graded_out["format"], "png", "{}", graded.text);
+    // The hash is of the file after the LUT.
+    assert_eq!(
+        graded_out["sha256"].as_str().unwrap(),
+        sha256_hex(&graded_png)
+    );
+    let a = image::open(dir.join("noisy_post_look.png")).unwrap();
+    let b = image::open(&graded_png).unwrap();
+    assert_eq!(a.color(), image::ColorType::Rgba16);
+    assert_eq!((b.width(), b.height()), (160, 120));
+    let (a, b) = (a.to_rgba16(), b.to_rgba16());
+    // The centre keeps red and green and loses half its blue ...
+    let (ca, cb) = (mean16(&a, 80, 60, 3), mean16(&b, 80, 60, 3));
+    assert!(
+        (ca[0] - cb[0]).abs() < 0.01 && (ca[1] - cb[1]).abs() < 0.01,
+        "{ca:?} {cb:?}"
+    );
+    assert!((cb[2] - ca[2] * 0.5).abs() < 0.01, "{ca:?} {cb:?}");
+    // ... and the corners go darker.
+    for (x, y) in [(2, 2), (157, 2), (2, 117), (157, 117)] {
+        let (pa, pb) = (mean16(&a, x, y, 2), mean16(&b, x, y, 2));
+        assert!(pb[1] < pa[1] * 0.8, "corner {x},{y}: {pa:?} -> {pb:?}");
+    }
+
+    // Three exposures from one EXR: scene-linear files, each twice as bright.
+    let exp = mcp.ok(
+        "render",
+        json!({"action": "post", "files": [noisy], "exposures": [-1, 0, 1], "suffix": "_x"}),
+    );
+    let outs = exp.data["files"][0]["outputs"].as_array().unwrap();
+    let names: Vec<&str> = outs
+        .iter()
+        .map(|o| {
+            std::path::Path::new(o["path"].as_str().unwrap())
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        names,
+        ["noisy_x_ev-1.exr", "noisy_x_ev+0.exr", "noisy_x_ev+1.exr"]
+    );
+    let means: Vec<f64> = outs
+        .iter()
+        .map(|o| o["stats"]["mean"].as_f64().unwrap())
+        .collect();
+    let input_mean = exp.data["files"][0]["stats"]["mean"].as_f64().unwrap();
+    assert!(
+        (means[1] - input_mean).abs() < input_mean * 0.01,
+        "{means:?} vs {input_mean}"
+    );
+    assert!(
+        (means[0] * 2.0 - means[1]).abs() < means[1] * 0.01,
+        "{means:?}"
+    );
+    assert!(
+        (means[2] - means[1] * 2.0).abs() < means[1] * 0.02,
+        "{means:?}"
+    );
+    for o in outs {
+        let p = std::path::Path::new(o["path"].as_str().unwrap());
+        assert_eq!(o["size_bytes"], std::fs::metadata(p).unwrap().len());
+        assert_eq!(o["sha256"].as_str().unwrap(), sha256_hex(p));
+    }
+    // The noisy input and nothing else was ever overwritten or left half written.
+    let leftovers: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("bmcp-tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    // Read-only servers refuse to write.
+    let mut ro = Mcp::start_with(&["--read-only"]);
+    let denied = ro.call(
+        "render",
+        json!({"action": "post", "files": [noisy], "denoise": true}),
+    );
+    assert!(
+        denied.error && denied.text.contains("read-only"),
+        "{}",
+        denied.text
+    );
+
+    mcp.ok("session", json!({"action": "close"}));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
