@@ -23,41 +23,141 @@ class BMCP_OT_copy_pid(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class BMCP_PT_status(bpy.types.Panel):
-    bl_label = "Rust Blender MCP"
+# Libraries that need a key: id, name, page that gives it.
+_LIBRARIES = (
+    ("sketchfab", "Sketchfab", "https://sketchfab.com/settings/password"),
+    ("polypizza", "Poly Pizza", "https://poly.pizza/settings/api"),
+)
+
+
+def _redraw(context):
+    for area in context.screen.areas if context.screen else ():
+        area.tag_redraw()
+
+
+class BMCP_OT_set_key(bpy.types.Operator):
+    bl_idname = "bmcp.set_key"
+    bl_label = "Save API Key"
+    bl_description = "Save the API key of this model library"
+    bl_options = {"INTERNAL"}
+
+    library: bpy.props.StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    key: bpy.props.StringProperty(name="Key", subtype="PASSWORD", options={"SKIP_SAVE"})
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=340)
+
+    def draw(self, context):
+        layout = self.layout
+        for library, name, url in _LIBRARIES:
+            if library == self.library:
+                layout.label(text=f"Paste your {name} key")
+                layout.prop(self, "key", text="")
+                layout.operator("wm.url_open", text="Where do I find it?", icon="URL").url = url
+
+    def execute(self, context):
+        if not self.key.strip():
+            self.report({"WARNING"}, "No key entered")
+            return {"CANCELLED"}
+        _bridge.save_key(self.library, self.key)
+        self.key = ""
+        _redraw(context)
+        self.report({"INFO"}, "Key saved")
+        return {"FINISHED"}
+
+
+class BMCP_OT_remove_key(bpy.types.Operator):
+    bl_idname = "bmcp.remove_key"
+    bl_label = "Remove API Key"
+    bl_description = "Forget the saved key of this model library"
+    bl_options = {"INTERNAL"}
+
+    library: bpy.props.StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(self, event)
+
+    def execute(self, context):
+        _bridge.save_key(self.library, "")
+        _redraw(context)
+        return {"FINISHED"}
+
+
+class _Panel:
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "MCP"
 
+
+class BMCP_PT_status(_Panel, bpy.types.Panel):
+    bl_label = "Rust Blender MCP"
+
     def draw(self, context):
-        layout = self.layout
         people = _bridge.connection_count() if _bridge else None
-        status = layout.box()
-        title = status.row()
+        box = self.layout.box()
+        title = box.row()
         title.alert = people is None
         if people is None:
-            title.label(text="Bridge stopped", icon="ERROR")
-            status.label(text="Re-enable the extension to retry.")
+            title.label(text="Stopped", icon="ERROR")
+            box.label(text="Turn the extension off and on.")
         elif people == 0:
-            title.label(text="Ready to connect", icon="UNLINKED")
-            status.label(text="Start your MCP client.")
+            title.label(text="Waiting for your AI app", icon="UNLINKED")
+            box.label(text="Open it and ask for something.")
         else:
-            title.label(text="Connected", icon="LINKED")
-            clients = "client" if people == 1 else "clients"
-            status.label(text=f"{people} MCP {clients}")
+            title.label(text="Connected", icon="CHECKMARK")
+            if people > 1:
+                box.label(text=f"{people} apps connected")
 
-        details = status.column(align=True)
-        details.label(text=f"Blender PID  {os.getpid()}")
+
+class BMCP_PT_libraries(_Panel, bpy.types.Panel):
+    bl_label = "Model Libraries"
+    bl_parent_id = "BMCP_PT_status"
+
+    @classmethod
+    def poll(cls, context):
+        return _bridge is not None
+
+    def draw(self, context):
+        column = self.layout.column()
+        row = column.row()
+        row.label(text="Poly Haven", icon="CHECKMARK")
+        ready = row.row()
+        ready.alignment = "RIGHT"
+        ready.label(text="Free")
+        for (library, name, _), saved in zip(_LIBRARIES, _bridge.saved_keys()):
+            row = column.row(align=True)
+            row.label(text=name, icon="CHECKMARK" if saved else "LOCKED")
+            buttons = row.row(align=True)
+            buttons.alignment = "RIGHT"
+            buttons.operator("bmcp.set_key", text="Change" if saved else "Add Key").library = library
+            if saved:
+                buttons.operator("bmcp.remove_key", text="", icon="X").library = library
+
+
+class BMCP_PT_details(_Panel, bpy.types.Panel):
+    bl_label = "Details"
+    bl_parent_id = "BMCP_PT_status"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        layout = self.layout
+        row = layout.row()
+        row.label(text=f"Process ID  {os.getpid()}")
+        row.operator("bmcp.copy_pid", text="", icon="COPYDOWN")
         if _bridge:
-            details.label(text=f"Bridge  {_bridge.__version__}")
-
-        actions = layout.column(align=True)
-        actions.operator("bmcp.copy_pid", icon="COPYDOWN")
-        guide = actions.operator("wm.url_open", text="Setup Guide", icon="HELP")
+            layout.label(text=f"Version  {_bridge.__version__}")
+        guide = layout.operator("wm.url_open", text="Setup Guide", icon="HELP")
         guide.url = "https://github.com/EL4CTEO/rust-blender-mcp#install"
 
 
-_classes = (BMCP_OT_copy_pid, BMCP_PT_status)
+_classes = (
+    BMCP_OT_copy_pid,
+    BMCP_OT_set_key,
+    BMCP_OT_remove_key,
+    BMCP_PT_status,
+    BMCP_PT_libraries,
+    BMCP_PT_details,
+)
 
 
 def register():

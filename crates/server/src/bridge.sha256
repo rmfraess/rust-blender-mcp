@@ -1,0 +1,6 @@
+# 0.5.7
+ce5accab5df75cb78b70b0c26f540a984e28e21005eddac90d2f2efcc1364de0  bmcp_bridge-linux-arm64.so
+7aabfb3c9f455d743186ea5046e08c2f9535447c6180e66c4ce95cd74f08a531  bmcp_bridge-linux-x64.so
+522499ec6195a77603602be2ccb5da5af30df728cf915c9e34b06ebaea4efba3  bmcp_bridge-macos-arm64.so
+e568ba0c38f5109c3ce646bc54bfc9dab7b72b3dc4642e38addb1a7555ed1bf7  bmcp_bridge-macos-x64.so
+8dc4bd4fcd042643af66e8e95b76f213fe3cfc8c289f692c26e7e013afe1b3bb  bmcp_bridge-windows-x64.pyd

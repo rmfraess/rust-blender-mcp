@@ -63,4 +63,4 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo package -p rust-blender-mcp-proto --locked
-      - run: node --check npm/rust-blender-mcp/bin/rust-blender-mcp.js && node --check npm/publish.mjs
+      - run: node --check npm/rust-blender-mcp/bin/rust-blender-mcp.js && node --check npm/publish.mjs && node --check npm/pin-bridge.mjs

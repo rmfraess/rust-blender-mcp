@@ -9,6 +9,10 @@
 <p align="center"><b>Blender MCP, in Rust. 30x faster tool calls.</b></p>
 
 <p align="center">
+  <a href="https://trendshift.io/repositories/396745" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/396745/daily?language=Rust" alt="EL4CTEO/rust-blender-mcp: #4 Rust repository of the day on Trendshift" width="250" height="55"></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/EL4CTEO/rust-blender-mcp/actions/workflows/ci.yml"><img src="https://github.com/EL4CTEO/rust-blender-mcp/actions/workflows/ci.yml/badge.svg" alt="ci"></a>
   <a href="https://crates.io/crates/rust-blender-mcp"><img src="https://img.shields.io/crates/v/rust-blender-mcp?color=ce412b" alt="crates.io"></a>
   <a href="https://www.npmjs.com/package/@el4cteo/rust-blender-mcp"><img src="https://img.shields.io/npm/v/%40el4cteo%2Frust-blender-mcp?color=ce412b" alt="npm"></a>
@@ -39,6 +43,10 @@ rust-blender-mcp install                   # adds the extension to Blender
 claude mcp add --scope user blender -- rust-blender-mcp
 ```
 
+`cargo install` builds the server only: on first use it downloads the bridge of the same version from the GitHub release and loads it only if its SHA-256 matches.
+
+Sketchfab and Poly Pizza need your own key: add it in Blender under **MCP > Model Libraries** (sidebar, **N**). Poly Haven needs none.
+
 Any other client: `{"mcpServers": {"blender": {"command": "rust-blender-mcp"}}}`.
 
 Open Blender and ask for something. `rust-blender-mcp doctor` checks the whole chain.
@@ -51,7 +59,7 @@ the bridge status, connected clients, and Blender PID.
 |---|---|
 | See | `scene` `inspect` (datablocks, the Blender API, mesh data) `look` `measure` (distances, rays, sections and mesh checks) |
 | Build | `object` (including cloth and instance swaps) `modifier` `mesh_edit` (and raw geometry) `set` |
-| Shade | `material` `nodes` `uv` `bake` `assets` (Poly Haven, Blender asset library) |
+| Shade | `material` `nodes` `uv` `bake` `assets` (Poly Haven, Sketchfab, Poly Pizza, Blender asset library) |
 | Animate and render | `animate` `stage` `render` |
 | Files and sessions | `file` (open, save, export, import, validate, merge) `undo` `session` |
 | Anything else | `exec` (Python, as a transaction) `batch` (many calls, one undo step) |
@@ -70,6 +78,8 @@ Also four prompts (`game_asset`, `product_render`, `print_ready`, `review_scene`
 | `--connect <host:port>` | `BMCP_CONNECT` | Talk to a remote bridge over TCP instead of local instances |
 | `--token <token>` | `BMCP_TOKEN` | Token of that remote bridge (the `token` field of its instance file) |
 | `--tcp-listen <host:port>` | `BMCP_TCP_LISTEN` | Make launched Blenders also listen on TCP (port 0 picks a free one) |
+| `--sketchfab-token <token>` | `BMCP_SKETCHFAB_TOKEN` | [Sketchfab API token](https://sketchfab.com/settings/password), to import Sketchfab models (search works without it) |
+| `--polypizza-key <key>` | `BMCP_POLYPIZZA_KEY` | [Poly Pizza API key](https://poly.pizza/settings/api), to search and import Poly Pizza models |
 
 ### Remote Blender
 

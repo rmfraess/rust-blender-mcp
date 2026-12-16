@@ -1,7 +1,7 @@
 //! MCP tool surface. Each tool forwards a typed operation to the bridge and
 //! shapes the reply for the model.
 
-use crate::assets::{self, AssetKind};
+use crate::assets::{self, AssetKind, AssetSource};
 use crate::client::{CallError, Progress};
 use crate::jobs::RenderJobs;
 use crate::sessions::{Sessions, discover, find_blender, routed, routed_pid};
@@ -26,7 +26,7 @@ use rmcp::{
     tool_router,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -80,7 +80,7 @@ pub struct SessionArgs {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AssetsAction {
-    /// Find assets by words in their name, categories and tags.
+    /// Find assets by words (in their name, categories and tags on Poly Haven).
     Search,
     /// Download an asset and bring it into the scene.
     Import,
@@ -103,16 +103,22 @@ pub enum AssetsAction {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct AssetsArgs {
     pub action: AssetsAction,
-    /// For search: which library to search (default texture).
+    /// Library: polyhaven (default; CC0 HDRIs, textures and models), sketchfab
+    /// (user-made models, licences vary) or polypizza (low-poly models). Give
+    /// the same source to import as to the search that found the id.
+    #[serde(default)]
+    pub source: Option<AssetSource>,
+    /// For a Poly Haven search: which kind of asset (default texture).
+    /// Sketchfab and Poly Pizza only have models.
     #[serde(default)]
     pub kind: Option<AssetKind>,
     /// For search: words to match, e.g. "brick wall" or "sunset".
     #[serde(default)]
     pub query: Option<String>,
-    /// For import: the asset id from a search.
+    /// For import: the asset id from a search (the first column).
     #[serde(default)]
     pub id: Option<String>,
-    /// For import: 1k, 2k, 4k or 8k. Default 2k (1k for models).
+    /// For a Poly Haven import: 1k, 2k, 4k or 8k. Default 2k (1k for models).
     #[serde(default)]
     pub resolution: Option<String>,
     /// For importing a texture: object that receives the new material.
@@ -245,6 +251,40 @@ impl BlenderServer {
         }
     }
 
+    /// Refuses what serde would drop without a word (a misspelt argument) or
+    /// report without naming it (a wrong type), for a call and its steps.
+    fn check_arguments(&self, tool: &str, args: &Map<String, Value>) -> Result<(), String> {
+        let schema = |name: &str| self.tool_router.get(name).map(|t| t.input_schema.clone());
+        let Some(own) = schema(tool) else {
+            return Ok(());
+        };
+        check_against(tool, &own, args)?;
+        let steps = (tool == "batch")
+            .then(|| args.get("steps")?.as_array())
+            .flatten();
+        for (i, step) in steps.into_iter().flatten().enumerate() {
+            let Some(op) = step.get("op").and_then(Value::as_str) else {
+                return Err(format!(
+                    "steps[{i}] needs 'op', the tool it calls: {{\"op\":\"object\",\"args\":{{...}}}}"
+                ));
+            };
+            if let Some(extra) = step.as_object().and_then(|s| {
+                s.keys()
+                    .find(|k| !["op", "args", "id"].contains(&k.as_str()))
+            }) {
+                return Err(format!(
+                    "steps[{i}]: unknown key '{extra}'; the tool's arguments go inside args"
+                ));
+            }
+            if let (Some(known), Some(args)) =
+                (schema(op), step.get("args").and_then(Value::as_object))
+            {
+                check_against(op, &known, args).map_err(|m| format!("steps[{i}]: {m}"))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Runs one operation on the active instance. The error is the tool
     /// result to hand back as it is.
     #[allow(
@@ -257,13 +297,17 @@ impl BlenderServer {
 
     /// The reply when no Blender can be reached, with what to do about it.
     fn no_blender(&self, e: anyhow::Error) -> CallToolResult {
-        error_result(if self.sessions.cfg.remote.is_some() {
+        let message = format!("{e:#}");
+        error_result(if message.contains("session action=use") {
+            // Already says what to do.
+            message
+        } else if self.sessions.cfg.remote.is_some() {
             format!(
                 "{e:#}\nCheck that the remote Blender is running with BMCP_TCP_LISTEN set, and that --token (BMCP_TOKEN) is the token of its current process: it changes every time Blender starts."
             )
         } else {
             format!(
-                "{e:#}\nOpen Blender with the rust-blender-mcp extension enabled, or call the session tool with action=launch."
+                "{e:#}\nOpen Blender with the rust-blender-mcp extension enabled (rust-blender-mcp install adds it), or call the session tool with action=launch."
             )
         })
     }
@@ -293,7 +337,7 @@ impl BlenderServer {
                 FailKind::Internal => format!("Internal error: {}", f.message),
             })),
             Err(CallError::Transport(msg)) => Err(error_result(format!(
-                "Lost the connection to Blender: {msg}. Call again to reconnect."
+                "Lost the connection to Blender: {msg}. Call again to reconnect; if that Blender is gone, the next call says so."
             ))),
         }
     }
@@ -443,6 +487,55 @@ impl BlenderServer {
     }
 }
 
+/// The arguments against the tool's own schema.
+fn check_against(
+    tool: &str,
+    schema: &Map<String, Value>,
+    args: &Map<String, Value>,
+) -> Result<(), String> {
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    for (name, value) in args {
+        if value.is_null() || name == "instance" {
+            continue;
+        }
+        let Some(property) = properties.get(name) else {
+            let accepted: Vec<&str> = properties.keys().map(String::as_str).collect();
+            return Err(format!(
+                "{tool} has no argument '{name}'. It takes: {}",
+                accepted.join(", ")
+            ));
+        };
+        let kind = property.get("type");
+        let is_array = kind.is_some_and(|t| {
+            t == "array"
+                || t.as_array()
+                    .is_some_and(|all| all.iter().all(|t| t == "array" || t == "null"))
+        });
+        if is_array && !value.is_array() {
+            return Err(format!("{tool}: '{name}' must be a list, e.g. [{value}]"));
+        }
+    }
+    Ok(())
+}
+
+/// Fields a render would silently leave unused.
+fn configure_only_fields(a: &RenderArgs) -> Vec<&'static str> {
+    [
+        ("percentage", a.percentage.is_some()),
+        ("adaptive_threshold", a.adaptive_threshold.is_some()),
+        ("max_bounces", a.max_bounces.is_some()),
+        ("film_transparent", a.film_transparent.is_some()),
+        ("view_transform", a.view_transform.is_some()),
+        ("exposure", a.exposure.is_some()),
+        ("settings", a.settings.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect()
+}
+
 #[tool_router]
 impl BlenderServer {
     #[tool(
@@ -502,6 +595,15 @@ impl BlenderServer {
             if !stray.is_empty() {
                 return Ok(error_result(format!(
                     "{} only apply to action=post",
+                    stray.join(", ")
+                )));
+            }
+        }
+        if matches!(args.action, RenderAction::Run | RenderAction::Start) {
+            let stray = configure_only_fields(&args);
+            if !stray.is_empty() {
+                return Ok(error_result(format!(
+                    "{} only apply to action=configure: set them there, then render",
                     stray.join(", ")
                 )));
             }
@@ -573,7 +675,13 @@ impl BlenderServer {
                     }
                 }
                 // The editing Blender checks every argument and lists the cells.
-                let planned = routed(Some(instance), self.call(Op::Render(args.clone()))).await;
+                // The turn is kept until the checkpoint is sent, so that no
+                // later call changes the scene between the two.
+                let planned = crate::order::keeping_turn(routed(
+                    Some(instance),
+                    self.call(Op::Render(args.clone())),
+                ))
+                .await;
                 let mut plan = match planned {
                     Ok(reply) => reply.data.unwrap_or_default(),
                     Err(e) => return Ok(e),
@@ -817,7 +925,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Assets. Poly Haven (free CC0): search finds HDRIs, PBR textures or models; import downloads one (cached) and sets it up: an HDRI becomes the world lighting, a texture becomes a full PBR material (optionally assigned to an object), a model is added to the scene. Blender's asset library: mark and unmark objects, collections, materials and node groups as assets of the open file (catalog, tags, description, author, previews); catalogs lists or creates catalogs in the library's blender_assets.cats.txt; inspect_file lists the assets of another .blend without opening it; import_asset appends or links one of them, a collection optionally as an instance. User preferences are never written."
+        description = "Free assets from three libraries. source=polyhaven (default): CC0 HDRIs, PBR textures and models. source=sketchfab: a large catalogue of user-made models, each with its own licence (mostly Creative Commons; some forbid commercial use); search is open, import needs a Sketchfab API token. source=polypizza: low-poly models, CC0 or CC-BY; needs a Poly Pizza API key. search lists matches with their licence; import downloads one (cached) and sets it up: an HDRI becomes the world lighting, a texture becomes a full PBR material (optionally assigned to an object), a model is added to the scene at its author's scale (check its size with measure). The import reply gives the credit line when the licence asks for one. Blender's asset library: mark and unmark objects, collections, materials and node groups as assets of the open file (catalog, tags, description, author, previews); catalogs lists or creates catalogs in the library's blender_assets.cats.txt; inspect_file lists the assets of another .blend without opening it; import_asset appends or links one of them, a collection optionally as an instance. User preferences are never written."
     )]
     async fn assets(
         &self,
@@ -849,15 +957,32 @@ impl BlenderServer {
             AssetsAction::InspectFile => self.run(library(LibraryAction::InspectFile)).await,
             AssetsAction::ImportAsset => self.run(library(LibraryAction::ImportAsset)).await,
             AssetsAction::Search => {
+                let source = args.source.unwrap_or_default();
+                if source != AssetSource::Polyhaven
+                    && args.kind.is_some_and(|k| k != AssetKind::Model)
+                {
+                    return Ok(error_result(format!(
+                        "{} only has models: leave kind out or give kind=model",
+                        source.name()
+                    )));
+                }
                 let kind = args.kind.unwrap_or(AssetKind::Texture);
                 let query = args.query.unwrap_or_default();
                 let limit = args.limit.unwrap_or(20).clamp(1, 100);
+                let keys = self.sessions.cfg.asset_keys.or_saved();
                 // Nothing goes to Blender: later calls need not wait for the web.
                 crate::order::let_next_go();
-                let found =
-                    tokio::task::spawn_blocking(move || assets::search(kind, &query, limit))
-                        .await
-                        .map_err(blocking_err)?;
+                let found = tokio::task::spawn_blocking(move || match source {
+                    AssetSource::Polyhaven => assets::search(kind, &query, limit),
+                    AssetSource::Sketchfab => {
+                        assets::sketchfab::search(&query, limit, keys.sketchfab.is_some())
+                    }
+                    AssetSource::Polypizza => {
+                        assets::polypizza::search(&query, limit, keys.polypizza.as_deref())
+                    }
+                })
+                .await
+                .map_err(blocking_err)?;
                 Ok(match found {
                     Ok(text) => text_result(text),
                     Err(e) => error_result(format!("{e:#}")),
@@ -878,10 +1003,19 @@ impl BlenderServer {
                     ));
                 }
                 let (id2, res) = (id.clone(), args.resolution.clone());
+                let keys = self.sessions.cfg.asset_keys.or_saved();
                 let fetched =
-                    tokio::task::spawn_blocking(move || assets::fetch(&id2, res.as_deref()))
-                        .await
-                        .map_err(blocking_err)?;
+                    tokio::task::spawn_blocking(move || match args.source.unwrap_or_default() {
+                        AssetSource::Polyhaven => assets::fetch(&id2, res.as_deref()),
+                        AssetSource::Sketchfab => {
+                            assets::sketchfab::fetch(&id2, keys.sketchfab.as_deref())
+                        }
+                        AssetSource::Polypizza => {
+                            assets::polypizza::fetch(&id2, keys.polypizza.as_deref())
+                        }
+                    })
+                    .await
+                    .map_err(blocking_err)?;
                 let fetched = match fetched {
                     Ok(f) => f,
                     Err(e) => return Ok(error_result(format!("{e:#}"))),
@@ -921,11 +1055,7 @@ impl BlenderServer {
                 };
                 Ok(match self.call(op).await {
                     Ok(mut reply) => {
-                        reply.text = format!(
-                            "Poly Haven {id} at {}.
-{}",
-                            fetched.resolution, reply.text
-                        );
+                        reply.text = format!("{}\n{}", fetched.summary, reply.text);
                         reply_to_result(reply)
                     }
                     Err(e) => e,
@@ -1289,6 +1419,11 @@ impl ServerHandler for BlenderServer {
             )
             .into());
         };
+        if let Some(args) = &request.arguments
+            && let Err(message) = self.check_arguments(&request.name, args)
+        {
+            return Ok(error_result(format!("Invalid arguments: {message}")).into());
+        }
         let cancelled = context.ct.clone();
         let turn = context.extensions.remove::<Arc<crate::order::Turn>>();
         let call = ToolCallContext::new(self, request, context);

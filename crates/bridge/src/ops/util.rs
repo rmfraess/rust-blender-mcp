@@ -4,7 +4,7 @@ use crate::error::{OpErr, describe, invalid};
 use crate::kwargs;
 use crate::px::{Obj, Px, bpy};
 use pyo3::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Recomputes world matrices after data-level changes.
 pub fn update(py: Python<'_>) {
@@ -124,13 +124,39 @@ pub fn ensure_collection<'py>(py: Python<'py>, name: &str) -> PyResult<Obj<'py>>
     Ok(made)
 }
 
+/// The collections a move leaves an object in: the ones that make up a
+/// scene's physics world are not how the object is organised.
+fn physics_collections(py: Python<'_>) -> PyResult<HashSet<usize>> {
+    let mut out = HashSet::new();
+    for scene in bpy(py)?.path("data.scenes")?.each()? {
+        if let Some(world) = scene.opt("rigidbody_world")? {
+            for attr in ["collection", "constraints"] {
+                if let Some(c) = world.opt(attr)? {
+                    out.insert(pointer(&c)?);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn link_once(coll: &Obj<'_>, o: &Obj<'_>) -> PyResult<()> {
+    let objects = coll.g("objects")?;
+    if !objects.contains(o.string("name")?)? {
+        objects.call_method1("link", (o,))?;
+    }
+    Ok(())
+}
+
 /// Moves an object so that it is in this collection only.
 pub fn move_to_collection(o: &Obj<'_>, coll: &Obj<'_>) -> PyResult<()> {
+    let physics = physics_collections(o.py())?;
     for c in o.g("users_collection")?.each()? {
-        c.g("objects")?.call_method1("unlink", (o,))?;
+        if !physics.contains(&pointer(&c)?) {
+            c.g("objects")?.call_method1("unlink", (o,))?;
+        }
     }
-    coll.g("objects")?.call_method1("link", (o,))?;
-    Ok(())
+    link_once(coll, o)
 }
 
 /// One collection of a [`UsersCollection`] map.
@@ -150,6 +176,7 @@ pub struct Holder<'py> {
 pub struct UsersCollection<'py> {
     holders: Vec<Holder<'py>>,
     of: HashMap<usize, Vec<u32>>,
+    physics: HashSet<usize>,
 }
 
 /// The address of a Blender struct, unique while it lives.
@@ -176,7 +203,12 @@ impl<'py> UsersCollection<'py> {
                 coll,
             });
         }
-        Ok(Self { holders, of })
+        let physics = physics_collections(py)?;
+        Ok(Self {
+            holders,
+            of,
+            physics,
+        })
     }
 
     /// The collections that hold `o` (none for an object in no collection).
@@ -196,10 +228,11 @@ impl<'py> UsersCollection<'py> {
     /// move_to_collection, with this map instead of users_collection.
     pub fn move_to(&self, o: &Obj<'_>, coll: &Obj<'_>) -> PyResult<()> {
         for h in self.of(o)? {
-            h.coll.g("objects")?.call_method1("unlink", (o,))?;
+            if !self.physics.contains(&pointer(&h.coll)?) {
+                h.coll.g("objects")?.call_method1("unlink", (o,))?;
+            }
         }
-        coll.g("objects")?.call_method1("link", (o,))?;
-        Ok(())
+        link_once(coll, o)
     }
 }
 

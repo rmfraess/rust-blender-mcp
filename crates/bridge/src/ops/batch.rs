@@ -244,6 +244,13 @@ fn atomic(
     planned: &[Planned<'_>],
     revision_before: u64,
 ) -> OpResult {
+    // A rollback restores the scene, not a .blend already written over.
+    let saves = |op: &Op| matches!(op, Op::File(f) if matches!(f.action, FileAction::Save | FileAction::SaveAs));
+    if planned.iter().rev().skip(1).any(|p| saves(&p.op)) {
+        return Err(invalid(
+            "in an atomic batch, save only as the last step: a later failure could not undo the file on disk",
+        ));
+    }
     let before = snapshot::take(py)?;
     let ov = ctx::enter(py)?;
     if planned.iter().any(|p| p.op.mutates()) {

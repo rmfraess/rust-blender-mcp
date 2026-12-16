@@ -5,8 +5,10 @@ pub mod pixels;
 
 use std::collections::HashMap;
 
+mod closest;
 mod shading;
 mod uv_align;
+pub use closest::closest_segments;
 pub use shading::{
     Feed, Fix, ImageUse, KELVIN_RANGE, MapRole, NameRole, ambiguity, blackbody, image_role,
     name_role, repair_plan, resolve_role, udim_tile_path,

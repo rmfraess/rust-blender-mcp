@@ -236,6 +236,7 @@ pub fn run(py: Python<'_>, a: &LookArgs) -> OpResult {
     let scene = bpy.path("context.scene")?;
     let mut scratch = Scratch::default();
     let frame0 = scene.i("frame_current")?;
+    let had_render_result = render_result(&bpy)?.is_some();
     let ov = ctx::enter(py)?;
     let result = shoot(py, a, &scene, &mut scratch);
     let Scratch {
@@ -267,8 +268,22 @@ pub fn run(py: Python<'_>, a: &LookArgs) -> OpResult {
     if scene.i("frame_current").unwrap_or(frame0) != frame0 {
         let _ = scene.call_method1("frame_set", (frame0,));
     }
+    // A headless capture renders, which adds a `Render Result` image that the
+    // next `undo` would report as a change of its own (issue 33).
+    if !had_render_result && let Ok(Some(image)) = render_result(&bpy) {
+        let _ = bpy
+            .path("data.images")
+            .and_then(|images| images.call_method1("remove", (image,)));
+    }
     ov.exit();
     result
+}
+
+fn render_result<'py>(bpy: &Obj<'py>) -> PyResult<Option<Obj<'py>>> {
+    let image = bpy
+        .path("data.images")?
+        .call_method1("get", ("Render Result",))?;
+    Ok((!image.is_none()).then_some(image))
 }
 
 const WIRE: &str = "_bmcp_wire";
@@ -342,6 +357,8 @@ pub(crate) fn shading_name(s: Shading) -> &'static str {
 /// Shows stored colours as they are, not through the scene's film look.
 fn true_colors<'py>(scene: &Obj<'py>, saved: &mut Saved<'py>) -> PyResult<()> {
     let view = scene.g("view_settings")?;
+    // A look is only valid under some view transforms: restore it after them.
+    let _ = saved.remember(&view, "look");
     saved.try_set(&view, "view_transform", "Standard");
     saved.try_set(&view, "look", "None");
     saved.try_set(&view, "exposure", 0.0);
@@ -652,6 +669,11 @@ fn shoot<'py>(
     let image = render.g("image_settings")?;
     let shading = scene.path("display.shading")?;
 
+    // The format setters change these too: remember them first, so that they
+    // are restored last.
+    for attr in ["color_mode", "color_depth"] {
+        let _ = saved.remember(&image, attr);
+    }
     saved.try_set(&image, "media_type", "IMAGE");
     // Stored images keep their alpha, so they go out as PNG. Views of the
     // scene are opaque: JPEG is what the client receives anyway, and Blender
@@ -1484,11 +1506,7 @@ fn show_images<'py>(
         .iter()
         .any(|t| t == "Render Result" || t == "Viewer Node")
     {
-        let view = scene.g("view_settings")?;
-        saved.try_set(&view, "view_transform", "Standard");
-        saved.try_set(&view, "look", "None");
-        saved.try_set(&view, "exposure", 0.0);
-        saved.try_set(&view, "gamma", 1.0);
+        true_colors(scene, saved)?;
     }
     let png_s = png.to_string_lossy().replace('\\', "/");
     let mut blobs = Vec::new();

@@ -14,7 +14,7 @@ jobs:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, plat: linux-x64, exe: rust-blender-mcp, lib: libbmcp_bridge.so, mod: so }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, plat: linux-arm64, exe: rust-blender-mcp, lib: libbmcp_bridge.so, mod: so }
-          - { os: macos-latest, target: aarch64-apple-darwin, plat: macos-arm64, exe: rust-blender-mcp, lib: libbmcp_bridge.dylib, mod: so }
+          - { os: macos-15, target: aarch64-apple-darwin, plat: macos-arm64, exe: rust-blender-mcp, lib: libbmcp_bridge.dylib, mod: so }
           - { os: macos-latest, target: x86_64-apple-darwin, plat: macos-x64, exe: rust-blender-mcp, lib: libbmcp_bridge.dylib, mod: so }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, plat: windows-x64, exe: rust-blender-mcp.exe, lib: bmcp_bridge.dll, mod: pyd }
     runs-on: ${{ matrix.os }}
@@ -55,6 +55,8 @@ jobs:
           pattern: assets-*
           path: assets
           merge-multiple: true
+      - name: checksums
+        run: cd assets && sha256sum -- * > ../SHA256SUMS && mv ../SHA256SUMS .
       - name: notes from CHANGELOG.md
         run: |
           version="${GITHUB_REF_NAME#v}"

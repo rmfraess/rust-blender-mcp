@@ -6,6 +6,7 @@
 
 pub mod args;
 pub mod files;
+pub mod keys;
 pub mod render;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};

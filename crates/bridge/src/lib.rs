@@ -184,8 +184,36 @@ fn bmcp_bridge(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(status, m)?)?;
     m.add_function(wrap_pyfunction!(connection_count, m)?)?;
     m.add_function(wrap_pyfunction!(render_job, m)?)?;
+    m.add_function(wrap_pyfunction!(saved_keys, m)?)?;
+    m.add_function(wrap_pyfunction!(save_key, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
+}
+
+/// Whether a Sketchfab and a Poly Pizza key are saved. The keys themselves
+/// never go back to Python.
+#[pyfunction]
+fn saved_keys() -> (bool, bool) {
+    let keys = bmcp_proto::keys::load(&bmcp_proto::keys::file());
+    (keys.sketchfab.is_some(), keys.polypizza.is_some())
+}
+
+/// Saves the key of one library; an empty key removes it.
+#[pyfunction]
+fn save_key(library: &str, key: &str) -> PyResult<()> {
+    let path = bmcp_proto::keys::file();
+    let mut keys = bmcp_proto::keys::load(&path);
+    let value = Some(key.trim().to_string()).filter(|k| !k.is_empty());
+    match library {
+        "sketchfab" => keys.sketchfab = value,
+        "polypizza" => keys.polypizza = value,
+        _ => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unknown library '{library}'"
+            )));
+        }
+    }
+    Ok(bmcp_proto::keys::save(&path, &keys)?)
 }
 
 /// Writes the instance file, which holds the token, readable by this user only.

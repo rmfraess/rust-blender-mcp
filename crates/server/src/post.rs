@@ -874,7 +874,11 @@ pub async fn run(blender: &Path, a: &RenderArgs, preview_size: u32) -> anyhow::R
         ),
     )
     .with_context(|| format!("writing {}", script_file.display()))?;
-    let run = tokio::process::Command::new(blender)
+    let mut cmd = tokio::process::Command::new(blender);
+    for var in crate::assets::KEY_VARS {
+        cmd.env_remove(var);
+    }
+    let run = cmd
         .args([
             "--background",
             "--factory-startup",
@@ -907,6 +911,12 @@ pub async fn run(blender: &Path, a: &RenderArgs, preview_size: u32) -> anyhow::R
         .collect();
     if records.is_empty() {
         let log = format!("{stdout}{}", String::from_utf8_lossy(&output.stderr));
+        if let Some((_, why)) = log
+            .lines()
+            .find_map(|l| l.split_once("RuntimeError: render action=post needs"))
+        {
+            bail!("render action=post needs{why}");
+        }
         let tail: Vec<&str> = log.lines().rev().take(15).collect();
         bail!(
             "the post-processing Blender ended ({}) without a result:\n{}",

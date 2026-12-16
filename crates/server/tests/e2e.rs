@@ -846,6 +846,13 @@ fn measure_islands_nearest_material_raycast_and_camera_pick() {
         json!({"action": "islands", "objects": ["TwoIslands"]}),
     );
     assert!(isl.text.contains("2 island(s)"), "{}", isl.text);
+    // Connected faces are one island, not one each (issue 45).
+    let isl = mcp.ok("measure", json!({"action": "islands", "objects": ["Cube"]}));
+    assert!(
+        isl.text.contains("Cube: 1 island(s)") && isl.text.contains("6 face(s)"),
+        "{}",
+        isl.text
+    );
 
     mcp.ok("session", json!({"action": "close"}));
 }
@@ -4189,6 +4196,44 @@ fn material_repair_manifest_and_uv_align() {
     assert_eq!(deck["orientation"]["islands_over_tolerance"], 1);
     assert!((deck["texel_density"]["median"].as_f64().unwrap() - 2.0).abs() < 1e-4);
     assert!(audit.text.contains("m per UV unit"), "{}", audit.text);
+    // Texel density takes a face's area from Blender's triangles of it. An
+    // L-shaped floor of 3 m2 reads 1 m per UV unit from whichever corner the
+    // face starts at, and a warped quad, which Blender cuts along its second
+    // diagonal into sqrt(11) m2, reads the root of that on a unit UV square.
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+def face(name, pts, uvs):
+    me = D.meshes.new(name)
+    me.from_pydata(pts, [], [tuple(range(len(pts)))])
+    me.update()
+    layer = me.uv_layers.new(name='UVMap')
+    for i, uv in enumerate(uvs):
+        layer.data[i].uv = uv
+    C.scene.collection.objects.link(D.objects.new(name, me))
+l = [(0, 0), (2, 0), (2, 1), (1, 1), (1, 2), (0, 2)]
+for first in range(len(l)):
+    ring = l[first:] + l[:first]
+    face('E2E_L%d' % first, [(x, y, 0) for x, y in ring], ring)
+face('E2E_Warped', [(0, 0, 0), (1, 0, 3), (1, 1, 0), (0, 1, 1)], [(0, 0), (1, 0), (1, 1), (0, 1)])
+"#}),
+    );
+    let faces = [
+        ("E2E_L0", 1.0),
+        ("E2E_L1", 1.0),
+        ("E2E_L2", 1.0),
+        ("E2E_L3", 1.0),
+        ("E2E_L4", 1.0),
+        ("E2E_L5", 1.0),
+        ("E2E_Warped", 11f64.sqrt().sqrt()),
+    ];
+    for (name, expected) in faces {
+        let audit = mcp.ok("uv", json!({"objects": [name], "method": "audit"}));
+        let density = audit.data["objects"][0]["texel_density"]["median"]
+            .as_f64()
+            .unwrap();
+        assert!((density - expected).abs() < 1e-4, "{name}: {}", audit.text);
+    }
     let aligned = mcp.ok(
         "uv",
         json!({"objects": ["E2E_Deck"], "method": "align", "direction": [1, 0, 0]}),
@@ -6481,6 +6526,347 @@ fn undo_after_look_undoes_the_edit() {
     mcp.ok("session", json!({"action": "close"}));
 }
 
+/// Issue 33 with the scene it was reported in: no Render Result yet. The
+/// headless look must not add one, and undo must revert the edit, also after
+/// `stage` and a rendered look.
+#[test]
+#[ignore = "needs Blender installed"]
+fn headless_look_leaves_no_render_result_for_undo() {
+    let mut mcp = Mcp::start();
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    mcp.ok(
+        "exec",
+        json!({"code": "rr = D.images.get('Render Result')\nif rr: D.images.remove(rr)"}),
+    );
+    for (x, shading) in [(3, "material"), (5, "rendered")] {
+        mcp.ok(
+            "object",
+            json!({"action": "transform", "objects": ["Cube"], "location": [x, 0, 0]}),
+        );
+        mcp.ok(
+            "look",
+            json!({"view": "angles", "targets": ["Cube"], "shading": shading, "size": 128, "angles": ["front", "iso"]}),
+        );
+        let left = mcp.ok(
+            "exec",
+            json!({"code": "'Render Result' in D.images", "read_only": true}),
+        );
+        assert!(left.text.contains("False"), "{shading}: {}", left.text);
+        let undone = mcp.ok("undo", json!({}));
+        assert!(
+            undone.text.contains("Cube: location") && !undone.text.contains("Render Result"),
+            "{shading}: {}",
+            undone.text
+        );
+    }
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+/// Bugs found in the 0.5.6 sweep, one scene after another.
+#[test]
+#[ignore = "needs Blender installed"]
+fn sweep_bake_look_and_export_leave_the_users_data_alone() {
+    let mut mcp = Mcp::start();
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+
+    // verify_reimport with a single object in the scene, and the timing kept.
+    mcp.ok(
+        "exec",
+        json!({"code": "for n in ('Camera', 'Light'):\n    D.objects.remove(D.objects[n])\nsc = C.scene\nsc.frame_start, sc.frame_end = 5, 200\nsc.frame_set(10)"}),
+    );
+    let dir = std::env::temp_dir().join(format!("bmcp_sweep_{}", std::process::id()));
+    for ext in ["glb", "usdc"] {
+        let path = dir.join(format!("one.{ext}"));
+        let out = mcp.ok(
+            "file",
+            json!({"action": "export", "path": path, "verify_reimport": true}),
+        );
+        assert!(!out.text.contains("AttributeError"), "{}", out.text);
+    }
+    let timing = mcp.ok(
+        "exec",
+        json!({"code": "(C.scene.frame_start, C.scene.frame_end, C.scene.frame_current)", "read_only": true}),
+    );
+    assert!(timing.text.contains("(5, 200, 10)"), "{}", timing.text);
+
+    // look puts the output format and the colour look back.
+    mcp.ok(
+        "exec",
+        json!({"code": "s = C.scene.render.image_settings\ns.file_format = 'PNG'\ns.color_mode = 'RGBA'\ns.color_depth = '16'\nC.scene.view_settings.view_transform = 'AgX'\nC.scene.view_settings.look = 'AgX - Punchy'"}),
+    );
+    for shading in ["material", "material_id"] {
+        mcp.ok(
+            "look",
+            json!({"view": "angles", "targets": ["Cube"], "shading": shading, "size": 128, "angles": ["front"]}),
+        );
+        let kept = mcp.ok(
+            "exec",
+            json!({"code": "s = C.scene.render.image_settings\n(s.file_format, s.color_mode, s.color_depth, C.scene.view_settings.look)", "read_only": true}),
+        );
+        assert!(
+            kept.text.contains("('PNG', 'RGBA', '16', 'AgX - Punchy')"),
+            "{shading}: {}",
+            kept.text
+        );
+    }
+
+    // A bake does not replace an image another object's material shows.
+    mcp.ok(
+        "object",
+        json!({"action": "duplicate", "objects": ["Cube"], "name": "Other"}),
+    );
+    mcp.ok(
+        "exec",
+        json!({"code": "o = D.objects['Other']\no.data.materials[0] = D.materials.new('OtherMat')"}),
+    );
+    let bake = json!({"object": "Cube", "kind": "ao", "size": 32, "samples": 1, "image": "atlas"});
+    mcp.ok("bake", bake.clone());
+    mcp.ok("bake", bake);
+    let refused = mcp.call(
+        "bake",
+        json!({"object": "Other", "kind": "ao", "size": 32, "samples": 1, "image": "atlas"}),
+    );
+    assert!(
+        refused.error && refused.text.contains("in use"),
+        "{}",
+        refused.text
+    );
+
+    mcp.ok("session", json!({"action": "close"}));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn sweep_object_measure_and_mesh_edit_results_are_right() {
+    let mut mcp = Mcp::start();
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+import bmesh
+for o in list(D.objects):
+    if o.type != 'CAMERA':
+        D.objects.remove(o)
+def cube(name, loc, scale=(1, 1, 1), size=1.0):
+    me = D.meshes.new(name)
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=size)
+    bm.to_mesh(me)
+    bm.free()
+    o = D.objects.new(name, me)
+    o.location, o.scale = loc, scale
+    C.scene.collection.objects.link(o)
+    return o
+cube('BarA', (20, 0, 0), (2, 0.1, 0.1))
+cube('BarB', (20, 0, 0.3), (0.1, 2, 0.1))
+cube('Upper', (40, 0, 8))
+cube('Lower', (40, 0, 4))
+root = D.objects.new('Root', None)
+C.scene.collection.objects.link(root)
+root.location = (60, 0, 3)
+part = cube('Part', (60, 0, 5))
+C.view_layer.update()
+part.parent = root
+part.matrix_parent_inverse = root.matrix_world.inverted()
+"#}),
+    );
+
+    let apart = mcp.ok(
+        "measure",
+        json!({"action": "distance", "objects": ["BarA", "BarB"]}),
+    );
+    assert!(apart.text.contains("surfaces: 0.2 apart"), "{}", apart.text);
+
+    mcp.ok(
+        "object",
+        json!({"action": "drop", "objects": ["Upper", "Lower", "Root"]}),
+    );
+    let heights = mcp.ok(
+        "exec",
+        json!({"code": "C.view_layer.update()\n[round(D.objects[n].matrix_world.translation.z, 2) for n in ('Lower', 'Upper', 'Part')]", "read_only": true}),
+    );
+    assert!(heights.text.contains("[0.5, 1.5, 0.5]"), "{}", heights.text);
+
+    // Moving into a collection keeps the object in the physics world.
+    mcp.ok(
+        "exec",
+        json!({"code": "C.view_layer.objects.active = D.objects['Lower']\nD.objects['Lower'].select_set(True)\nbpy.ops.rigidbody.object_add()"}),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "collection", "objects": ["Lower"], "collection": "Physics"}),
+    );
+    let physics = mcp.ok(
+        "exec",
+        json!({"code": "([o.name for o in C.scene.rigidbody_world.collection.objects], [c.name for c in D.objects['Lower'].users_collection])", "read_only": true}),
+    );
+    assert!(
+        physics.text.contains("['Lower']") && physics.text.contains("'Physics'"),
+        "{}",
+        physics.text
+    );
+    let typo = mcp.call(
+        "object",
+        json!({"action": "collection", "objects": ["Lower"], "collection": "Phisics", "options": {"mode": "unlink"}}),
+    );
+    assert!(
+        typo.error && typo.text.contains("no collection named"),
+        "{}",
+        typo.text
+    );
+
+    // camera_pick looks through what the render does not show.
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+import bmesh, mathutils
+cam = C.scene.camera
+ahead = cam.matrix_world.to_3x3() @ mathutils.Vector((0, 0, -1))
+for name, far in (('Hidden', 3.0), ('Seen', 6.0)):
+    me = D.meshes.new(name)
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0)
+    bm.to_mesh(me)
+    bm.free()
+    o = D.objects.new(name, me)
+    o.location = cam.location + ahead * far
+    o.hide_render = name == 'Hidden'
+    C.scene.collection.objects.link(o)
+"#}),
+    );
+    let picked = mcp.ok(
+        "measure",
+        json!({"action": "camera_pick", "pixels": [[0.5, 0.5]]}),
+    );
+    assert!(picked.text.contains("Hit Seen"), "{}", picked.text);
+
+    // fill_holes leaves normals that point inward on purpose, and the face it
+    // adds agrees with them; duplicate and delete_loose see what is there.
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+import bmesh
+def mesh(name, open_face):
+    me = D.meshes.new(name)
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=2.0)
+    for f in bm.faces:
+        f.normal_flip()
+    if open_face:
+        bm.faces.ensure_lookup_table()
+        bmesh.ops.delete(bm, geom=[bm.faces[0]], context='FACES_ONLY')
+    bm.to_mesh(me)
+    bm.free()
+    C.scene.collection.objects.link(D.objects.new(name, me))
+mesh('Room', False)
+mesh('OpenRoom', True)
+me = D.meshes.new('Loose')
+me.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0), (5, 0, 0), (6, 0, 0)], [(3, 4)], [(0, 1, 2)])
+C.scene.collection.objects.link(D.objects.new('Loose', me))
+"#}),
+    );
+    mcp.ok(
+        "mesh_edit",
+        json!({"objects": ["Room", "OpenRoom"], "op": "fill_holes"}),
+    );
+    let inward = mcp.ok(
+        "exec",
+        json!({"code": "[(len(D.meshes[n].polygons), all(p.normal.dot(p.center) < 0 for p in D.meshes[n].polygons)) for n in ('Room', 'OpenRoom')]", "read_only": true}),
+    );
+    assert!(
+        inward.text.contains("[(6, True), (6, True)]"),
+        "{}",
+        inward.text
+    );
+    mcp.ok(
+        "mesh_edit",
+        json!({"objects": ["Loose"], "op": "delete_loose", "select": {"bounds": [[4, -1, -1], [7, 1, 1]]}}),
+    );
+    let left = mcp.ok(
+        "exec",
+        json!({"code": "(len(D.meshes['Loose'].vertices), len(D.meshes['Loose'].polygons))", "read_only": true}),
+    );
+    assert!(left.text.contains("(3, 1)"), "{}", left.text);
+
+    mcp.ok(
+        "exec",
+        json!({"code": "import bmesh\no = D.objects['Room']\nC.view_layer.objects.active = o\nbpy.ops.object.mode_set(mode='EDIT')\nbm = bmesh.from_edit_mesh(o.data)\nbm.verts.ensure_lookup_table()\nbm.verts[0].co.x = 9.0\nbmesh.update_edit_mesh(o.data)"}),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "duplicate", "objects": ["Room"], "name": "RoomCopy"}),
+    );
+    let copied = mcp.ok(
+        "exec",
+        json!({"code": "max(v.co.x for v in D.objects['RoomCopy'].data.vertices)", "read_only": true}),
+    );
+    assert!(copied.text.contains("9.0"), "{}", copied.text);
+
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+/// Calls must not move to another Blender when the active one dies, and a
+/// render refuses the settings it would ignore.
+#[test]
+#[ignore = "needs Blender installed"]
+fn sweep_a_dead_instance_is_not_silently_replaced() {
+    let mut mcp = Mcp::start();
+    let pid = |text: &str| -> u32 {
+        text.split_once("pid ")
+            .and_then(|(_, rest)| {
+                rest.split(|c: char| !c.is_ascii_digit())
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .unwrap_or_else(|| panic!("no pid in {text}"))
+    };
+    let launch = json!({"action": "launch", "headless": true, "factory_startup": true});
+    let first = pid(&mcp.ok("session", launch.clone()).text);
+    let second = pid(&mcp.ok("session", launch).text);
+
+    let ignored = mcp.call("render", json!({"percentage": 10, "exposure": 1.0}));
+    assert!(
+        ignored.error && ignored.text.contains("percentage, exposure only apply"),
+        "{}",
+        ignored.text
+    );
+
+    let killed = if cfg!(windows) {
+        std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &second.to_string()])
+            .output()
+    } else {
+        std::process::Command::new("kill")
+            .args(["-9", &second.to_string()])
+            .output()
+    };
+    assert!(killed.unwrap().status.success());
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    // The first call may still hit the dying connection.
+    let _ = mcp.call("scene", json!({}));
+    let after = mcp.call("scene", json!({}));
+    assert!(
+        after.error && after.text.contains("is gone"),
+        "{}",
+        after.text
+    );
+    mcp.ok("session", json!({"action": "use", "pid": first}));
+    mcp.ok("scene", json!({}));
+    mcp.ok("session", json!({"action": "close"}));
+}
+
 /// A synthetic heavy scene: 25,000 objects sharing one triangle, spread over
 /// 150 collections nested 15 deep, some in two collections, some in the scene
 /// collection, some also in a collection outside the scene.
@@ -8041,6 +8427,200 @@ fn render_post_denoise_look_lut_vignette_and_exposures() {
         "{}",
         denied.text
     );
+
+    mcp.ok("session", json!({"action": "close"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn misspelt_arguments_and_lossy_steps_are_refused() {
+    let dir = std::env::temp_dir().join(format!("bmcp-sweep-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_string_lossy().replace('\\', "/");
+    let mut mcp = Mcp::start();
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    let refused = |mcp: &mut Mcp, tool: &str, args: Value, why: &str| {
+        let out = mcp.call(tool, args);
+        assert!(out.error && out.text.contains(why), "{tool}: {}", out.text);
+    };
+    let exec = |mcp: &mut Mcp, code: &str| mcp.ok("exec", json!({"code": code})).text;
+
+    // What a tool does not take is an error, not silently dropped.
+    refused(
+        &mut mcp,
+        "undo",
+        json!({"action": "redo"}),
+        "has no argument 'action'",
+    );
+    refused(
+        &mut mcp,
+        "material",
+        json!({"name": "M", "color": [1, 0, 0]}),
+        "has no argument 'color'",
+    );
+    refused(
+        &mut mcp,
+        "batch",
+        json!({"steps": [{"op": "object", "args": {"action": "create", "size": 1}}]}),
+        "steps[0]: object has no argument 'size'",
+    );
+    refused(
+        &mut mcp,
+        "object",
+        json!({"action": "transform", "objects": "Cube"}),
+        "'objects' must be a list",
+    );
+    refused(
+        &mut mcp,
+        "inspect",
+        json!({"target": "Cube"}),
+        "object:Cube",
+    );
+    refused(
+        &mut mcp,
+        "scene",
+        json!({"types": ["MSH"]}),
+        "unknown object type",
+    );
+    refused(&mut mcp, "file", json!({"action": "export"}), "needs path");
+
+    // A save cannot be rolled back, so nothing may follow it.
+    refused(
+        &mut mcp,
+        "batch",
+        json!({"steps": [
+            {"op": "file", "args": {"action": "save_as", "path": path("a.blend")}},
+            {"op": "object", "args": {"action": "delete", "objects": ["Nope"]}}
+        ]}),
+        "only as the last step",
+    );
+
+    // The top-level mode of the collection action counts.
+    mcp.ok(
+        "object",
+        json!({"action": "collection", "objects": ["Cube"], "collection": "Extra", "mode": "link"}),
+    );
+    let users = exec(&mut mcp, "len(D.objects['Cube'].users_collection)");
+    assert!(users.contains('2'), "{users}");
+
+    // Clearing animation leaves drivers and takes shape keys along.
+    exec(
+        &mut mcp,
+        "o = D.objects['Cube']\no.driver_add('location', 2).driver.expression = '1'\no.keyframe_insert('location', index=0, frame=1)\no.shape_key_add(name='Basis')\nk = o.shape_key_add(name='Up')\nk.keyframe_insert('value', frame=1)",
+    );
+    mcp.ok(
+        "animate",
+        json!({"action": "clear", "target": "object:Cube"}),
+    );
+    let left = exec(
+        &mut mcp,
+        "o = D.objects['Cube']\nka = o.data.shape_keys.animation_data\nprint(len(o.animation_data.drivers), o.animation_data.action, ka and ka.action)",
+    );
+    assert!(left.contains("1 None None"), "{left}");
+
+    // Two objects on one action: clearing one leaves the other's keys alone.
+    exec(
+        &mut mcp,
+        "a = D.objects.new('ShareA', None)\nb = D.objects.new('ShareB', None)\nfor o in (a, b):\n    C.scene.collection.objects.link(o)\na.keyframe_insert('location', frame=1)\nb.animation_data_create().action = a.animation_data.action\nif hasattr(b.animation_data, 'action_slot'):\n    b.animation_data.action_slot = a.animation_data.action.slots.new('OBJECT', 'ShareB')\nelse:\n    b.animation_data.action = a.animation_data.action.copy()\nb.keyframe_insert('location', frame=1)",
+    );
+    mcp.ok(
+        "animate",
+        json!({"action": "clear", "target": "object:ShareB", "path": "location"}),
+    );
+    let kept = mcp.ok(
+        "animate",
+        json!({"action": "get", "target": "object:ShareA"}),
+    );
+    assert!(kept.text.contains("location"), "{}", kept.text);
+
+    // EEVEE by any name it has had.
+    for engine in ["EEVEE", "BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"] {
+        mcp.ok("render", json!({"action": "configure", "engine": engine}));
+    }
+
+    // A curve that already existed carries the camera; a parented one is refused.
+    exec(
+        &mut mcp,
+        "c = D.curves.new('Rail', 'CURVE')\nc.dimensions = '3D'\ns = c.splines.new('POLY')\ns.points.add(1)\ns.points[0].co = (10, 0, 0, 1)\ns.points[1].co = (10, 5, 0, 1)\nC.scene.collection.objects.link(D.objects.new('Rail', c))\nC.view_layer.update()",
+    );
+    mcp.ok(
+        "animate",
+        json!({"action": "camera_path", "mode": "curve", "curve": "Rail", "camera": "Camera", "targets": ["Cube"], "frames": 10}),
+    );
+    let at = exec(
+        &mut mcp,
+        "print(round(D.objects['Camera'].evaluated_get(C.evaluated_depsgraph_get()).matrix_world.translation.x))",
+    );
+    assert!(at.contains("10"), "{at}");
+    exec(&mut mcp, "D.objects['Camera'].parent = D.objects['Light']");
+    refused(
+        &mut mcp,
+        "animate",
+        json!({"action": "camera_path", "mode": "orbit", "camera": "Camera", "targets": ["Cube"]}),
+        "is parented",
+    );
+
+    // The shadow catcher takes its transparency with it; a sky world stays.
+    mcp.ok("stage", json!({"ground": "shadow_catcher"}));
+    mcp.ok("stage", json!({"ground": "none"}));
+    let film = exec(&mut mcp, "print(C.scene.render.film_transparent)");
+    assert!(film.contains("False"), "{film}");
+    exec(
+        &mut mcp,
+        "w = C.scene.world\nw.use_nodes = True\nw.node_tree.nodes.new('ShaderNodeTexSky')",
+    );
+    let sun = mcp.ok("stage", json!({"lighting": "sun"}));
+    assert!(sun.text.contains("world kept"), "{}", sun.text);
+
+    // Packed paint is not dropped for the older file on disk.
+    exec(
+        &mut mcp,
+        &format!(
+            "i = D.images.new('Paint', 4, 4)\ni.filepath_raw = '{}'\ni.file_format = 'PNG'\ni.pixels = [1, 0, 0, 1] * 16\ni.save()\ni.pixels = [0, 1, 0, 1] * 16\ni.pack()\ni.use_fake_user = True",
+            path("paint.png")
+        ),
+    );
+    let unpack = mcp.call(
+        "material",
+        json!({"action": "textures", "mode": "unpack", "images": ["Paint"]}),
+    );
+    assert!(unpack.text.contains("stays packed"), "{}", unpack.text);
+    exec(
+        &mut mcp,
+        &format!(
+            "i = D.images.load('{}')\ni.name = 'Loose'\ni.use_fake_user = True\ni.pixels = [0, 0, 1, 1] * 16",
+            path("paint.png")
+        ),
+    );
+    refused(
+        &mut mcp,
+        "material",
+        json!({"action": "textures", "mode": "replace", "images": ["Loose"], "path": path("paint.png")}),
+        "unsaved edits",
+    );
+
+    // Purging is a change to the file.
+    exec(&mut mcp, "D.meshes.new('Orphan')");
+    mcp.ok(
+        "file",
+        json!({"action": "save_as", "path": path("b.blend")}),
+    );
+    mcp.ok("file", json!({"action": "purge"}));
+    let info = mcp.ok("file", json!({"action": "info"}));
+    assert!(info.text.contains("unsaved changes: yes"), "{}", info.text);
+
+    // Light groups made for one render do not stay behind.
+    mcp.ok(
+        "render",
+        json!({"engine": "CYCLES", "samples": 1, "resolution": [16, 16], "preview_size": 0,
+               "light_groups": "per_light", "output": path("lg.png")}),
+    );
+    let groups = exec(&mut mcp, "print(len(C.view_layer.lightgroups))");
+    assert!(groups.contains('0'), "{groups}");
 
     mcp.ok("session", json!({"action": "close"}));
     std::fs::remove_dir_all(&dir).unwrap();

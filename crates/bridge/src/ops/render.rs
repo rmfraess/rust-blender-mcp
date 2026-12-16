@@ -4,6 +4,7 @@
 //! code runs inside the editing Blender (action=run) and in background job
 //! workers (action=start, see `worker`).
 
+use super::look::eevee_id;
 use super::render_passes::{self as passes, Extras};
 use crate::error::{OpErr, OpResult, describe, invalid};
 use crate::px::{Obj, Px, Saved, bpy};
@@ -190,6 +191,7 @@ fn plan(py: Python<'_>, a: &RenderArgs) -> OpResult {
             text,
             data: Some(json!({
                 "engine": p.engine,
+                "blender": bpy.getattr("app")?.getattr("binary_path")?.extract::<String>()?,
                 "cells": cells,
                 "output_dir": p.dir,
                 "output": p.output,
@@ -394,9 +396,14 @@ fn prepare<'py>(
         names::check_frames(frames).map_err(invalid)?;
     }
     if let Some(engine) = &a.engine {
-        saved.set(&render, "engine", upper(engine)).map_err(|_| {
+        let id = match upper(engine).as_str() {
+            "EEVEE" | "BLENDER_EEVEE" | "BLENDER_EEVEE_NEXT" => eevee_id(&render).to_string(),
+            "WORKBENCH" => "BLENDER_WORKBENCH".to_string(),
+            other => other.to_string(),
+        };
+        saved.set(&render, "engine", id).map_err(|_| {
             invalid(format!(
-                "unknown render engine '{engine}' (CYCLES, BLENDER_EEVEE, BLENDER_WORKBENCH)"
+                "unknown render engine '{engine}' (CYCLES, EEVEE, WORKBENCH)"
             ))
         })?;
     }

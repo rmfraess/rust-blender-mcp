@@ -346,6 +346,12 @@ pub fn run(py: Python<'_>, a: &AnimateArgs) -> OpResult {
         .map(str::trim)
         .filter(|n| !n.is_empty())
         .unwrap_or(DEFAULT_CAMERA);
+    let existing = bpy.path("data.objects")?.call_method1("get", (name,))?;
+    if !existing.is_none() && existing.opt("parent")?.is_some() {
+        return Err(invalid(format!(
+            "'{name}' is parented, which would offset the whole path: clear it with object action=parent parent=none, or name another camera"
+        )));
+    }
     let (cam, created) = camera(py, name)?;
     let cleared = clear_path(&cam)?;
     cam.setattr("rotation_mode", "XYZ")?;
@@ -813,6 +819,9 @@ fn curve(
     let follow = constraints.call_method1("new", ("FOLLOW_PATH",))?;
     follow.setattr("name", FOLLOW)?;
     follow.setattr("target", &path_obj)?;
+    // A curve that existed before needs its path data rebuilt, or the camera
+    // stays at the origin until the file is reopened.
+    path_obj.path("data")?.call_method0("update_tag")?;
     follow.setattr("use_fixed_location", true)?;
     follow.setattr("use_curve_follow", false)?;
     let track = constraints.call_method1("new", ("TRACK_TO",))?;

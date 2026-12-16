@@ -159,6 +159,11 @@ fn undo_label(op: &Op) -> Option<&'static str> {
         Op::Stage(_) if op.mutates() => "stage",
         Op::Scene(_) if op.mutates() => "view_layer",
         Op::File(a) if a.action == FileAction::Dedupe && op.mutates() => "dedupe",
+        Op::File(a)
+            if matches!(a.action, FileAction::Relink | FileAction::Purge) && op.mutates() =>
+        {
+            "file"
+        }
         _ => return None,
     })
 }

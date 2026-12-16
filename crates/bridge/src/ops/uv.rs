@@ -4,7 +4,9 @@ use crate::error::{OpErr, OpResult, invalid};
 use crate::ops::io::{call_op, op_kwargs};
 use crate::ops::mesh::read;
 use crate::ops::util::{matrix, mode_set, object_mode, rad, select_only};
-use crate::px::{Obj, Px, bpy, foreach_get_bool, foreach_get_f32, foreach_set_f32, num};
+use crate::px::{
+    Obj, Px, bpy, foreach_get_bool, foreach_get_f32, foreach_get_i32, foreach_set_f32, num,
+};
 use crate::{kwargs, lookup};
 use bmcp_geom::{
     analyze, island_directions, normal_sums, planar_basis, planar_uvs, rotate_islands, spread,
@@ -492,6 +494,7 @@ fn audit(py: Python<'_>, a: &UvArgs) -> OpResult {
                 o,
                 &data,
                 &co,
+                &loop_triangles(&mesh)?,
                 unit,
                 &mut entry,
                 &mut issues,
@@ -595,6 +598,14 @@ fn world_unit(py: Python<'_>) -> Result<(f64, &'static str), OpErr> {
     )
 }
 
+/// The corners of the triangles Blender tessellates a mesh's faces into,
+/// three per triangle.
+fn loop_triangles(mesh: &Obj<'_>) -> PyResult<Vec<i32>> {
+    let _ = mesh.call_method0("calc_loop_triangles");
+    let tris = mesh.g("loop_triangles")?;
+    foreach_get_i32(&tris, "loops", tris.len()? * 3)
+}
+
 /// Texel density and, with a direction, island orientation for audit.
 #[allow(clippy::too_many_arguments)]
 fn texel_and_direction(
@@ -602,13 +613,14 @@ fn texel_and_direction(
     o: &Obj<'_>,
     data: &bmcp_geom::MeshData,
     co: &[[f64; 3]],
+    tris: &[i32],
     (scale, label): (f64, &str),
     entry: &mut Map<String, Value>,
     issues: &mut Vec<String>,
     line: Option<&mut String>,
 ) -> Result<(), OpErr> {
     let mut said = Vec::new();
-    if let Some((lo, mid, hi)) = spread(&texel_density(data, co)) {
+    if let Some((lo, mid, hi)) = spread(&texel_density(data, co, tris)) {
         let (lo, mid, hi) = (lo * scale, mid * scale, hi * scale);
         let r = |v: f64| (v * 1e6).round() / 1e6;
         entry.insert(

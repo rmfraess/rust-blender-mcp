@@ -9,14 +9,14 @@ description = "MCP server for Blender in Rust: 21 typed tools over a native brid
 readme = "../../README.md"
 keywords = ["blender", "mcp", "3d", "ai", "claude"]
 categories = ["command-line-utilities", "graphics", "development-tools"]
-include = ["src/**", "extension/**", "tests/**", "Cargo.toml"]
+include = ["src/**", "extension/**", "tests/**", "Cargo.toml", "build.rs"]
 
 [[bin]]
 name = "rust-blender-mcp"
 path = "src/main.rs"
 
 [dependencies]
-bmcp-proto = { package = "rust-blender-mcp-proto", path = "../proto", version = "0.5.5", features = ["schema"] }
+bmcp-proto = { package = "rust-blender-mcp-proto", path = "../proto", version = "0.5.7", features = ["schema"] }
 rmcp = { version = "3.12", default-features = false, features = ["server", "macros", "transport-io", "base64"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "io-std", "fs", "net"] }
 interprocess = { workspace = true, features = ["tokio"] }

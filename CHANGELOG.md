@@ -9,6 +9,70 @@
 - `render action=buffer` lists the layers and passes of the last foreground render with their size and min/max/mean, and writes them (or `passes`) as EXR or PNG files, depth normalised for PNG.
 - `file action=merge` assembles the open scene from collections of several .blend files (append or link) into a target collection, resolving name clashes with `on_conflict` (rename, replace, skip), then optionally saves atomically (`save_as`) and cold-reopens the result. Replacing a collection preserves child collections and objects still used elsewhere.
 
+## 0.5.7
+
+### New
+
+- The MCP panel in Blender has a Model Libraries section to add, change or remove the Sketchfab and Poly Pizza keys. They are saved in a file only your user can read, not in Blender preferences or `.blend` files, and work at once. Environment variables and options still take priority.
+
+### Changed
+
+- A simpler panel: a plain connection status, with the process ID, version and setup guide under Details.
+
+### Fixed
+
+- An argument a tool does not have is an error that lists the ones it takes, instead of being ignored (so `undo {"action":"redo"}` no longer undoes). The same goes for batch steps, and a value that should be a list says so.
+- An atomic batch refuses `file save` anywhere but last: a rollback cannot undo a file on disk.
+- `object action=collection` reads the top-level `mode`.
+- `animate action=camera_path` follows a curve that already existed, and refuses a parented camera instead of misplacing it.
+- Saved viewpoints render as saved even when the camera is animated.
+- `material` textures `replace` and `unpack` no longer throw away painted or packed pixels without `discard_changes`.
+- `animate action=clear` keeps drivers and clears shape key animation.
+- Blender 4.5: `animate action=clear` with a `path` no longer deletes the keys of another object that shares the action.
+- Blender 4.2 and 4.5: `render` accepts EEVEE under any of its names.
+- Blender 4.2: the temporary light groups of a render are removed afterwards.
+- `file relink` and `purge` mark the file as changed and can be undone.
+- `stage` switches the transparent background off with the shadow catcher, and `lighting=sun` keeps a sky or HDRI world.
+- Clearer errors for a missing export path, a bare object name in `inspect` or `set`, and an unknown object type; `doctor` notices a disabled extension.
+- A call that names an `instance` no longer waits behind a Blender being launched or calls for other instances.
+- `render action=start` renders with the Blender that is editing the scene, not whichever install is found first. `--blender` and `BLENDER_PATH` still win.
+
+## 0.5.6
+
+### New
+
+- `assets` takes a `source`: `polyhaven` (the default, as before), `sketchfab` or `polypizza`. Sketchfab search lists downloadable models with author, licence, face count, download size and animation; import downloads the .glb (or the glTF archive, unpacked safely) and needs a Sketchfab API token (`--sketchfab-token` or `BMCP_SKETCHFAB_TOKEN`). Poly Pizza search and import need an API key (`--polypizza-key` or `BMCP_POLYPIZZA_KEY`). Downloads are cached per model, and the import reply gives the credit line when the licence asks for one. Keys are redacted from debug output, sent only to their own service over HTTPS with redirects refused, and removed from the environment of the Blenders the server starts. Downloaded models are imported only when every file they refer to is embedded or inside their own folder.
+
+### Security
+
+- A server without the bridge next to it (`cargo install`) loads a downloaded bridge only if its SHA-256 matches the one pinned in the crate, and checks the cached copy every time. Releases now carry a `SHA256SUMS` file. A source build without pinned checksums asks you to build the bridge instead of downloading it (#46).
+
+### Changed
+
+- When the active Blender dies, calls fail until you choose another with `session action=use` or `launch`, instead of silently moving to whichever is left (possibly your own open window). A window you close and reopen is picked up as before.
+- `render action=run` and `start` refuse `percentage`, `adaptive_threshold`, `max_bounces`, `film_transparent`, `view_transform`, `exposure` and `settings`, which they used to ignore.
+- A `bake` that would replace an image in use by anything but an earlier bake of the same object is refused. Images baked by older versions count as in use.
+
+### Fixed
+
+- `measure action=islands` counts connected faces as one island, not one each (#45).
+- A headless `look` no longer leaves a `Render Result` behind for the next `undo` to spend itself on (#33).
+- `look` restores the output colour mode and depth and the view's colour look.
+- `file action=export verify_reimport=true` works with a single object in the scene and no longer changes the frame range, current frame or frame rate.
+- `object action=drop` moves a parent with its children and drops the lowest object first, so stacks rest on each other.
+- Moving an object to a collection keeps it in the rigid body world and constraint collections.
+- `object action=collection` with `unlink` or `exclude` and a mistyped name is an error, not a new collection.
+- `object action=duplicate` copies the changes made in edit mode.
+- `measure action=distance` also compares edge against edge, so crossing shapes report their real gap.
+- `measure action=camera_pick` looks through objects hidden from render.
+- `mesh_edit op=fill_holes` leaves the other normals alone; `op=delete_loose` works with a box `select`.
+- `uv method=audit` measures texel density by the area of Blender's triangles, so concave and warped faces read right.
+- `render action=start` can no longer pick up a change sent after it.
+- A render job's checkpoint is removed when the server stops during the job.
+- Two servers starting at once no longer collide while copying the bridge.
+- `BMCP_READ_ONLY=1`, `BMCP_FACTORY_STARTUP=1` and empty `BMCP_EXEC` or `BLENDER_PATH` no longer stop the server from starting.
+- A Poly Haven `resolution` such as `4K` is read as 4k; an unreadable one is an error instead of another size.
+
 ## 0.5.5
 
 ### New

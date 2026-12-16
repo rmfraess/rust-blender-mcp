@@ -7,6 +7,7 @@ use crate::ops::budget::{Budget, REPLY_BYTES, more_line};
 use crate::ops::look::{Bounds, bounds, pick_targets};
 use crate::ops::util::{matrix, translation, update};
 use crate::px::{Obj, Px, bpy, foreach_get_i32, num};
+use bmcp_geom::closest_segments;
 use bmcp_proto::{MeasureAction, MeasureArgs, RaySpec, Reply};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -100,6 +101,25 @@ fn with_world_bmesh<'py, T>(
 fn coords(py: Python<'_>, locals: &Bound<'_, PyDict>) -> PyResult<Vec<f64>> {
     py.eval(c"[c for v in bm.verts for c in v.co]", Some(locals), None)?
         .extract()
+}
+
+/// The edges of the evaluated surface in world space.
+fn world_edges<'py>(py: Python<'py>, o: &Obj<'py>, dg: &Obj<'py>) -> Result<Vec<[V3; 2]>, OpErr> {
+    let flat: Vec<f64> = with_world_bmesh(py, o, dg, |_, locals| {
+        Ok(py
+            .eval(
+                c"[c for e in bm.edges for v in e.verts for c in v.co]",
+                Some(locals),
+                None,
+            )?
+            .extract()?)
+    })?;
+    Ok(flat
+        .as_chunks::<6>()
+        .0
+        .iter()
+        .map(|c| [[c[0], c[1], c[2]], [c[3], c[4], c[5]]])
+        .collect())
 }
 
 /// A BVH tree of the evaluated surface in world space, plus its vertices.
@@ -266,6 +286,34 @@ impl<'py> Caster<'py> {
         Ok(Caster::Objects(s))
     }
 
+    /// The first hit a render would show: objects hidden from rendering are
+    /// looked through. `dir` is a unit vector.
+    fn cast_rendered(
+        &self,
+        py: Python<'_>,
+        origin: V3,
+        dir: V3,
+        max: Option<f64>,
+    ) -> Result<Option<Hit>, OpErr> {
+        let (mut from, mut travelled) = (origin, 0.0);
+        for _ in 0..64 {
+            if max.is_some_and(|m| travelled >= m) {
+                break;
+            }
+            let Some(mut hit) = self.cast(from, dir, max.map(|m| m - travelled))? else {
+                break;
+            };
+            if !lookup::object(py, &hit.object)?.b("hide_render")? {
+                hit.distance += travelled;
+                return Ok(Some(hit));
+            }
+            let step = hit.distance + 1e-4;
+            travelled += step;
+            from = std::array::from_fn(|i| from[i] + dir[i] * step);
+        }
+        Ok(None)
+    }
+
     fn cast(&self, origin: V3, dir: V3, max: Option<f64>) -> PyResult<Option<Hit>> {
         let (scene, dg) = match self {
             Caster::Objects(s) => return s.cast(origin, dir, max),
@@ -425,6 +473,14 @@ fn distance(py: Python<'_>, a: &MeasureArgs) -> OpResult {
                     (Some(x), Some(y)) => Some(if x.0 <= y.0 { x } else { y }),
                     (x, y) => x.or(y),
                 };
+                // Two edges can pass closer than any vertex comes to a face.
+                let within = best.as_ref().map_or(f64::MAX, |b| b.0);
+                let best = closest_segments(
+                    &world_edges(py, &objs[0], &dg)?,
+                    &world_edges(py, &objs[1], &dg)?,
+                    within,
+                )
+                .or(best);
                 if let Some((d, on_a, on_b)) = best {
                     lines.push(format!(
                         "surfaces: {} apart at the closest point, {} on {na} and {} on {nb}",
@@ -910,13 +966,12 @@ pub(crate) fn clearance(
 
 /// One cast as a sentence, for the single-ray style outputs.
 fn describe_cast(
-    caster: &Caster<'_>,
     materials: &mut Materials<'_>,
     origin: V3,
     dir: V3,
-    max: Option<f64>,
+    hit: Option<Hit>,
 ) -> Result<String, OpErr> {
-    Ok(match caster.cast(origin, dir, max)? {
+    Ok(match hit {
         None => format!("No hit from {} along {}.", p3(&origin), p3(&dir)),
         Some(h) => {
             let material = materials
@@ -934,6 +989,39 @@ fn describe_cast(
         }
     })
 }
+
+/// Flood fill over shared edges: (faces, min, max) of every island of `obj`
+/// in world space, the largest first.
+const ISLANDS: &std::ffi::CStr = cr#"
+import bmesh
+bm = bmesh.new()
+try:
+    bm.from_object(obj, dg)
+    bm.transform(obj.matrix_world)
+    seen, out = set(), []
+    for start in bm.faces:
+        if start in seen:
+            continue
+        seen.add(start)
+        stack, count = [start], 0
+        lo, hi = [1e30] * 3, [-1e30] * 3
+        while stack:
+            face = stack.pop()
+            count += 1
+            for vert in face.verts:
+                for k in range(3):
+                    lo[k] = min(lo[k], vert.co[k])
+                    hi[k] = max(hi[k], vert.co[k])
+            for edge in face.edges:
+                for linked in edge.link_faces:
+                    if linked not in seen:
+                        seen.add(linked)
+                        stack.append(linked)
+        out.append((count, lo, hi))
+    out.sort(key=lambda island: -island[0])
+finally:
+    bm.free()
+"#;
 
 fn islands(py: Python<'_>, a: &MeasureArgs) -> OpResult {
     let objs = if a.objects.is_empty() {
@@ -957,27 +1045,10 @@ fn islands(py: Python<'_>, a: &MeasureArgs) -> OpResult {
         let locals = PyDict::new(py);
         locals.set_item("obj", obj)?;
         locals.set_item("dg", &dg)?;
-        let summary: Vec<(usize, Vec<f64>, Vec<f64>)> = py
-            .eval(
-                c"(lambda bm, mw: (
-                    bm.from_object(obj, dg),
-                    bm.transform(mw),
-                    bm.faces.ensure_lookup_table(),
-                    (lambda seen, out: (
-                        [
-                            (lambda stack, fcnt, mn, mx: (
-                                [stack.extend([nf for e in f.edges for nf in e.link_faces if nf.index not in seen]) for f in iter(lambda: stack.pop() if stack else None, None) if not (f.index in seen or seen.add(f.index) or (fcnt.__setitem__(0, fcnt[0]+1), [mn.__setitem__(k, min(mn[k], v.co[k])) or mx.__setitem__(k, max(mx[k], v.co[k])) for v in f.verts for k in range(3)]))],
-                                out.append((fcnt[0], mn, mx))
-                            ))([f0], [0], [1e30,1e30,1e30], [-1e30,-1e30,-1e30])
-                            for f0 in bm.faces if f0.index not in seen
-                        ],
-                        bm.free(),
-                        sorted(out, key=lambda x: -x[0])
-                    )[2])(set(), [])
-                )[3])(__import__('bmesh').new(), obj.matrix_world)",
-                Some(&locals),
-                None,
-            )?
+        py.run(ISLANDS, Some(&locals), None)?;
+        let summary: Vec<(usize, Vec<f64>, Vec<f64>)> = locals
+            .get_item("out")?
+            .ok_or_else(|| invalid("islands produced no result"))?
             .extract()?;
         lines.push(format!("{name}: {} island(s)", summary.len()));
         for (idx, (faces, mn, mx)) in summary.iter().take(25).enumerate() {
@@ -1125,13 +1196,10 @@ fn camera_pick(py: Python<'_>, a: &MeasureArgs) -> OpResult {
                 None,
             )?
             .extract()?;
-        let res = describe_cast(
-            &caster,
-            &mut materials,
-            [origin[0], origin[1], origin[2]],
-            [dir[0], dir[1], dir[2]],
-            a.max_distance,
-        )?;
+        let origin = [origin[0], origin[1], origin[2]];
+        let dir = [dir[0], dir[1], dir[2]];
+        let hit = caster.cast_rendered(py, origin, dir, a.max_distance)?;
+        let res = describe_cast(&mut materials, origin, dir, hit)?;
         lines.push(format!("  [{}, {}] -> {res}", num(px), num(py_coord)));
     }
     Ok(Reply::text(lines.join("\n")))

@@ -864,6 +864,11 @@ fn replace_file(
     if let Some(space) = &a.colorspace {
         check_colorspace(image, space)?;
     }
+    if image.b("is_dirty").unwrap_or(false) && !a.discard_changes {
+        return Err(invalid(format!(
+            "'{name}' has unsaved edits that replacing would lose: pack or save it first, or pass discard_changes=true"
+        )));
+    }
     let old = image.string("filepath")?;
     let space: String = image.path("colorspace_settings.name")?.extract()?;
     image.setattr("filepath", path)?;
@@ -952,6 +957,17 @@ fn textures(py: Python<'_>, a: &MaterialArgs) -> OpResult {
                     continue;
                 }
                 let name = image.string("name")?;
+                // Unpacking keeps an existing file, dropping what was packed.
+                let file: String = image.call_method0("filepath_from_user")?.extract()?;
+                if !a.discard_changes
+                    && let Ok(on_disk) = std::fs::read(&file)
+                    && image.path("packed_file.data")?.extract::<Vec<u8>>()? != on_disk
+                {
+                    failed.push(format!(
+                        "{name}: {file} differs from the packed image, so it stays packed (discard_changes=true takes the file)"
+                    ));
+                    continue;
+                }
                 match image.call_method(
                     "unpack",
                     (),

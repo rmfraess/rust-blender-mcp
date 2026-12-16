@@ -62,7 +62,11 @@ fn stable_copy() -> anyhow::Result<PathBuf> {
 }
 
 fn run(blender: &Path, args: &[&str]) -> anyhow::Result<(bool, String)> {
-    let out = Command::new(blender)
+    let mut cmd = Command::new(blender);
+    for var in crate::assets::KEY_VARS {
+        cmd.env_remove(var);
+    }
+    let out = cmd
         .args(args)
         .output()
         .with_context(|| format!("running {}", blender.display()))?;
@@ -202,10 +206,22 @@ pub async fn doctor(blender: Option<&Path>, policy: ExecPolicy) -> anyhow::Resul
                 .map(|(_, out)| out)
                 .unwrap_or_default();
             let installed = listed.contains(EXTENSION_ID);
+            let disabled = installed
+                && run(
+                    &path,
+                    &[
+                        "--background",
+                        "--python-expr",
+                        "import bpy; print('BMCP_ENABLED', any(k.endswith('.rust_blender_mcp') for k in bpy.context.preferences.addons.keys()))",
+                    ],
+                )
+                .is_ok_and(|(_, out)| out.contains("BMCP_ENABLED False"));
             check(
-                installed,
+                installed && !disabled,
                 "extension",
-                if installed {
+                if disabled {
+                    "installed but disabled: enable it in Edit > Preferences > Add-ons".into()
+                } else if installed {
                     "installed".into()
                 } else {
                     "not installed; run: rust-blender-mcp install".into()

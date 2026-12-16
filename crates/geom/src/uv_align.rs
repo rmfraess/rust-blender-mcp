@@ -61,16 +61,30 @@ fn fan(m: &MeshData, f: usize) -> impl Iterator<Item = (usize, usize, usize)> {
 /// Metres covered by one UV unit on each face that has area both in 3D and
 /// in UV space (sqrt of 3D area over UV area); `co` are world positions.
 /// Faces without a measurable area are skipped.
-pub fn texel_density(m: &MeshData, co: &[V3]) -> Vec<f64> {
+///
+/// `tris` holds the corners of the triangles Blender tessellates the faces
+/// into, three per triangle (`loop_triangles.loops`). The 3D area of a face
+/// is the area of its triangles: a fan from its first corner covers ground
+/// outside a concave face, and may cut a warped quad along its other
+/// diagonal.
+pub fn texel_density(m: &MeshData, co: &[V3], tris: &[i32]) -> Vec<f64> {
     let Some(uvs) = m.uv.as_ref() else {
         return Vec::new();
     };
+    let p = |i: usize| co[m.loop_verts[i] as usize];
+    let mut areas = vec![0.0; m.faces()];
+    for t in tris.as_chunks::<3>().0 {
+        let [a, b, c] = t.map(|i| i as usize);
+        // The face of a triangle is the one its corners belong to.
+        let face = m.loop_start.partition_point(|s| *s as usize <= a);
+        if let Some(area) = face.checked_sub(1).and_then(|f| areas.get_mut(f)) {
+            *area += len(cross(sub(p(b), p(a)), sub(p(c), p(a)))) / 2.0;
+        }
+    }
     let mut out = Vec::new();
-    for f in 0..m.faces() {
-        let (mut area, mut uv_area) = (0.0, 0.0);
+    for (f, area) in areas.into_iter().enumerate() {
+        let mut uv_area = 0.0;
         for (a, b, c) in fan(m, f) {
-            let p = |i: usize| co[m.loop_verts[i] as usize];
-            area += len(cross(sub(p(b), p(a)), sub(p(c), p(a)))) / 2.0;
             let q = |i: usize| (uvs[i * 2] as f64, uvs[i * 2 + 1] as f64);
             let (qa, qb, qc) = (q(a), q(b), q(c));
             uv_area += ((qb.0 - qa.0) * (qc.1 - qa.1) - (qc.0 - qa.0) * (qb.1 - qa.1)) / 2.0;
@@ -287,17 +301,67 @@ mod tests {
 
     #[test]
     fn texel_density_on_a_unit_quad() {
+        let tris = [0, 1, 2, 0, 2, 3];
         let m = quad([[0., 0.], [1., 0.], [1., 1.], [0., 1.]]);
-        assert_eq!(texel_density(&m, &world(&m, 1.0)), vec![1.0]);
+        assert_eq!(texel_density(&m, &world(&m, 1.0), &tris), vec![1.0]);
         // A 2 m quad on the same UVs: 2 m per UV unit.
-        let d = texel_density(&m, &world(&m, 2.0));
+        let d = texel_density(&m, &world(&m, 2.0), &tris);
         assert!((d[0] - 2.0).abs() < 1e-9, "{d:?}");
         // The same quad on a quarter of the UV square: 2 m per UV unit.
         let half = quad([[0., 0.], [0.5, 0.], [0.5, 0.5], [0., 0.5]]);
-        let d = texel_density(&half, &world(&half, 1.0));
+        let d = texel_density(&half, &world(&half, 1.0), &tris);
         assert!((d[0] - 2.0).abs() < 1e-6, "{d:?}");
         assert_eq!(spread(&[3.0, 1.0, 2.0, 10.0]), Some((1.0, 2.5, 10.0)));
         assert_eq!(spread(&[]), None);
+    }
+
+    #[test]
+    fn texel_density_of_a_concave_face() {
+        // An L-shaped floor of 3 m2, its UVs a plain top-down projection at
+        // 1 m per UV unit. Starting at a corner the face is not star-shaped
+        // from, part of a fan lies outside the face; its triangles do not.
+        let l = [[0., 0.], [2., 0.], [2., 1.], [1., 1.], [1., 2.], [0., 2.]];
+        // The triangles by corner of `l`: two per unit square of the L.
+        let cut = [[0, 1, 3], [1, 2, 3], [0, 3, 5], [3, 4, 5]];
+        let n = l.len();
+        for first in 0..n {
+            let ring: Vec<[f32; 2]> = (0..n).map(|i| l[(first + i) % n]).collect();
+            let tris: Vec<i32> = cut
+                .iter()
+                .flatten()
+                .map(|c| ((c + n - first) % n) as i32)
+                .collect();
+            let m = MeshData {
+                co: ring.iter().flat_map(|p| [p[0], p[1], 0.]).collect(),
+                loop_verts: (0..n as i32).collect(),
+                loop_start: vec![0],
+                uv: Some(ring.iter().flatten().copied().collect()),
+                ..Default::default()
+            };
+            let d = texel_density(&m, &world(&m, 1.0), &tris);
+            assert!((d[0] - 1.0).abs() < 1e-9, "from corner {first}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn texel_density_of_a_warped_quad() {
+        // Blender 5.3.1 cuts this quad along its second diagonal, into two
+        // triangles of sqrt(11) / 2 each. A fan from the first corner cuts
+        // it along the other one, where the triangles face apart.
+        let mut m = quad([[0., 0.], [1., 0.], [1., 1.], [0., 1.]]);
+        m.co = vec![0., 0., 0., 1., 0., 3., 1., 1., 0., 0., 1., 1.];
+        let d = texel_density(&m, &world(&m, 1.0), &[0, 1, 3, 1, 2, 3]);
+        assert!((d[0] * d[0] - 11f64.sqrt()).abs() < 1e-9, "{d:?}");
+        // Each face gets the triangles of its own corners.
+        m.loop_verts.extend([0, 1, 2, 3]);
+        m.loop_start.push(4);
+        let uv = m.uv.as_mut().unwrap();
+        uv.extend_from_within(..);
+        let tris = [4, 5, 7, 0, 1, 3, 5, 6, 7, 1, 2, 3];
+        let d = texel_density(&m, &world(&m, 1.0), &tris);
+        assert_eq!(d.len(), 2);
+        assert!((d[0] - d[1]).abs() < 1e-12, "{d:?}");
+        assert!((d[0] * d[0] - 11f64.sqrt()).abs() < 1e-9, "{d:?}");
     }
 
     #[test]

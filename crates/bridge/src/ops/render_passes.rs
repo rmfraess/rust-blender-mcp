@@ -313,6 +313,20 @@ pub fn apply_viewpoint<'py>(
             saved.remember(&dof, key)?;
         }
     }
+    // Keys and constraints would move the camera away from the saved view.
+    for holder in [Some(cam.clone()), cam.opt("data")?].into_iter().flatten() {
+        if let Some(anim) = holder.opt("animation_data")?
+            && anim.opt("action")?.is_some()
+        {
+            if anim.hasattr("action_slot")? {
+                saved.remember(&anim, "action_slot")?;
+            }
+            saved.set(&anim, "action", py.None())?;
+        }
+    }
+    for constraint in cam.g("constraints")?.each()? {
+        saved.set(&constraint, "mute", true)?;
+    }
     let render = scene.g("render")?;
     for key in ["resolution_x", "resolution_y", "resolution_percentage"] {
         saved.remember(&render, key)?;
@@ -444,10 +458,38 @@ pub fn make_light_groups<'py>(
 
 pub fn remove_light_groups(groups: Vec<(Obj<'_>, Obj<'_>)>) {
     for (vl, lg) in groups.into_iter().rev() {
-        let _ = vl
+        let removed = vl
             .g("lightgroups")
-            .and_then(|c| c.call_method1("remove", (lg,)));
+            .and_then(|c| c.call_method1("remove", (&lg,)));
+        if removed.is_err() {
+            let _ = remove_light_group_by_operator(&vl, &lg);
+        }
     }
+}
+
+/// Blender 4.2 can only remove the active group, through an operator.
+fn remove_light_group_by_operator<'py>(vl: &Obj<'py>, lg: &Obj<'py>) -> PyResult<()> {
+    let name = lg.string("name")?;
+    let mut index = None;
+    for (i, group) in vl.g("lightgroups")?.each()?.iter().enumerate() {
+        if group.string("name")? == name {
+            index = Some(i);
+        }
+    }
+    let Some(index) = index else {
+        return Ok(());
+    };
+    vl.setattr("active_lightgroup_index", index)?;
+    let bpy = bpy(vl.py())?;
+    let context = bpy
+        .g("context")?
+        .kw("temp_override", &kwargs!(vl.py(), "view_layer" => vl))?;
+    context.call_method0("__enter__")?;
+    let done = bpy
+        .path("ops.scene")?
+        .call_method0("view_layer_remove_lightgroup");
+    context.call_method1("__exit__", (vl.py().None(), vl.py().None(), vl.py().None()))?;
+    done.map(drop)
 }
 
 fn renderable(o: &Obj<'_>) -> bool {

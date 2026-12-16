@@ -160,6 +160,15 @@ pub fn target<'py>(py: Python<'py>, target: &str) -> Result<Obj<'py>, OpErr> {
     }
     let path = target.strip_prefix("bpy.data.").unwrap_or(target);
     bpy.g("data")?.call_method1("path_resolve", (path,)).map_err(|e| {
+        let is_object = bpy
+            .path("data.objects")
+            .and_then(|o| o.call_method1("get", (target,)))
+            .is_ok_and(|o| !o.is_none());
+        if is_object {
+            return invalid(format!(
+                "'{target}' is an object: write it as \"object:{target}\""
+            ));
+        }
         invalid(format!(
             "cannot resolve '{target}' ({}). Use kind:Name (object, mesh, material, ...) or a path under bpy.data.",
             crate::error::describe(py, &e)

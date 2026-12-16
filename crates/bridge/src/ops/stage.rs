@@ -108,6 +108,25 @@ fn ensure_world<'py>(py: Python<'py>) -> PyResult<Obj<'py>> {
     }
 }
 
+/// Whether the world is lit by a sky or environment texture.
+fn has_sky(py: Python<'_>) -> Result<bool, OpErr> {
+    let Some(world) = bpy(py)?.path("context.scene")?.opt("world")? else {
+        return Ok(false);
+    };
+    let Some(tree) = world.opt("node_tree")? else {
+        return Ok(false);
+    };
+    for node in tree.g("nodes")?.each()? {
+        if matches!(
+            node.string("bl_idname")?.as_str(),
+            "ShaderNodeTexSky" | "ShaderNodeTexEnvironment"
+        ) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn set_world(
     py: Python<'_>,
     color: Option<[f64; 3]>,
@@ -625,7 +644,9 @@ fn stage(py: Python<'_>, a: &StageArgs) -> OpResult {
                     let sun = light(py, "Stage_Sun", "SUN", add(c, key_dir, d), c, 3.5)?;
                     sun.setattr("angle", 3.0f64.to_radians())?;
                     done.push("sun light (Stage_Sun)".into());
-                    if a.world.is_none() && a.hdri.is_none() {
+                    if a.world.is_none() && a.hdri.is_none() && has_sky(py)? {
+                        done.push("world kept: it has its own sky or HDRI".into());
+                    } else if a.world.is_none() && a.hdri.is_none() {
                         done.push(set_world(
                             py,
                             Some([0.55, 0.7, 1.0]),
@@ -643,6 +664,11 @@ fn stage(py: Python<'_>, a: &StageArgs) -> OpResult {
         }
 
         if let Some(ground) = &a.ground {
+            // Transparency was switched on for the catcher: it goes with it.
+            let old = data.g("objects")?.call_method1("get", ("Stage_Ground",))?;
+            if !old.is_none() && old.b("is_shadow_catcher")? {
+                render.setattr("film_transparent", false)?;
+            }
             remove(py, &["Stage_Ground"])?;
             let kind = ground.trim().to_lowercase();
             match kind.as_str() {

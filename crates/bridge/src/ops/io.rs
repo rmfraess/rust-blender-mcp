@@ -344,8 +344,10 @@ def geometry(objs, evaluated):
 
 def begin(name):
     vl = bpy.context.view_layer
+    sc = bpy.context.scene
     state = {
         "before": ids(),
+        "timing": (sc.frame_start, sc.frame_end, sc.frame_current, sc.render.fps, sc.render.fps_base),
         "selected": [o for o in vl.objects if o.select_get()],
         "active": vl.objects.active,
         "layer": vl.active_layer_collection,
@@ -368,6 +370,15 @@ def finish(state):
     new = [i for p, i in ids().items() if p not in state["before"]]
     if new:
         bpy.data.batch_remove(new)
+    # Drops the view layer's entries for the removed objects.
+    vl.update()
+    # Importers set the frame range and rate to the file's.
+    sc = bpy.context.scene
+    start, end, current, sc.render.fps, sc.render.fps_base = state["timing"]
+    sc.frame_start = start
+    sc.frame_end = end
+    if sc.frame_current != current:
+        sc.frame_set(current)
     for o in vl.objects:
         o.select_set(False)
     for o in state["selected"]:
@@ -427,13 +438,16 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
     let bpy = bpy(py)?;
     let scene = bpy.path("context.scene")?;
     let unit: f64 = scene.path("unit_settings.scale_length")?.extract()?;
+    if a.path.trim().is_empty() {
+        return Err(invalid("export needs path, e.g. C:/out/model.glb"));
+    }
     let ext = extension(&a.path);
     let (preset_kw, preset_name) = match a.preset {
         Some(p) => {
             let (want, kw) = preset(p, unit);
             if ext != want {
                 return Err(invalid(format!(
-                    "the {p:?} preset writes .{want}; change the path extension from .{ext}"
+                    "the {p:?} preset writes .{want}: end the path with .{want}"
                 )));
             }
             (kw, format!(" with the {p:?} preset"))

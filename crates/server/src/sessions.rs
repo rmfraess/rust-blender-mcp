@@ -8,6 +8,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
@@ -22,6 +23,8 @@ pub struct Config {
     pub remote: Option<Remote>,
     /// Make launched instances also listen on TCP at this address.
     pub tcp_listen: Option<String>,
+    /// Credentials of the asset libraries that need them.
+    pub asset_keys: crate::assets::AssetKeys,
 }
 
 /// A bridge reached over TCP.
@@ -77,6 +80,13 @@ pub fn discover() -> Vec<InstanceFile> {
         .collect();
     found.sort_by_key(|i: &InstanceFile| (i.headless, std::cmp::Reverse(i.started_unix)));
     found
+}
+
+/// Whether `next` may replace the active instance `lost` without being asked:
+/// the same process again, or the user's window closed and opened again.
+fn takes_over(lost: &InstanceFile, next: &InstanceFile) -> bool {
+    next.pid == lost.pid
+        || (!lost.headless && !next.headless && next.started_unix > lost.started_unix)
 }
 
 fn forget(info: &InstanceFile) {
@@ -212,9 +222,34 @@ pub fn platform() -> &'static str {
     }
 }
 
+/// SHA-256 of the released bridge libraries, in `sha256sum` format under a
+/// `# <version>` line. `npm/pin-bridge.mjs` fills it in before the crate is
+/// published.
+const BRIDGE_PINS: &str = include_str!("bridge.sha256");
+
+fn pinned_sha256<'a>(pins: &'a str, version: &str, asset: &str) -> Option<&'a str> {
+    let mut lines = pins.lines();
+    if lines.next()?.strip_prefix("# ")? != version {
+        return None;
+    }
+    lines.find_map(|line| {
+        let (hash, name) = line.split_once(' ')?;
+        (name.trim_start_matches([' ', '*']) == asset).then_some(hash)
+    })
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// Path of the bridge library: next to this executable when it ships with
 /// it, otherwise the one of this version from the GitHub release, fetched
-/// once (a `cargo install` builds the server only).
+/// once (a `cargo install` builds the server only) and loaded only if it
+/// matches the checksum pinned in this build.
 pub fn bridge_library() -> anyhow::Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let dir = exe.parent().context("executable has no parent directory")?;
@@ -229,18 +264,27 @@ pub fn bridge_library() -> anyhow::Result<PathBuf> {
         return Ok(found);
     }
     let version = env!("CARGO_PKG_VERSION");
+    let ext = if cfg!(windows) { "pyd" } else { "so" };
+    let asset = format!("bmcp_bridge-{}.{ext}", platform());
+    let pin = pinned_sha256(BRIDGE_PINS, version, &asset).with_context(|| {
+        format!(
+            "no bridge library next to {}, and this build has no checksum for {asset}, so it \
+             will not download one. Build it from the source of this version with \
+             `cargo build --release -p bmcp-bridge` and copy target/release/{} next to the server",
+            exe.display(),
+            names[0]
+        )
+    })?;
     let cached = app_dir()
         .join("download")
         .join(version)
         .join(module_file_name());
-    if cached.is_file() {
+    if std::fs::read(&cached).is_ok_and(|bytes| sha256_hex(&bytes) == pin) {
         return Ok(cached);
     }
-    let ext = if cfg!(windows) { "pyd" } else { "so" };
     let url = format!(
-        "{}/releases/download/v{version}/bmcp_bridge-{}.{ext}",
-        env!("CARGO_PKG_REPOSITORY"),
-        platform()
+        "{}/releases/download/v{version}/{asset}",
+        env!("CARGO_PKG_REPOSITORY")
     );
     eprintln!("Fetching the Blender bridge: {url}");
     let fetch = || -> anyhow::Result<()> {
@@ -250,19 +294,20 @@ pub fn bridge_library() -> anyhow::Result<PathBuf> {
             .body_mut()
             .as_reader()
             .read_to_end(&mut bytes)?;
+        let got = sha256_hex(&bytes);
         anyhow::ensure!(
-            bytes.len() > 100_000,
-            "the download is too small to be the bridge"
+            got == pin,
+            "the download has SHA-256 {got}, the release has {pin}: refusing to load it"
         );
         std::fs::create_dir_all(cached.parent().context("parent")?)?;
-        let part = cached.with_extension("part");
+        let part = cached.with_extension(format!("{}.part", std::process::id()));
         std::fs::write(&part, &bytes)?;
         std::fs::rename(&part, &cached)?;
         Ok(())
     };
     fetch().with_context(|| {
         format!(
-            "no bridge library next to {} and it could not be downloaded from {url}",
+            "no bridge library next to {} and {url} could not be used",
             exe.display()
         )
     })?;
@@ -274,6 +319,26 @@ pub fn module_file_name() -> &'static str {
         "bmcp_bridge.pyd"
     } else {
         "bmcp_bridge.so"
+    }
+}
+
+/// Copies `src` to `dst` through a temporary name, so that servers starting at
+/// the same time never see, or load, a half-written file.
+fn publish_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
+    static COPIES: AtomicU64 = AtomicU64::new(0);
+    let part = dst.with_extension(format!(
+        "{}-{}.part",
+        std::process::id(),
+        COPIES.fetch_add(1, Ordering::Relaxed)
+    ));
+    let copied = std::fs::copy(src, &part).and_then(|_| std::fs::rename(&part, dst));
+    if copied.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    // Losing the race is success: the winner's file is complete.
+    match copied {
+        Err(_) if dst.is_file() => Ok(()),
+        other => other,
     }
 }
 
@@ -296,8 +361,7 @@ pub(crate) fn runtime_bridge_dir() -> anyhow::Result<PathBuf> {
     let dst = dir.join(module_file_name());
     if !dst.is_file() {
         std::fs::create_dir_all(&dir)?;
-        std::fs::copy(&src, &dst)
-            .with_context(|| format!("copying bridge to {}", dst.display()))?;
+        publish_copy(&src, &dst).with_context(|| format!("copying bridge to {}", dst.display()))?;
     }
     Ok(dir)
 }
@@ -400,7 +464,9 @@ impl Sessions {
         if let Some(c) = active.as_ref().filter(|c| !c.is_closed()) {
             return Ok(c.clone());
         }
-        *active = None;
+        // A closed client stays here until another instance is chosen: it
+        // remembers which Blender the calls so far were meant for.
+        let lost = active.as_ref().map(|c| c.info.clone());
         if let Some(r) = &self.cfg.remote {
             let client = self.connect_remote(r).await?;
             *active = Some(client.clone());
@@ -408,7 +474,9 @@ impl Sessions {
         }
         let mut last_err = None;
         for info in discover() {
-            if self.cfg.pid.is_some_and(|p| p != info.pid) {
+            if self.cfg.pid.is_some_and(|p| p != info.pid)
+                || lost.as_ref().is_some_and(|l| !takes_over(l, &info))
+            {
                 continue;
             }
             match self.held(info.clone()).await {
@@ -430,6 +498,14 @@ impl Sessions {
                     last_err = Some(e);
                 }
             }
+        }
+        if let Some(lost) = lost {
+            bail!(
+                "Blender pid {}, the active instance, is gone. Calls do not move to another \
+                 Blender on their own: choose one with session action=use (action=list shows \
+                 them) or start one with action=launch.",
+                lost.pid
+            );
         }
         match last_err {
             Some(e) => Err(anyhow!("no reachable Blender instance ({e:#}).")),
@@ -572,6 +648,9 @@ impl Sessions {
             )
         };
         let mut cmd = tokio::process::Command::new(&blender);
+        for var in crate::assets::KEY_VARS {
+            cmd.env_remove(var);
+        }
         if headless {
             cmd.arg("--background");
         }
@@ -619,4 +698,37 @@ impl Sessions {
         *self.active.lock().await = Some(client.clone());
         Ok(client)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn reads_the_pinned_checksum_of_this_version_only() {
+    let pins = "# 1.2.3\nabc  bmcp_bridge-linux-x64.so\ndef *bmcp_bridge-windows-x64.pyd\n";
+    let find = |version, asset| pinned_sha256(pins, version, asset);
+    assert_eq!(find("1.2.3", "bmcp_bridge-linux-x64.so"), Some("abc"));
+    assert_eq!(find("1.2.3", "bmcp_bridge-windows-x64.pyd"), Some("def"));
+    assert_eq!(find("1.2.3", "bmcp_bridge-macos-x64.so"), None);
+    assert_eq!(find("1.2.4", "bmcp_bridge-linux-x64.so"), None);
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn concurrent_bridge_copies_all_succeed_and_leave_one_file() {
+    let dir = std::env::temp_dir().join(format!("bmcp_publish_copy_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (src, dst) = (dir.join("src.bin"), dir.join("bridge.so"));
+    let bytes = vec![7u8; 4 << 20];
+    std::fs::write(&src, &bytes).unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| publish_copy(&src, &dst).unwrap());
+        }
+    });
+    assert_eq!(std::fs::read(&dst).unwrap(), bytes);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

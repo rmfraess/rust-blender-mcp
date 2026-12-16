@@ -291,6 +291,22 @@ pub fn run(py: Python<'_>, a: &SceneArgs) -> OpResult {
         None => scene.g("objects")?,
     };
     let types: Vec<String> = a.types.iter().map(|t| t.to_uppercase()).collect();
+    if !types.is_empty() {
+        let known = bpy
+            .path("types.Object.bl_rna.properties")?
+            .get_item("type")?
+            .g("enum_items")?
+            .each()?
+            .iter()
+            .map(|i| i.string("identifier"))
+            .collect::<PyResult<Vec<_>>>()?;
+        if let Some(bad) = types.iter().find(|t| !known.contains(t)) {
+            return Err(invalid(format!(
+                "unknown object type '{bad}' ({})",
+                known.join(", ")
+            )));
+        }
+    }
     let mut rows: Vec<(String, Obj<'_>)> = Vec::new();
     for o in source.each()? {
         let name = o.string("name")?;

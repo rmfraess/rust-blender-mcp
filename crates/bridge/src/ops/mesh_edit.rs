@@ -63,6 +63,20 @@ def pick(bm, domain, indices, slots, lo, hi, mw):
     return sorted(verts, key=key), sorted(edges, key=key), sorted(faces, key=key)
 "#;
 
+/// Turns the faces that are not in `before` to match their neighbours.
+/// Recalculating every normal would undo ones that point inward on purpose.
+const ORIENT_NEW: &CStr = cr#"
+bm.normal_update()
+for face in [f for f in bm.faces if f not in before]:
+    for loop in face.loops:
+        kept = [l for l in loop.edge.link_loops if l.face in before]
+        if kept:
+            # Faces that agree walk their shared edge in opposite directions.
+            if kept[0].vert == loop.vert:
+                face.normal_flip()
+            break
+"#;
+
 /// A MeshSelect resolved for one object.
 struct Pick<'py> {
     domain: &'static str,
@@ -386,10 +400,10 @@ fn select_domain(op: MeshEditOp) -> Option<&'static str> {
     use MeshEditOp::*;
     match op {
         Bevel | SetSharp => Some("EDGE"),
-        Merge | Normals | Flip | Triangulate | Quads | FillHoles | DeleteLoose | Degenerate
-        | Dissolve | ShadeSmooth | ShadeFlat | Symmetrize | Extrude | Inset | SetFaceMaterial => {
-            Some("FACE")
-        }
+        // Loose edges and vertices have no face to be selected by.
+        DeleteLoose => Some("VERT"),
+        Merge | Normals | Flip | Triangulate | Quads | FillHoles | Degenerate | Dissolve
+        | ShadeSmooth | ShadeFlat | Symmetrize | Extrude | Inset | SetFaceMaterial => Some("FACE"),
         Decimate | Subdivide | Remesh | ShadeAuto | ConvexHull | Boolean | SeparateLoose
         | SeparateMaterial | SetGeometry => None,
     }
@@ -669,13 +683,11 @@ fn edit<'py>(
         }
         MeshEditOp::FillHoles => {
             done.picked = with_bmesh(py, &mesh, pick, |b| {
+                b.set("before", b.eval(c"set(bm.faces)")?)?;
                 let kw = kwargs!(py, "edges" => b.eval(c"E")?, "sides" => 0);
                 b.op("holes_fill", &kw)?;
-                b.op(
-                    "recalc_face_normals",
-                    &kwargs!(py, "faces" => b.eval(c"list(bm.faces)")?),
-                )
-                .map(|_| ())
+                py.run(ORIENT_NEW, Some(&b.scope), None)?;
+                Ok(())
             })?
         }
         MeshEditOp::DeleteLoose => {

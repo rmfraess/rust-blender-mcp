@@ -17,6 +17,9 @@ use std::time::Instant;
 
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 
+/// Custom property of a baked image: the object it was baked for.
+const BAKED_FOR: &str = "bmcp_bake";
+
 fn kind_of(a: &BakeArgs) -> String {
     let raw = a
         .kind
@@ -119,6 +122,17 @@ fn bake<'py>(py: Python<'py>, a: &BakeArgs, saved: &mut Saved<'py>) -> OpResult 
     let images = data.g("images")?;
     let old = images.call_method1("get", (image_name.as_str(),))?;
     if !old.is_none() {
+        // Replacing an image empties every node that shows it: only an earlier
+        // bake of this object, or an image nothing uses, may be replaced.
+        let rebake = old
+            .call_method1("get", (BAKED_FOR,))?
+            .extract::<String>()
+            .is_ok_and(|object| object == tname.as_str());
+        if !rebake && old.g("users")?.extract::<i64>()? > 0 {
+            return Err(invalid(format!(
+                "image '{image_name}' already exists and is in use, so baking into it would replace its pixels: pass another image name"
+            )));
+        }
         images.call_method1("remove", (old,))?;
     }
     let img = images.call_method(
@@ -132,6 +146,7 @@ fn bake<'py>(py: Python<'py>, a: &BakeArgs, saved: &mut Saved<'py>) -> OpResult 
             "float_buffer" => false,
             "is_data" => is_data)),
     )?;
+    img.set_item(BAKED_FOR, tname.as_str())?;
 
     // Every material of the target needs an active image node to bake into.
     // One node per image, so earlier bakes stay wired to their own result.

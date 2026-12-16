@@ -718,6 +718,8 @@ fn duplicate(py: Python<'_>, a: &ObjectArgs, objs: &[Obj<'_>]) -> OpResult {
         .transpose()?;
     let mut made = Vec::new();
     for o in objs {
+        // Edit mode keeps its changes to itself until they are written back.
+        let _ = o.call_method0("update_from_editmode");
         let copy = o.call_method0("copy")?;
         if !linked && let Some(d) = o.opt("data")? {
             copy.setattr("data", d.call_method0("copy")?)?;
@@ -950,15 +952,52 @@ fn custom_props(a: &ObjectArgs, objs: &[Obj<'_>]) -> OpResult {
     Ok(Reply::text(lines.join("\n")))
 }
 
+/// What moves with an object, for its bounds: it and its visible descendants
+/// that have geometry, or the object alone when none has.
+fn family<'py>(o: &Obj<'py>) -> PyResult<Vec<Obj<'py>>> {
+    let mut out = Vec::new();
+    let children = o.g("children_recursive")?.each()?;
+    for member in std::iter::once(o.clone()).chain(children) {
+        let solid = matches!(
+            member.string("type")?.as_str(),
+            "MESH"
+                | "CURVE"
+                | "SURFACE"
+                | "META"
+                | "FONT"
+                | "CURVES"
+                | "VOLUME"
+                | "POINTCLOUD"
+                | "GREASEPENCIL"
+        );
+        if solid && member.call_method0("visible_get")?.is_truthy()? {
+            out.push(member);
+        }
+    }
+    if out.is_empty() {
+        out.push(o.clone());
+    }
+    Ok(out)
+}
+
 fn drop_down(py: Python<'_>, objs: &[Obj<'_>]) -> OpResult {
     let bpy = bpy(py)?;
     let scene = bpy.path("context.scene")?;
     let matrix_type = py.import("mathutils")?.getattr("Matrix")?;
     let mut lines = Vec::new();
+    // Lowest first, so that what is above lands where that one ends up.
+    update(py);
+    let mut order = Vec::new();
     for o in objs {
+        let z = bounds(py, &family(o)?)?.map_or(f64::MAX, |b| b.min[2]);
+        order.push((z, o));
+    }
+    order.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, o) in order {
         update(py);
         let name = o.string("name")?;
-        let Some(b) = bounds(py, std::slice::from_ref(o))? else {
+        // The ray starts under the whole family, so it cannot hit a child.
+        let Some(b) = bounds(py, &family(o)?)? else {
             lines.push(format!("{name}: no bounds, left alone"));
             continue;
         };
@@ -1349,6 +1388,7 @@ pub fn run(py: Python<'_>, a: &ObjectArgs) -> OpResult {
                 .options
                 .get("mode")
                 .and_then(|v| v.as_str())
+                .or(a.mode.as_deref())
                 .unwrap_or("move")
                 .to_lowercase();
             if matches!(mode.as_str(), "create" | "rename" | "reparent" | "flags") {
@@ -1359,6 +1399,14 @@ pub fn run(py: Python<'_>, a: &ObjectArgs) -> OpResult {
                 return Err(invalid(format!(
                     "unknown collection mode '{mode}' (move, link, unlink, exclude, create, rename, reparent, flags)"
                 )));
+            }
+            if matches!(mode.as_str(), "unlink" | "exclude") {
+                let found = bpy(py)?
+                    .path("data.collections")?
+                    .call_method1("get", (name,))?;
+                if found.is_none() {
+                    return Err(invalid(format!("no collection named '{name}'")));
+                }
             }
             let coll = ensure_collection(py, name)?;
             let cname = coll.string("name")?;

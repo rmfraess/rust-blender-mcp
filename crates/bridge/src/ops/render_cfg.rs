@@ -4,6 +4,7 @@
 //! Property names differ between Blender versions and engines, so reads take
 //! whichever of a known list exist instead of failing on the ones that do not.
 
+use super::look::eevee_id;
 use crate::error::{OpErr, OpResult, invalid};
 use crate::lookup;
 use crate::px::{Obj, Px, bpy, py_to_json};
@@ -91,7 +92,7 @@ fn grab(owner: &Obj<'_>, names: &[&str]) -> Map<String, Value> {
 /// registered by an add-on (Cycles, V-Ray, ...). The engine property's own
 /// enum only lists the engines built into Blender itself.
 fn engines(bpy: &Obj<'_>, render: &Obj<'_>) -> Vec<String> {
-    let mut out: Vec<String> = ["BLENDER_EEVEE", "BLENDER_WORKBENCH"]
+    let mut out: Vec<String> = [eevee_id(render), "BLENDER_WORKBENCH"]
         .map(String::from)
         .into();
     let builtin = render
@@ -443,7 +444,7 @@ fn put(
 fn engine_id(bpy: &Obj<'_>, render: &Obj<'_>, name: &str) -> Result<String, OpErr> {
     let wanted = name.trim().to_uppercase();
     let wanted = match wanted.as_str() {
-        "EEVEE" | "BLENDER_EEVEE_NEXT" => "BLENDER_EEVEE",
+        "EEVEE" | "BLENDER_EEVEE" | "BLENDER_EEVEE_NEXT" => eevee_id(render),
         "WORKBENCH" => "BLENDER_WORKBENCH",
         other => other,
     };

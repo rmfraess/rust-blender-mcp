@@ -10,51 +10,82 @@ use rmcp::RoleServer;
 use rmcp::model::{ClientRequest, GetExtensions, JsonRpcMessage};
 use rmcp::service::{RxJsonRpcMessage, TxJsonRpcMessage};
 use rmcp::transport::{IntoTransport, Transport};
-use std::collections::BTreeSet;
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
+
+/// What a call may touch, which decides what it has to wait for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Target {
+    /// The instance the call names.
+    Instance(u64),
+    /// Starting a Blender: it has no pid yet, so no call can name it.
+    Launch,
+    /// The active instance, or the server itself.
+    #[default]
+    Any,
+}
+
+impl Target {
+    fn of(tool: &str, args: Option<&Map<String, Value>>) -> Self {
+        let arg = |name| args.and_then(|a| a.get(name));
+        if tool == "session" {
+            return match arg("action").and_then(Value::as_str) {
+                Some("launch") => Self::Launch,
+                _ => Self::Any,
+            };
+        }
+        arg("instance")
+            .and_then(Value::as_u64)
+            .map_or(Self::Any, Self::Instance)
+    }
+
+    /// Whether a call for `later` must not overtake an earlier one for this.
+    fn holds_back(self, later: Self) -> bool {
+        match (self, later) {
+            (Self::Instance(a), Self::Instance(b)) => a == b,
+            (Self::Launch, Self::Instance(_)) => false,
+            _ => true,
+        }
+    }
+}
 
 #[derive(Default)]
 struct Line {
     /// Stamps handed out so far.
     issued: u64,
-    /// The oldest call not yet let through: every earlier one was.
-    front: u64,
-    /// Calls let through ahead of the front.
-    ahead: BTreeSet<u64>,
+    /// The calls not yet let through.
+    waiting: BTreeMap<u64, Target>,
 }
 
 /// The place of one call in the line. Dropping it lets the next call go.
 pub struct Turn {
     seq: u64,
+    target: Target,
     line: Arc<watch::Sender<Line>>,
-    released: AtomicBool,
 }
 
 impl Turn {
-    /// Waits until every earlier call has been sent or has finished.
+    /// Waits until every earlier call that could touch the same Blender has
+    /// been sent or has finished.
     pub async fn wait(&self) {
         let mut rx = self.line.subscribe();
         // The sender lives in self, so the channel cannot close.
-        let _ = rx.wait_for(|line| line.front >= self.seq).await;
+        let _ = rx
+            .wait_for(|line| {
+                !line
+                    .waiting
+                    .range(..self.seq)
+                    .any(|(_, earlier)| earlier.holds_back(self.target))
+            })
+            .await;
     }
 
-    /// Lets the next call go. Only the first call counts.
+    /// Lets the calls behind this one go. Only the first call counts.
     pub fn release(&self) {
-        if self.released.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        self.line.send_modify(|line| {
-            if self.seq != line.front {
-                line.ahead.insert(self.seq);
-                return;
-            }
-            line.front += 1;
-            while line.ahead.remove(&line.front) {
-                line.front += 1;
-            }
-        });
+        self.line
+            .send_if_modified(|line| line.waiting.remove(&self.seq).is_some());
     }
 }
 
@@ -71,16 +102,17 @@ pub struct Order {
 }
 
 impl Order {
-    pub fn stamp(&self) -> Arc<Turn> {
+    pub fn stamp(&self, target: Target) -> Arc<Turn> {
         let mut seq = 0;
         self.line.send_modify(|line| {
             seq = line.issued;
             line.issued += 1;
+            line.waiting.insert(seq, target);
         });
         Arc::new(Turn {
             seq,
+            target,
             line: self.line.clone(),
-            released: AtomicBool::new(false),
         })
     }
 }
@@ -100,10 +132,22 @@ pub async fn in_turn<F: Future>(turn: Option<Arc<Turn>>, call: F) -> F::Output {
     }
 }
 
+tokio::task_local! {
+    static KEPT: ();
+}
+
+/// Runs a send that must not let the next call go: the same tool call sends
+/// again, and no other call may come between the two.
+pub async fn keeping_turn<F: Future>(send: F) -> F::Output {
+    KEPT.scope((), send).await
+}
+
 /// Lets the call after the running one go: it holds the writer to Blender, or
 /// has nothing to send. Does nothing outside a stamped call.
 pub fn let_next_go() {
-    let _ = CURRENT.try_with(|turn| turn.release());
+    if KEPT.try_with(|_| ()).is_err() {
+        let _ = CURRENT.try_with(|turn| turn.release());
+    }
 }
 
 /// A transport that stamps each tool call with its turn as it is read.
@@ -138,9 +182,10 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for Stamped<T> {
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
         let mut message = self.inner.receive().await;
         if let Some(JsonRpcMessage::Request(request)) = &mut message
-            && let ClientRequest::CallToolRequest(_) = request.request
+            && let ClientRequest::CallToolRequest(call) = &request.request
         {
-            let turn = self.order.stamp();
+            let target = Target::of(&call.params.name, call.params.arguments.as_ref());
+            let turn = self.order.stamp(target);
             request.request.extensions_mut().insert(turn);
         }
         message
@@ -157,6 +202,54 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
+    fn three(order: &Order) -> (Arc<Turn>, Arc<Turn>, Arc<Turn>) {
+        let stamp = || order.stamp(Target::Any);
+        (stamp(), stamp(), stamp())
+    }
+
+    #[tokio::test]
+    async fn a_slow_call_only_holds_back_calls_that_could_meet_it() {
+        let order = Order::default();
+        let launch = order.stamp(Target::Launch);
+        let one = order.stamp(Target::Instance(1));
+        let two = order.stamp(Target::Instance(2));
+        let again = order.stamp(Target::Instance(1));
+        let any = order.stamp(Target::Any);
+        let soon = Duration::from_secs(5);
+        // Named calls go past a launch, and past other instances.
+        tokio::time::timeout(soon, two.wait()).await.expect("two");
+        tokio::time::timeout(soon, one.wait()).await.expect("one");
+        let waiting = tokio::spawn(async move {
+            again.wait().await;
+            drop(again);
+            any.wait().await;
+        });
+        settle().await;
+        assert!(!waiting.is_finished(), "same instance, in order");
+        drop(one);
+        settle().await;
+        assert!(!waiting.is_finished(), "a call for any waits for all");
+        drop((launch, two));
+        tokio::time::timeout(soon, waiting)
+            .await
+            .expect("all gone")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_call_is_aimed_at_what_its_arguments_name() {
+        let args = |json: Value| json.as_object().cloned();
+        let of = |tool, json| Target::of(tool, args(json).as_ref());
+        use serde_json::json;
+        assert_eq!(of("scene", json!({"instance": 7})), Target::Instance(7));
+        assert_eq!(of("scene", json!({})), Target::Any);
+        assert_eq!(of("session", json!({"action": "launch"})), Target::Launch);
+        assert_eq!(
+            of("session", json!({"action": "use", "pid": 7})),
+            Target::Any
+        );
+    }
+
     async fn settle() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -164,7 +257,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn calls_go_in_stamp_order_whatever_order_they_start_in() {
         let order = Order::default();
-        let turns: Vec<_> = (0..32).map(|_| order.stamp()).collect();
+        let turns: Vec<_> = (0..32).map(|_| order.stamp(Target::Any)).collect();
         let sent = Arc::new(Mutex::new(Vec::new()));
         let mut tasks = Vec::new();
         // Start them last first.
@@ -185,7 +278,7 @@ mod tests {
     #[tokio::test]
     async fn a_call_waits_until_every_earlier_one_has_gone() {
         let order = Order::default();
-        let (first, second, third) = (order.stamp(), order.stamp(), order.stamp());
+        let (first, second, third) = three(&order);
         let waiting = tokio::spawn(async move { third.wait().await });
         // The second one going early does not let the third pass the first.
         second.release();
@@ -200,9 +293,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_kept_turn_is_let_go_by_the_send_after_it() {
+        let order = Order::default();
+        let (first, second) = (order.stamp(Target::Any), order.stamp(Target::Any));
+        let waiting = tokio::spawn(async move { second.wait().await });
+        in_turn(Some(first), async {
+            keeping_turn(async { let_next_go() }).await;
+            settle().await;
+            assert!(!waiting.is_finished(), "nothing may come between");
+            let_next_go();
+            waiting.await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn a_cancelled_call_does_not_block_the_line() {
         let order = Order::default();
-        let (first, second, third) = (order.stamp(), order.stamp(), order.stamp());
+        let (first, second, third) = three(&order);
         let cancelled = tokio::spawn(in_turn(Some(second), std::future::pending::<()>()));
         let waiting = tokio::spawn(async move { third.wait().await });
         settle().await;
@@ -218,7 +326,7 @@ mod tests {
     async fn releasing_twice_or_outside_a_call_changes_nothing() {
         let_next_go();
         let order = Order::default();
-        let (first, second, third) = (order.stamp(), order.stamp(), order.stamp());
+        let (first, second, third) = three(&order);
         first.release();
         first.release();
         second.wait().await;

@@ -1321,6 +1321,8 @@ pub struct ObjectArgs {
     /// rigid_contact (the lowest point touches the surface), or
     /// vertex_project (every vertex follows the surface along -Z, keeping
     /// its height above the object's bottom). For delete: delete_data or unlink.
+    /// For collection: move (default), link, unlink, exclude, create, rename,
+    /// reparent or flags.
     #[serde(default)]
     pub mode: Option<String>,
     /// For drape: extra height above the surface in metres.
@@ -1572,7 +1574,8 @@ pub struct MaterialArgs {
     /// For set: emission colour, kelvin 800-20000.
     #[serde(default)]
     pub temperature: Option<f64>,
-    /// For reload: also images with unsaved edits.
+    /// For reload, replace and unpack: go ahead even if edits or packed
+    /// pixels would be lost.
     #[serde(default)]
     pub discard_changes: bool,
     /// For texture_set: the input image (PNG or JPEG) of every mode but pack.
