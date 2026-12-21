@@ -8,6 +8,7 @@ use std::collections::HashMap;
 mod closest;
 mod shading;
 mod uv_align;
+mod uv_overlap;
 pub use closest::closest_segments;
 pub use shading::{
     Feed, Fix, ImageUse, KELVIN_RANGE, MapRole, NameRole, ambiguity, blackbody, image_role,
@@ -15,6 +16,9 @@ pub use shading::{
 };
 pub use uv_align::{
     IslandDirection, island_directions, rotate_islands, spread, texel_density, uv_islands,
+};
+pub use uv_overlap::{
+    IslandOverlap, OverlapBudget, UvOverlap, uv_overlaps, uv_overlaps_checked, uv_overlaps_within,
 };
 pub mod camera;
 pub mod inventory;

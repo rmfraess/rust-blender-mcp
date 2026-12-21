@@ -8625,3 +8625,451 @@ fn misspelt_arguments_and_lossy_steps_are_refused() {
     mcp.ok("session", json!({"action": "close"}));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The uv audit reports every UV overlap with area, however small the
+/// total UV area: between islands and inside one, including exact,
+/// mirrored and folded copies. Touching islands are clean. Stacked copies
+/// get an advisory note that stacking can be deliberate, never an
+/// exemption.
+#[test]
+#[ignore = "needs Blender installed"]
+fn uv_audit_reports_every_overlap_including_stacked_copies() {
+    let mut mcp = Mcp::start();
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    // Quad i spans (u0, v0)-(u1, v1) in UV; it shares the previous quad's
+    // edge (one island) when i is in `joined`. `at` places its corners in
+    // 3D, which decides how Blender splits it into triangles.
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+def obj(name, squares, joined=(), uvs=None, at=None):
+    pts, faces, corner_uvs, right = [], [], [], None
+    for i, (u0, v0, u1, v1) in enumerate(squares):
+        if i in joined:
+            a, d = right
+        else:
+            pts += [(2 * i, 0, 0), (2 * i, 1, 0)]
+            a, d = len(pts) - 2, len(pts) - 1
+        pts += [(2 * i + 1, 0, 0), (2 * i + 1, 1, 0)]
+        b, c = len(pts) - 2, len(pts) - 1
+        faces.append((a, b, c, d))
+        corner_uvs += [(u0, v0), (u1, v0), (u1, v1), (u0, v1)]
+        right = (b, c)
+    if at:
+        for face, corners in at.items():
+            for v, p in zip(faces[face], corners):
+                pts[v] = p
+    me = D.meshes.new(name)
+    me.from_pydata(pts, [], faces)
+    me.update()
+    layer = me.uv_layers.new(name='UVMap')
+    for i, uv in enumerate(uvs or corner_uvs):
+        layer.data[i].uv = uv
+    C.scene.collection.objects.link(D.objects.new(name, me))
+    return layer
+
+# Two small squares sharing a 0.1 x 0.2 strip: 8% of the UV square in all.
+obj('E2E_UvPartial', [(0.1, 0.1, 0.3, 0.3), (0.2, 0.1, 0.4, 0.3)])
+# Edge to edge, corner to corner, and one edge 1e-7 inside its neighbour.
+obj('E2E_UvTouch', [(0.1, 0.1, 0.3, 0.3), (0.3, 0.1, 0.5, 0.3),
+                    (0.5, 0.3, 0.7, 0.5), (0.7 - 1e-7, 0.3, 0.9, 0.5)])
+# Three copies of one square, the second mirrored onto the first.
+obj('E2E_UvStacked', [(0.1, 0.1, 0.3, 0.3), (0.3, 0.1, 0.1, 0.3), (0.1, 0.1, 0.3, 0.3)])
+# Two copies of a large square: 162% of the UV square in all.
+obj('E2E_UvStackedBig', [(0.05, 0.05, 0.95, 0.95), (0.05, 0.05, 0.95, 0.95)])
+# Eight copies of one square: 28 overlapping pairs, more than a list shows.
+obj('E2E_UvCopies', [(0.1, 0.1, 0.3, 0.3)] * 8)
+# Mirrored halves joined along the middle edge, folded onto each other.
+obj('E2E_UvFolded', [(0.1, 0.1, 0.3, 0.3), (0.3, 0.1, 0.1, 0.3)], joined=(1,))
+# An island folded twice over u 0-0.125, and an island over u 0-0.25.
+obj('E2E_UvFoldVsRect', [(0, 0, 0.125, 0.5), (0.125, 0, 0, 0.5), (0, 0, 0.25, 0.5)], joined=(1,))
+# Three quads flat, three piled on the third: four layers.
+obj('E2E_UvPile', [(0, 0, 0.1, 0.1), (0.1, 0, 0.2, 0.1), (0.2, 0, 0.3, 0.1),
+                   (0.3, 0, 0.2, 0.1), (0.2, 0, 0.3, 0.1), (0.3, 0, 0.2, 0.1)],
+    joined=(1, 2, 3, 4, 5))
+# Three copies, each 0.0004 to the right of the one before.
+obj('E2E_UvNear', [(0.1, 0.1, 0.6, 0.6), (0.1004, 0.1, 0.6004, 0.6), (0.1008, 0.1, 0.6008, 0.6)])
+# A square and a bow-tie quad on its right edge (one island), and a copy
+# of the square. Either diagonal of the bow tie overlaps 1/64.
+obj('E2E_UvBowTie', [(0, 0, 0.25, 0.25), (0, 0, 0, 0), (0, 0, 0.25, 0.25)], joined=(1,),
+    uvs=[(0, 0), (0.25, 0), (0.25, 0.25), (0, 0.25),
+         (0.25, 0), (0.5, 0.25), (0.5, 0), (0.25, 0.25),
+         (0, 0), (0.25, 0), (0.25, 0.25), (0, 0.25)])
+# Two separate faces with the same concave UV outline (reflex at corner 2).
+# In 3D the first is the same dart (split on its valid 0-2 diagonal); the
+# second has its reflex corner at 1, so Blender splits it on 1-3, which in
+# UV fills the notch and doubles part of the face.
+dart = [(0, 0), (0.5, 0), (0.125, 0.125), (0, 0.5)]
+obj('E2E_UvConcave', [(0, 0, 0, 0), (0, 0, 0, 0)], uvs=dart + dart,
+    at={0: [(x, y, 0) for x, y in dart],
+        1: [(x + 2, y, 0) for x, y in dart[3:] + dart[:3]]})
+# A copy of the first quad of an island whose second quad has no numbers.
+dirty = obj('E2E_UvDirty', [(0.1, 0.1, 0.3, 0.3), (0.3, 0.1, 0.5, 0.3), (0.1, 0.1, 0.3, 0.3)], joined=(1,))
+for c in (5, 6):
+    dirty.data[c].uv = (float('nan'), 0.1)
+# Thousands of triangles on one spot: more overlapping pairs than the check
+# holds.
+me = D.meshes.new('E2E_UvHeap')
+n = 5000
+me.from_pydata([(i, j, 0) for i in range(n) for j in range(3)], [],
+               [(3 * i, 3 * i + 1, 3 * i + 2) for i in range(n)])
+layer = me.uv_layers.new(name='UVMap')
+for i in range(n):
+    for j, uv in enumerate([(0.1, 0.1), (0.3, 0.1), (0.2, 0.3)]):
+        layer.data[3 * i + j].uv = uv
+C.scene.collection.objects.link(D.objects.new('E2E_UvHeap', me))
+me = D.objects['E2E_UvConcave'].data
+me.calc_loop_triangles()
+[tuple(t.loops) for t in me.loop_triangles]
+"#}),
+    );
+    let audit = |mcp: &mut Mcp, name: &str| {
+        let out = mcp.ok("uv", json!({"objects": [name], "method": "audit"}));
+        let entry = out.data["objects"][0].clone();
+        assert_eq!(entry["object"], name, "{}", out.text);
+        (out.text, entry)
+    };
+    let issues = |entry: &Value| -> Vec<String> {
+        entry["issues"]
+            .as_array()
+            .unwrap_or_else(|| panic!("issues in {entry}"))
+            .iter()
+            .map(|i| i.as_str().unwrap().to_string())
+            .collect()
+    };
+    let close = |v: &Value, want: f64| v.as_f64().is_some_and(|x| (x - want).abs() < 1e-6);
+    // Island pairs and pairwise areas of a list, in order.
+    let listed = |v: &Value, key: &str| -> Vec<(Value, f64)> {
+        v.as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|p| {
+                        (
+                            p[key].clone(),
+                            p["pairwise_area"].as_f64().unwrap_or(f64::NAN),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    // Every case is checked before failing, so one run shows them all.
+    let mut failed: Vec<String> = Vec::new();
+    let mut expect = |ok: bool, what: &str, text: &str| {
+        if !ok {
+            failed.push(format!("{what}\n{text}"));
+        }
+    };
+    let advisory = "stacked, mirrored or folded copies can be deliberate";
+
+    // A real overlap, though the UVs cover only 8% of the square.
+    let (text, e) = audit(&mut mcp, "E2E_UvPartial");
+    let o = &e["uv_overlap"];
+    expect(close(&e["coverage"], 0.08), "Partial: coverage", &text);
+    expect(o["complete"] == true, "Partial: complete", &text);
+    expect(o["valid_triangles"] == 4, "Partial: triangles", &text);
+    expect(o["overlapping_pairs"] == 1, "Partial: 1 pair", &text);
+    expect(
+        o["self_overlapping_islands"] == 0,
+        "Partial: no self",
+        &text,
+    );
+    expect(
+        close(&o["pairwise_overlap_area"], 0.02),
+        "Partial: area",
+        &text,
+    );
+    let pairs = listed(&o["pairs"], "islands");
+    expect(
+        pairs.len() == 1 && pairs[0].0 == json!([0, 1]) && (pairs[0].1 - 0.02).abs() < 1e-6,
+        "Partial: pair list",
+        &text,
+    );
+    expect(
+        o["pairs_listed"] == 1 && o["pairs_truncated"] == false && o["list_limit"] == 20,
+        "Partial: list not truncated",
+        &text,
+    );
+    expect(
+        !text.contains("list truncated"),
+        "Partial: no truncation note",
+        &text,
+    );
+    expect(
+        issues(&e)
+            == vec![
+                "UV overlaps: 1 island pair(s); their pairwise overlap areas sum to 2% of the UV square"
+                    .to_string(),
+            ],
+        "Partial: issue text",
+        &text,
+    );
+
+    // Touching edges and corners are clean.
+    let (text, e) = audit(&mut mcp, "E2E_UvTouch");
+    let o = &e["uv_overlap"];
+    expect(e["islands"] == 4, "Touch: islands", &text);
+    expect(o["complete"] == true, "Touch: complete", &text);
+    expect(o["overlapping_pairs"] == 0, "Touch: no pair", &text);
+    expect(o["self_overlapping_islands"] == 0, "Touch: no self", &text);
+    expect(o["pairwise_overlap_area"] == 0.0, "Touch: zero area", &text);
+    expect(
+        o["pairs"] == json!([]) && o["self_overlaps"] == json!([]),
+        "Touch: empty lists",
+        &text,
+    );
+    expect(issues(&e).is_empty(), "Touch: no issues", &text);
+    expect(
+        !text.contains("overlap") && !text.contains(advisory),
+        "Touch: clean text",
+        &text,
+    );
+
+    // Exact and mirrored copies are overlaps: three pairs of 4%, pairwise
+    // 12% though they share one 4% square. The advisory says stacking can
+    // be meant; it does not exempt them.
+    let (text, e) = audit(&mut mcp, "E2E_UvStacked");
+    let o = &e["uv_overlap"];
+    expect(o["complete"] == true, "Stacked: complete", &text);
+    expect(o["overlapping_pairs"] == 3, "Stacked: 3 pairs", &text);
+    expect(
+        close(&o["pairwise_overlap_area"], 0.12),
+        "Stacked: pairwise 12%",
+        &text,
+    );
+    expect(e["flipped_faces"] == 1, "Stacked: mirrored face", &text);
+    expect(
+        issues(&e).contains(
+            &"UV overlaps: 3 island pair(s); their pairwise overlap areas sum to 12% of the UV square"
+                .to_string(),
+        ),
+        "Stacked: issue",
+        &text,
+    );
+    expect(text.contains(advisory), "Stacked: advisory", &text);
+    expect(
+        e["notes"].as_array().is_some_and(|n| {
+            n.iter()
+                .any(|s| s.as_str().is_some_and(|s| s.contains(advisory)))
+        }),
+        "Stacked: advisory in notes",
+        &text,
+    );
+
+    // More overlaps than a list holds, fully compared: the counts and
+    // totals cover all 28, the list shows 20 and says it is cut.
+    let (text, e) = audit(&mut mcp, "E2E_UvCopies");
+    let o = &e["uv_overlap"];
+    expect(o["complete"] == true, "Copies: complete", &text);
+    expect(
+        o["overlapping_pairs"] == 28,
+        "Copies: 28 pairs counted",
+        &text,
+    );
+    expect(
+        close(&o["pairwise_overlap_area"], 28.0 * 0.04),
+        "Copies: total of all 28",
+        &text,
+    );
+    expect(
+        o["pairs"].as_array().map(Vec::len) == Some(20),
+        "Copies: 20 listed",
+        &text,
+    );
+    expect(
+        o["pairs_listed"] == 20 && o["pairs_truncated"] == true,
+        "Copies: truncated flag",
+        &text,
+    );
+    expect(
+        o["self_overlaps_truncated"] == false,
+        "Copies: self list whole",
+        &text,
+    );
+    expect(
+        text.contains(
+            "list truncated: shows the 20 largest of 28 overlapping island pairs; all 28 count in the totals"
+        ),
+        "Copies: truncation note",
+        &text,
+    );
+    expect(
+        issues(&e)
+            .iter()
+            .any(|i| i.starts_with("UV overlaps: 28 island pair(s)"))
+            && !issues(&e)
+                .iter()
+                .any(|i| i.starts_with("UV overlap check incomplete")),
+        "Copies: all counted, not incomplete",
+        &text,
+    );
+    expect(
+        !text.contains("every overlap above is still listed"),
+        "Copies: old wording gone",
+        &text,
+    );
+
+    // Above unit area and fully compared: the overlap itself is the
+    // finding, so the old area-only hint is not added.
+    let (text, e) = audit(&mut mcp, "E2E_UvStackedBig");
+    let o = &e["uv_overlap"];
+    expect(close(&e["coverage"], 1.62), "StackedBig: coverage", &text);
+    expect(o["complete"] == true, "StackedBig: complete", &text);
+    expect(
+        listed(&o["pairs"], "islands") == vec![(json!([0, 1]), 0.81)],
+        "StackedBig: pair",
+        &text,
+    );
+    expect(
+        !issues(&e).iter().any(|i| i.starts_with("UV area above 1")),
+        "StackedBig: no area-only hint",
+        &text,
+    );
+
+    // Folded mirror halves overlap themselves.
+    let (text, e) = audit(&mut mcp, "E2E_UvFolded");
+    let o = &e["uv_overlap"];
+    expect(e["islands"] == 1, "Folded: 1 island", &text);
+    expect(o["overlapping_pairs"] == 0, "Folded: no pair", &text);
+    expect(
+        listed(&o["self_overlaps"], "island") == vec![(json!(0), 0.04)],
+        "Folded: self overlap 4%",
+        &text,
+    );
+    expect(
+        issues(&e).contains(
+            &"1 UV island(s) overlap themselves; pairwise overlap areas sum to 4% of the UV square"
+                .to_string(),
+        ),
+        "Folded: issue",
+        &text,
+    );
+    expect(text.contains(advisory), "Folded: advisory", &text);
+
+    // Reviewer cases.
+    let (text, e) = audit(&mut mcp, "E2E_UvFoldVsRect");
+    let o = &e["uv_overlap"];
+    expect(
+        listed(&o["pairs"], "islands") == vec![(json!([0, 2]), 0.125)],
+        "FoldVsRect: pair 0-2",
+        &text,
+    );
+    expect(
+        listed(&o["self_overlaps"], "island") == vec![(json!(0), 0.0625)],
+        "FoldVsRect: fold",
+        &text,
+    );
+    let (text, e) = audit(&mut mcp, "E2E_UvPile");
+    expect(
+        listed(&e["uv_overlap"]["self_overlaps"], "island") == vec![(json!(0), 0.06)],
+        "Pile: six layer pairs of 1%",
+        &text,
+    );
+    let (text, e) = audit(&mut mcp, "E2E_UvNear");
+    expect(
+        e["uv_overlap"]["overlapping_pairs"] == 3,
+        "Near: 3 pairs",
+        &text,
+    );
+    let (text, e) = audit(&mut mcp, "E2E_UvBowTie");
+    let o = &e["uv_overlap"];
+    expect(
+        listed(&o["pairs"], "islands") == vec![(json!([0, 2]), 0.0625)],
+        "BowTie: copied square",
+        &text,
+    );
+    expect(
+        listed(&o["self_overlaps"], "island") == vec![(json!(0), 0.015625)],
+        "BowTie: bow tie",
+        &text,
+    );
+    let (text, e) = audit(&mut mcp, "E2E_UvConcave");
+    let o = &e["uv_overlap"];
+    expect(
+        listed(&o["pairs"], "islands") == vec![(json!([0, 1]), 0.0625)],
+        "Concave: matched faces",
+        &text,
+    );
+    expect(
+        listed(&o["self_overlaps"], "island") == vec![(json!(1), 0.0625)],
+        "Concave: bad split",
+        &text,
+    );
+
+    // Unchecked faces: incomplete, and the copy is still reported.
+    let (text, e) = audit(&mut mcp, "E2E_UvDirty");
+    let o = &e["uv_overlap"];
+    expect(o["complete"] == false, "Dirty: incomplete", &text);
+    expect(
+        o["unchecked_triangles"] == 1 || o["unchecked_triangles"] == 2,
+        "Dirty: unchecked",
+        &text,
+    );
+    expect(
+        listed(&o["pairs"], "islands") == vec![(json!([0, 2]), 0.04)],
+        "Dirty: copy reported",
+        &text,
+    );
+    expect(
+        issues(&e)
+            .iter()
+            .any(|i| i.starts_with("UV overlaps: at least 1 island pair(s)")),
+        "Dirty: at least",
+        &text,
+    );
+    expect(
+        issues(&e).iter().any(|i| {
+            i.starts_with("UV overlap check incomplete: ")
+                && i.ends_with("triangle(s) with non-finite UVs not checked")
+        }),
+        "Dirty: incomplete issue",
+        &text,
+    );
+
+    // More overlapping pairs than the check holds: stopped and said so,
+    // with what was found kept and marked as a lower bound.
+    let (text, e) = audit(&mut mcp, "E2E_UvHeap");
+    let o = &e["uv_overlap"];
+    expect(o["complete"] == false, "Heap: incomplete", &text);
+    expect(
+        o["incomplete_reason"] == "stopped at 200000 overlapping island pairs (limit 200000)",
+        "Heap: reason",
+        &text,
+    );
+    expect(o["overlapping_pairs"] == 200000, "Heap: pairs kept", &text);
+    expect(
+        o["pairs"].as_array().map(Vec::len) == Some(20),
+        "Heap: list capped",
+        &text,
+    );
+    // Both apply here, and are told apart: a cut list and a stopped scan.
+    expect(o["pairs_truncated"] == true, "Heap: truncated flag", &text);
+    expect(
+        text.contains("shows the 20 largest of 200000 overlapping island pairs"),
+        "Heap: truncation note",
+        &text,
+    );
+    let found = issues(&e);
+    expect(
+        found
+            .iter()
+            .any(|i| i.starts_with("UV overlaps: at least 200000 island pair(s)")),
+        "Heap: at least",
+        &text,
+    );
+    expect(
+        found.contains(&"UV area above 1: tiling or overlaps".to_string()),
+        "Heap: area hint kept when incomplete",
+        &text,
+    );
+    mcp.ok("session", json!({"action": "close"}));
+    assert!(
+        failed.is_empty(),
+        "{} failed:\n{}",
+        failed.len(),
+        failed.join("\n---\n")
+    );
+}
