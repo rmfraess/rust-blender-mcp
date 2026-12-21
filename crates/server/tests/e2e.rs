@@ -8625,3 +8625,778 @@ fn misspelt_arguments_and_lossy_steps_are_refused() {
     mcp.ok("session", json!({"action": "close"}));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Runs look and returns its reply and its first picture.
+fn look_picture(mcp: &mut Mcp, args: Value) -> (Value, image::RgbImage) {
+    use base64::Engine;
+
+    let reply = mcp.request(
+        "tools/call",
+        json!({"name": "look", "arguments": args, "_meta": {}}),
+    );
+    let result = reply["result"].clone();
+    assert!(
+        !result["isError"].as_bool().unwrap_or(false),
+        "look failed: {result}"
+    );
+    let content = result["content"].as_array().cloned().unwrap_or_default();
+    let image = content
+        .iter()
+        .find(|c| c["type"] == "image")
+        .expect("look returns a picture");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(image["data"].as_str().unwrap())
+        .unwrap();
+    (result, image::load_from_memory(&bytes).unwrap().to_rgb8())
+}
+
+fn reply_text(result: &Value) -> String {
+    result["content"]
+        .as_array()
+        .map(|c| {
+            c.iter()
+                .filter_map(|c| c["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// Pixels where one channel clearly dominates: [red, green, blue].
+fn dominant_pixels(img: &image::RgbImage) -> [usize; 3] {
+    let mut n = [0; 3];
+    for p in img.pixels() {
+        let c = p.0.map(u32::from);
+        for i in 0..3 {
+            let (a, b) = (c[(i + 1) % 3], c[(i + 2) % 3]);
+            if c[i] > 90 && c[i] > 2 * a && c[i] > 2 * b {
+                n[i] += 1;
+            }
+        }
+    }
+    n
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn look_pose_and_camera_isolate_hide_unrelated_objects() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    // A red subject at the origin, a blue box in front of it and a green box
+    // beside it, seen from 10 m along +Y by the scene camera and by a pose.
+    mcp.ok(
+        "exec",
+        json!({"code": ([
+            "def mat(name, rgba):",
+            "    m = D.materials.new(name)",
+            "    m.use_nodes = True",
+            "    m.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = rgba",
+            "    return m",
+            "D.objects['Cube'].material_slots[0].material = mat('IsoRed', (0.8, 0.02, 0.02, 1))",
+            "boxes = (('IsoFront', (0, -3, 0), (0.02, 0.02, 0.8, 1)),",
+            "         ('IsoSide', (2.5, 0, 0), (0.02, 0.8, 0.02, 1)))",
+            "for name, loc, rgba in boxes:",
+            "    me = D.meshes.new(name)",
+            "    v = [(x, y, z) for x in (-0.5, 0.5) for y in (-0.5, 0.5) for z in (-0.5, 0.5)]",
+            "    f = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]",
+            "    me.from_pydata(v, [], f)",
+            "    me.materials.append(mat(name + 'Mat', rgba))",
+            "    o = D.objects.new(name, me)",
+            "    o.location = loc",
+            "    C.scene.collection.objects.link(o)",
+            "cam = D.objects['Camera']",
+            "cam.location = (0, -10, 0)",
+            "cam.rotation_euler = (1.5707963, 0, 0)",
+            "cam.data.lens = 50",
+        ].join("\n"))}),
+    );
+    // Yellow boxes in view that were hidden before look: isolation must
+    // leave their flags exactly as they were.
+    mcp.ok(
+        "exec",
+        json!({"code": ([
+            "for i, (name, render, viewport) in enumerate((('PreHidRender', True, False),",
+            "        ('PreHidBoth', True, True), ('PreHidViewport', False, True))):",
+            "    o = D.objects['IsoSide'].copy()",
+            "    o.name = name",
+            "    o.location = (-2.5, 0, 1.2 * (i - 1))",
+            "    m = D.materials.new(name + 'Mat')",
+            "    m.use_nodes = True",
+            "    m.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = (0.8, 0.8, 0.02, 1)",
+            "    o.data = o.data.copy()",
+            "    o.data.materials[0] = m",
+            "    C.scene.collection.objects.link(o)",
+            "    o.hide_render = render",
+            "    o.hide_viewport = viewport",
+        ].join("\n"))}),
+    );
+    let flags = json!({"read_only": true, "code": ([
+        "names = ('Cube', 'IsoFront', 'IsoSide', 'PreHidRender', 'PreHidBoth', 'PreHidViewport')",
+        "[(n, D.objects[n].hide_render, D.objects[n].hide_viewport) for n in names]",
+    ].join("\n"))});
+    let before = mcp.ok("exec", flags.clone()).text;
+    for expected in [
+        "('IsoFront', False, False)",
+        "('PreHidRender', True, False)",
+        "('PreHidBoth', True, True)",
+        "('PreHidViewport', False, True)",
+    ] {
+        assert!(before.contains(expected), "{before}");
+    }
+
+    let pose = json!({"eye": [0, -10, 0], "target": [0, 0, 0], "lens": 50});
+    for view in ["camera", "pose"] {
+        let mut args = json!({"view": view, "shading": "solid", "size": 160});
+        if view == "pose" {
+            args["pose"] = pose.clone();
+        }
+        // engine: without isolate the front box hides the subject's centre
+        // and the side box is in the picture.
+        let (_, plain) = look_picture(&mut mcp, args.clone());
+        let [_, green, blue] = dominant_pixels(&plain);
+        let [r, g, b] = plain.get_pixel(plain.width() / 2, plain.height() / 2).0;
+        assert!(
+            b > 90 && b > 2 * r && b > 2 * g,
+            "{view}: the blue box covers the centre without isolate, got {:?}",
+            [r, g, b]
+        );
+        assert!(
+            green > 50 && blue > 50,
+            "{view}: control {green} green, {blue} blue"
+        );
+
+        args["isolate"] = json!(true);
+        args["targets"] = json!(["Cube"]);
+        let (reply, alone) = look_picture(&mut mcp, args.clone());
+        let [red, green, blue] = dominant_pixels(&alone);
+        let [r, g, b] = alone.get_pixel(alone.width() / 2, alone.height() / 2).0;
+        assert!(
+            r > 90 && r > 2 * g && r > 2 * b,
+            "{view}: isolate shows the red subject at the centre, got {:?}: {}",
+            [r, g, b],
+            reply_text(&reply)
+        );
+        assert!(
+            green == 0 && blue == 0 && red > 200,
+            "{view}: isolate leaves only the subject: {red} red, {green} green, {blue} blue pixels"
+        );
+        assert_eq!(
+            mcp.ok("exec", flags.clone()).text,
+            before,
+            "{view}: look restores every object's visibility"
+        );
+
+        // A failure after the objects were hidden still shows them again.
+        args["overlay"] = json!("no_such_overlay_photo.png");
+        let failed = mcp.call("look", args);
+        assert!(
+            failed.error && failed.text.contains("overlay file not found"),
+            "{view}: {}",
+            failed.text
+        );
+        assert_eq!(
+            mcp.ok("exec", flags.clone()).text,
+            before,
+            "{view}: a failed look restores visibility"
+        );
+    }
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn look_material_names_the_active_image_it_shows_instead_of_base_color() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    // The startup cube's Base Color is set on the node only (unlinked).
+    mcp.ok(
+        "exec",
+        json!({"code": "D.objects['Cube'].material_slots[0].material.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = (0.8, 0.02, 0.02, 1)"}),
+    );
+    let material = json!({"view": "camera", "shading": "material", "size": 128});
+    let centre = |img: &image::RgbImage| img.get_pixel(img.width() / 2, img.height() / 2).0;
+    let previews = |reply: &Value| reply["structuredContent"]["material_preview"].clone();
+
+    // Control: no image node, so the unlinked Base Color shows (#36).
+    let (reply, img) = look_picture(&mut mcp, material.clone());
+    let [r, g, b] = centre(&img);
+    assert!(
+        r > 60 && r > 3 * g && r > 3 * b,
+        "the unlinked red Base Color shows, got {:?}",
+        [r, g, b]
+    );
+    assert!(previews(&reply).is_null(), "{reply}");
+    assert!(!reply_text(&reply).contains("Image Texture"), "{reply}");
+
+    // A real bake leaves its image node active in the material.
+    mcp.ok(
+        "bake",
+        json!({"object": "Cube", "kind": "normal", "size": 32, "samples": 1, "image": "BakedNormal", "preview_size": 0}),
+    );
+    let (reply, baked) = look_picture(&mut mcp, material.clone());
+    let text = reply_text(&reply);
+    let [r, g, b] = centre(&baked);
+    // engine: Workbench draws the baked normal map (blue-violet), not the
+    // red Base Color the shader uses.
+    assert!(
+        b > r + 15 && b > g + 15 && r < 120,
+        "the bake image shows, not the red Base Color, got {:?}",
+        [r, g, b]
+    );
+    assert!(
+        text.contains("active Image Texture")
+            && text.contains("Material shows image 'BakedNormal' (Base Color: unlinked colour)"),
+        "look names the image it shows instead of the Base Color: {text}"
+    );
+    assert_eq!(
+        previews(&reply),
+        json!([{"material": "Material", "shows": "image", "image": "BakedNormal", "base_color": "colour"}]),
+        "{reply}"
+    );
+
+    // Control: the Base Color is wired to the image the preview shows.
+    let wire = |node: &str| {
+        format!(
+            "t = D.materials['Material'].node_tree\nt.links.new(t.nodes['{node}'].outputs['Color'], t.nodes['Principled BSDF'].inputs['Base Color'])"
+        )
+    };
+    mcp.ok("exec", json!({"code": wire("Bake BakedNormal")}));
+    let (reply, wired) = look_picture(&mut mcp, material.clone());
+    // engine: the same picture as before wiring: the bake image was drawn.
+    assert_eq!(
+        (wired.width(), wired.height()),
+        (baked.width(), baked.height())
+    );
+    let diff = wired
+        .pixels()
+        .zip(baked.pixels())
+        .map(|(x, y)| {
+            (0..3)
+                .map(|i| u64::from(x.0[i].abs_diff(y.0[i])))
+                .sum::<u64>()
+        })
+        .sum::<u64>() as f64
+        / (3 * wired.width() * wired.height()) as f64;
+    assert!(
+        diff < 2.0,
+        "wiring the bake image changes nothing drawn: mean difference {diff}"
+    );
+    assert!(previews(&reply).is_null(), "{reply}");
+    assert!(!reply_text(&reply).contains("Image Texture"), "{reply}");
+
+    // Base Color wired to another image: the preview still shows the bake.
+    mcp.ok(
+        "exec",
+        json!({"code": ([
+            "img = D.images.new('GreenAlbedo', 8, 8)",
+            "img.pixels = [0.02, 0.8, 0.02, 1.0] * 64",
+            "n = D.materials['Material'].node_tree.nodes.new('ShaderNodeTexImage')",
+            "n.name = 'Albedo'",
+            "n.image = img",
+        ].join("\n"))}),
+    );
+    mcp.ok("exec", json!({"code": wire("Albedo")}));
+    let (reply, img) = look_picture(&mut mcp, material.clone());
+    let [r, g, b] = centre(&img);
+    assert!(
+        b > g + 15 && b > r + 15,
+        "the bake image, not the green Base Color image, got {:?}",
+        [r, g, b]
+    );
+    assert!(
+        reply_text(&reply)
+            .contains("Material shows image 'BakedNormal' (Base Color: image 'GreenAlbedo')"),
+        "{reply}"
+    );
+
+    // A procedural texture node made active: no image is drawn, so the
+    // preview falls back to the viewport colour (default grey here).
+    mcp.ok(
+        "exec",
+        json!({"code": "t = D.materials['Material'].node_tree\nn = t.nodes.new('ShaderNodeTexNoise')\nt.nodes.active = n"}),
+    );
+    let (reply, img) = look_picture(&mut mcp, material.clone());
+    let [r, g, b] = centre(&img);
+    assert!(
+        r.abs_diff(g) < 25 && g.abs_diff(b) < 25 && r > 60,
+        "the grey viewport colour shows, got {:?}",
+        [r, g, b]
+    );
+    let text = reply_text(&reply);
+    assert!(
+        text.contains("Shown in their viewport colour (their Base Color image is not the active Image Texture node): Material"),
+        "{text}"
+    );
+    assert_eq!(
+        previews(&reply),
+        json!([{"material": "Material", "shows": "viewport_colour", "base_color": "image", "base_image": "GreenAlbedo"}]),
+        "{reply}"
+    );
+
+    // Two nodes marked for display and neither active: which one Blender
+    // draws depends on internal node order, so look does not guess.
+    mcp.ok(
+        "exec",
+        json!({"code": "t = D.materials['Material'].node_tree\nt.nodes.active = t.nodes['Principled BSDF']\nt.nodes['Albedo'].show_texture = True\nt.nodes['Bake BakedNormal'].show_texture = True\nt.nodes['Noise Texture'].show_texture = False"}),
+    );
+    let (reply, _) = look_picture(&mut mcp, material.clone());
+    assert!(
+        reply_text(&reply).contains("could not tell which image node it shows: Material"),
+        "{reply}"
+    );
+    assert_eq!(
+        previews(&reply),
+        json!([{"material": "Material", "shows": "unknown", "base_color": "image", "base_image": "GreenAlbedo", "reason": "node_order"}]),
+        "{reply}"
+    );
+
+    // Two marked, one of them active: that one draws.
+    mcp.ok(
+        "exec",
+        json!({"code": "t = D.materials['Material'].node_tree\nt.nodes.active = t.nodes['Bake BakedNormal']\nt.nodes['Albedo'].show_texture = True"}),
+    );
+    let (reply, img) = look_picture(&mut mcp, material.clone());
+    let [r, g, b] = centre(&img);
+    assert!(
+        b > g + 15 && b > r + 15,
+        "the active bake image, got {:?}",
+        [r, g, b]
+    );
+    assert!(
+        reply_text(&reply)
+            .contains("Material shows image 'BakedNormal' (Base Color: image 'GreenAlbedo')"),
+        "{reply}"
+    );
+
+    // Isolated views describe only what they show: a hidden object's
+    // material is not named.
+    mcp.ok(
+        "exec",
+        json!({"code": ([
+            "t = D.materials['Material'].node_tree",
+            "t.nodes.active = t.nodes['Albedo']",
+            "m = D.materials.new('HiddenMix')",
+            "m.use_nodes = True",
+            "r = m.node_tree.nodes.new('ShaderNodeRGB')",
+            "m.node_tree.links.new(r.outputs[0], m.node_tree.nodes['Principled BSDF'].inputs['Base Color'])",
+            "me = D.meshes.new('Hidden')",
+            "me.from_pydata([(3, 0, 0), (4, 0, 0), (3, 1, 0)], [], [(0, 1, 2)])",
+            "me.materials.append(m)",
+            "C.scene.collection.objects.link(D.objects.new('Hidden', me))",
+        ].join("\n"))}),
+    );
+    let plain = mcp.ok(
+        "look",
+        json!({"view": "camera", "shading": "material", "size": 64}),
+    );
+    assert!(plain.text.contains("HiddenMix"), "control: {}", plain.text);
+    for args in [
+        json!({"view": "camera"}),
+        json!({"view": "pose", "pose": {"eye": [7, -7, 5], "target": [0, 0, 0]}}),
+        json!({"view": "angles", "angles": ["front"]}),
+    ] {
+        let mut args = args;
+        args["shading"] = json!("material");
+        args["size"] = json!(64);
+        args["isolate"] = json!(true);
+        args["targets"] = json!(["Cube"]);
+        let o = mcp.ok("look", args.clone());
+        assert!(!o.text.contains("HiddenMix"), "{args}: {}", o.text);
+    }
+
+    // Which node is drawn follows Blender's own pick (node_get_active):
+    // each case below is checked against the picture.
+    let step = |mcp: &mut Mcp, code: &[&str], colour: usize, shown: Option<&str>| {
+        mcp.ok("exec", json!({"code": code.join("\n")}));
+        let (reply, img) = look_picture(mcp, material.clone());
+        let c = centre(&img).map(u32::from);
+        let (a, b) = (c[(colour + 1) % 3], c[(colour + 2) % 3]);
+        assert!(
+            c[colour] > a + 15 && c[colour] > b + 15,
+            "{code:?}: channel {colour} dominates, got {c:?}"
+        );
+        let text = reply_text(&reply);
+        match shown {
+            Some(image) => assert!(
+                text.contains(&format!(
+                    "Material shows image '{image}' (Base Color: image 'GreenAlbedo')"
+                )),
+                "{code:?}: {text}"
+            ),
+            None => assert!(
+                !text.contains("Image Texture") && !text.contains("could not tell"),
+                "{code:?}: {text}"
+            ),
+        }
+    };
+    // No node marked: the first texture node draws; a Texture Coordinate
+    // node is not one.
+    step(
+        &mut mcp,
+        &[
+            "t = D.materials['Material'].node_tree",
+            "t.nodes.remove(t.nodes['Bake BakedNormal'])",
+            "t.nodes.remove(t.nodes['Noise Texture'])",
+            "t.nodes.new('ShaderNodeTexCoord')",
+            "for n in t.nodes: n.show_texture = False",
+            "t.nodes.active = t.nodes['Principled BSDF']",
+        ],
+        1,
+        None,
+    );
+    // An active group node: its own active image wins over a marked node
+    // outside it.
+    step(
+        &mut mcp,
+        &[
+            "g = D.node_groups.new('ImageGroup', 'ShaderNodeTree')",
+            "g.interface.new_socket('Color', in_out='OUTPUT', socket_type='NodeSocketColor')",
+            "img = D.images.new('GroupBlue', 8, 8)",
+            "img.pixels = [0.02, 0.02, 0.8, 1.0] * 64",
+            "i = g.nodes.new('ShaderNodeTexImage')",
+            "i.image = img",
+            "o = g.nodes.new('NodeGroupOutput')",
+            "g.links.new(i.outputs[0], o.inputs[0])",
+            "g.nodes.active = i",
+            "t = D.materials['Material'].node_tree",
+            "gn = t.nodes.new('ShaderNodeGroup')",
+            "gn.name = 'Group'",
+            "gn.node_tree = g",
+            "t.nodes.active = t.nodes['Albedo']",
+            "t.nodes.active = gn",
+        ],
+        2,
+        Some("GroupBlue"),
+    );
+    // A marked image inside an inactive group wins over an unmarked one.
+    step(
+        &mut mcp,
+        &[
+            "t = D.materials['Material'].node_tree",
+            "t.nodes.active = t.nodes['Principled BSDF']",
+            "t.nodes['Albedo'].show_texture = False",
+        ],
+        2,
+        Some("GroupBlue"),
+    );
+    // A marked image outside the group wins over it.
+    step(
+        &mut mcp,
+        &["D.materials['Material'].node_tree.nodes['Albedo'].show_texture = True"],
+        1,
+        None,
+    );
+    // An unmarked image inside the group loses to an unmarked one outside.
+    step(
+        &mut mcp,
+        &[
+            "D.materials['Material'].node_tree.nodes['Albedo'].show_texture = False",
+            "D.node_groups['ImageGroup'].nodes['Image Texture'].show_texture = False",
+        ],
+        1,
+        None,
+    );
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn look_material_preview_names_an_empty_base_color_image() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    let material = json!({"view": "camera", "shading": "material", "size": 96});
+    let centre = |img: &image::RgbImage| img.get_pixel(img.width() / 2, img.height() / 2).0;
+    let previews = |reply: &Value| reply["structuredContent"]["material_preview"].clone();
+    // Base Color wired to an Image Texture node that is active but has no
+    // image: the viewport colour shows, and look says why.
+    mcp.ok(
+        "exec",
+        json!({"code": ([
+            "t = D.materials['Material'].node_tree",
+            "n = t.nodes.new('ShaderNodeTexImage')",
+            "n.name = 'Empty'",
+            "t.links.new(n.outputs['Color'], t.nodes['Principled BSDF'].inputs['Base Color'])",
+            "t.nodes.active = n",
+            "assert n.show_texture and n.image is None",
+        ].join("\n"))}),
+    );
+    let (reply, img) = look_picture(&mut mcp, material.clone());
+    let [r, g, b] = centre(&img);
+    assert!(
+        r.abs_diff(g) < 25 && g.abs_diff(b) < 25 && r > 60,
+        "engine: the grey viewport colour shows, got {:?}",
+        [r, g, b]
+    );
+    let text = reply_text(&reply);
+    assert!(
+        text.contains(
+            "Shown in their viewport colour (their Base Color Image Texture node has no image): Material."
+        ) && !text.contains("is not the active"),
+        "{text}"
+    );
+    assert_eq!(
+        previews(&reply),
+        json!([{"material": "Material", "shows": "viewport_colour", "base_color": "empty_image"}]),
+        "{reply}"
+    );
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn look_material_preview_reads_shared_groups_once_and_says_when_it_cannot_tell() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    mcp.ok(
+        "exec",
+        json!({"code": "D.materials['Material'].node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = (0.8, 0.02, 0.02, 1)"}),
+    );
+    let material = json!({"view": "camera", "shading": "material", "size": 96});
+    let centre = |img: &image::RgbImage| img.get_pixel(img.width() / 2, img.height() / 2).0;
+    let previews = |reply: &Value| reply["structuredContent"]["material_preview"].clone();
+    let blue = |c: [u8; 3]| c[2] > 60 && c[2] > c[0] + 40 && c[2] > c[1] + 40;
+    let red = |c: [u8; 3]| c[0] > 60 && c[0] > 3 * c[1] && c[0] > 3 * c[2];
+
+    // An image node marked for display at the bottom of nested groups,
+    // `fan` group nodes per level all using the level below.
+    let nest = |depth: usize, fan: usize| {
+        json!({"code": ([
+            "for g in list(D.node_groups): D.node_groups.remove(g)",
+            "img = D.images.get('DeepBlue') or D.images.new('DeepBlue', 8, 8)",
+            "img.pixels = [0.02, 0.02, 0.8, 1.0] * 64",
+            "g = D.node_groups.new('Level0', 'ShaderNodeTree')",
+            "i = g.nodes.new('ShaderNodeTexImage')",
+            "i.image = img",
+            "g.nodes.active = i",
+            "for k in range(1, DEPTH + 1):",
+            "    h = D.node_groups.new('Level%d' % k, 'ShaderNodeTree')",
+            "    for _ in range(FAN):",
+            "        h.nodes.new('ShaderNodeGroup').node_tree = g",
+            "    assert h.nodes.active is None",
+            "    g = h",
+            "t = D.materials['Material'].node_tree",
+            "old = t.nodes.get('Deep')",
+            "if old: t.nodes.remove(old)",
+            "n = t.nodes.new('ShaderNodeGroup')",
+            "n.name = 'Deep'",
+            "n.node_tree = g",
+            "t.nodes.active = t.nodes['Principled BSDF']",
+            "len(D.node_groups)",
+        ]
+        .join("\n")
+        .replace("DEPTH", &depth.to_string())
+        .replace("FAN", &fan.to_string()))})
+    };
+    let deep_blue = "Material shows image 'DeepBlue' (Base Color: unlinked colour)";
+
+    // 40 levels: deeper than any fixed cut-off of a few dozen, and Blender
+    // still draws the image.
+    mcp.ok("exec", nest(40, 1));
+    let (reply, img) = look_picture(&mut mcp, material.clone());
+    assert!(
+        blue(centre(&img)),
+        "engine: the deep image shows, got {:?}",
+        centre(&img)
+    );
+    assert!(reply_text(&reply).contains(deep_blue), "{reply}");
+
+    // Two group nodes per level over 20 levels: 2^20 paths through 21
+    // distinct groups. Each group is read once, so the answer stays exact
+    // within the limit of 1024 group reads (a walk of every path would
+    // exceed it). Deeper fan-outs are not built: Blender's own node tree
+    // updates take twice as long per level.
+    let made = mcp.ok("exec", nest(20, 2)).text;
+    assert!(made.contains("21"), "{made}");
+    let (reply, img) = look_picture(&mut mcp, material.clone());
+    assert!(
+        blue(centre(&img)),
+        "engine: the deep image shows, got {:?}",
+        centre(&img)
+    );
+    assert!(reply_text(&reply).contains(deep_blue), "{reply}");
+    assert_eq!(
+        previews(&reply),
+        json!([{"material": "Material", "shows": "image", "image": "DeepBlue", "base_color": "colour"}]),
+        "{reply}"
+    );
+
+    let too_complex = "Too complex to tell which image node material shading draws (node groups \
+                       nested over 100 deep, or over 64 candidate texture nodes): Material.";
+    let unknown = json!([{"material": "Material", "shows": "unknown", "base_color": "colour", "reason": "too_complex"}]);
+    // Past the nesting limit look says it cannot tell instead of guessing,
+    // although Blender draws the image.
+    mcp.ok("exec", nest(110, 1));
+    let (reply, img) = look_picture(&mut mcp, material.clone());
+    assert!(
+        blue(centre(&img)),
+        "engine: the deep image shows, got {:?}",
+        centre(&img)
+    );
+    assert!(reply_text(&reply).contains(too_complex), "{reply}");
+    assert!(!reply_text(&reply).contains("DeepBlue"), "{reply}");
+    assert_eq!(previews(&reply), unknown, "{reply}");
+
+    // Past the request's limit on distinct groups: unknown, said as such,
+    // here where Blender finds no image and draws the Base Color.
+    mcp.ok(
+        "exec",
+        json!({"code": ([
+            "for g in list(D.node_groups): D.node_groups.remove(g)",
+            "t = D.materials['Material'].node_tree",
+            "for k in range(1100):",
+            "    t.nodes.new('ShaderNodeGroup').node_tree = D.node_groups.new('Wide%d' % k, 'ShaderNodeTree')",
+            "t.nodes.active = t.nodes['Principled BSDF']",
+        ].join("\n"))}),
+    );
+    let (reply, img) = look_picture(&mut mcp, material.clone());
+    assert!(
+        red(centre(&img)),
+        "engine: the red Base Color shows, got {:?}",
+        centre(&img)
+    );
+    assert!(
+        reply_text(&reply).contains(
+            "Not checked which image node material shading draws: this look already read its \
+             limit of 1024 node groups: Material."
+        ),
+        "{reply}"
+    );
+    assert_eq!(
+        previews(&reply),
+        json!([{"material": "Material", "shows": "unknown", "base_color": "colour", "reason": "group_budget"}]),
+        "{reply}"
+    );
+
+    // More candidate images than the outcome limit: unknown as well.
+    mcp.ok(
+        "exec",
+        json!({"code": ([
+            "t = D.materials['Material'].node_tree",
+            "for n in [n for n in t.nodes if n.type == 'GROUP']: t.nodes.remove(n)",
+            "for k in range(70):",
+            "    i = t.nodes.new('ShaderNodeTexImage')",
+            "    i.image = D.images.new('Many%d' % k, 1, 1)",
+            "t.nodes.active = t.nodes['Principled BSDF']",
+        ].join("\n"))}),
+    );
+    let (reply, _) = look_picture(&mut mcp, material.clone());
+    assert!(reply_text(&reply).contains(too_complex), "{reply}");
+    assert_eq!(previews(&reply), unknown, "{reply}");
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn look_material_preview_limits_of_one_material_do_not_spill_onto_the_next() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    let material = json!({"view": "camera", "shading": "material", "size": 96});
+    let centre = |img: &image::RgbImage| img.get_pixel(img.width() / 2, img.height() / 2).0;
+    let previews = |reply: &Value| reply["structuredContent"]["material_preview"].clone();
+    let blue = |c: [u8; 3]| c[2] > 60 && c[2] > c[0] + 40 && c[2] > c[1] + 40;
+    // A group 'Shared' holding a group whose active image is blue. 'Deep'
+    // reaches Shared through 99 more levels (the image sits 101 deep), the
+    // cube's 'Material' reaches it directly (2 deep). Deep is read first.
+    let order = mcp
+        .ok(
+            "exec",
+            json!({"code": ([
+                "D.materials['Material'].node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = (0.8, 0.02, 0.02, 1)",
+                "img = D.images.new('LeafBlue', 8, 8)",
+                "img.pixels = [0.02, 0.02, 0.8, 1.0] * 64",
+                "leaf = D.node_groups.new('Leaf', 'ShaderNodeTree')",
+                "i = leaf.nodes.new('ShaderNodeTexImage')",
+                "i.image = img",
+                "leaf.nodes.active = i",
+                "g = D.node_groups.new('Shared', 'ShaderNodeTree')",
+                "g.nodes.new('ShaderNodeGroup').node_tree = leaf",
+                "shared = g",
+                "for k in range(1, 100):",
+                "    h = D.node_groups.new('D%d' % k, 'ShaderNodeTree')",
+                "    h.nodes.new('ShaderNodeGroup').node_tree = g",
+                "    g = h",
+                "deep = D.materials.new('Deep')",
+                "deep.use_nodes = True",
+                "n = deep.node_tree.nodes.new('ShaderNodeGroup')",
+                "n.name = 'Chain'",
+                "n.node_tree = g",
+                "deep.node_tree.nodes.active = deep.node_tree.nodes['Principled BSDF']",
+                "me = D.meshes.new('DeepMesh')",
+                "me.from_pydata([(30, 0, 0), (31, 0, 0), (30, 1, 0)], [], [(0, 1, 2)])",
+                "me.materials.append(deep)",
+                "C.scene.collection.objects.link(D.objects.new('DeepObj', me))",
+                "cube = D.objects['Cube']",
+                "for c in list(cube.users_collection): c.objects.unlink(cube)",
+                "C.scene.collection.objects.link(cube)",
+                "t = D.materials['Material'].node_tree",
+                "s = t.nodes.new('ShaderNodeGroup')",
+                "s.name = 'Shared'",
+                "s.node_tree = shared",
+                "t.nodes.active = t.nodes['Principled BSDF']",
+                "[o.name for o in C.scene.objects if o.type == 'MESH']",
+            ].join("\n"))}),
+        )
+        .text;
+    assert!(
+        order.contains("['DeepObj', 'Cube']"),
+        "Deep is read first: {order}"
+    );
+    let (reply, img) = look_picture(&mut mcp, material.clone());
+    assert!(
+        blue(centre(&img)),
+        "engine: the cube shows the blue image, got {:?}",
+        centre(&img)
+    );
+    assert!(
+        reply_text(&reply)
+            .contains("Material shows image 'LeafBlue' (Base Color: unlinked colour)"),
+        "{reply}"
+    );
+    assert_eq!(
+        previews(&reply),
+        json!([
+            {"material": "Deep", "shows": "unknown", "base_color": "colour", "reason": "too_complex"},
+            {"material": "Material", "shows": "image", "image": "LeafBlue", "base_color": "colour"},
+        ]),
+        "{reply}"
+    );
+
+    // Deep now uses up the group budget; the cube's direct active image is
+    // still named.
+    mcp.ok(
+        "exec",
+        json!({"code": ([
+            "t = D.materials['Deep'].node_tree",
+            "t.nodes.remove(t.nodes['Chain'])",
+            "for k in range(1100):",
+            "    t.nodes.new('ShaderNodeGroup').node_tree = D.node_groups.new('Wide%d' % k, 'ShaderNodeTree')",
+            "t.nodes.active = t.nodes['Principled BSDF']",
+            "img = D.images.new('Direct', 8, 8)",
+            "img.pixels = [0.02, 0.02, 0.8, 1.0] * 64",
+            "t = D.materials['Material'].node_tree",
+            "t.nodes.remove(t.nodes['Shared'])",
+            "i = t.nodes.new('ShaderNodeTexImage')",
+            "i.image = img",
+            "t.nodes.active = i",
+        ].join("\n"))}),
+    );
+    let (reply, img) = look_picture(&mut mcp, material.clone());
+    assert!(
+        blue(centre(&img)),
+        "engine: the cube shows the blue image, got {:?}",
+        centre(&img)
+    );
+    assert!(
+        reply_text(&reply).contains("Material shows image 'Direct' (Base Color: unlinked colour)"),
+        "{reply}"
+    );
+    assert_eq!(
+        previews(&reply),
+        json!([
+            {"material": "Deep", "shows": "unknown", "base_color": "colour", "reason": "group_budget"},
+            {"material": "Material", "shows": "image", "image": "Direct", "base_color": "colour"},
+        ]),
+        "{reply}"
+    );
+    mcp.ok("session", json!({"action": "close"}));
+}
