@@ -1004,6 +1004,587 @@ fn check_args(a: &MeshEditArgs) -> Result<(), OpErr> {
     Ok(())
 }
 
+/// Defines snapshot(o) and compare(before, after, limit): how far an edit
+/// moved the surface of a mesh, in world space and within a fixed budget.
+const SHAPE: &CStr = cr#"
+import numpy as np
+from mathutils import Vector
+from mathutils.bvhtree import BVHTree
+
+# Work budget. Meshes over MAX_TRIS triangles or MAX_VERTS vertices (loose
+# ones included) are not read, and one request reads at most REQUEST_TRIS
+# before-edit triangles and REQUEST_VERTS vertices in all. At most MAX_SAMPLES surface
+# points are looked up in each direction and at most RAYS rays are cast per
+# mesh per view.
+MAX_TRIS = 2000000
+MAX_VERTS = 6000000
+REQUEST_TRIS = 4000000
+REQUEST_VERTS = 12000000
+MAX_SAMPLES = 60000
+PER_PART = 8
+MAX_PASSES = 64
+RAYS = 16384
+SPENT = [0, 0]
+
+
+def snapshot(o, before=True):
+    """World-space vertices and triangles of the mesh, or why it is not read."""
+    me = o.data
+    me.calc_loop_triangles()
+    t = len(me.loop_triangles)
+    if t > MAX_TRIS:
+        return "%d triangles is over the %d the check reads" % (t, MAX_TRIS)
+    nv = len(me.vertices)
+    if nv > MAX_VERTS:
+        return "%d vertices is over the %d the check reads" % (nv, MAX_VERTS)
+    if before:
+        if SPENT[0] + t > REQUEST_TRIS or SPENT[1] + nv > REQUEST_VERTS:
+            return "this request already used its check budget of %d triangles and %d vertices" % (
+                REQUEST_TRIS, REQUEST_VERTS)
+        SPENT[0] += t
+        SPENT[1] += nv
+    co = np.empty(len(me.vertices) * 3, np.float32)
+    me.vertices.foreach_get("co", co)
+    tri = np.empty(t * 3, np.int32)
+    me.loop_triangles.foreach_get("vertices", tri)
+    m = np.array(o.matrix_world, np.float64)
+    if not np.isfinite(m).all():
+        return "the object transform is not finite"
+    tri = tri.reshape(-1, 3)
+    used = np.unique(tri)
+    # Only vertices of faces are kept: loose ones are never transformed.
+    co = co.reshape(-1, 3)[used].astype(np.float64) @ m[:3, :3].T + m[:3, 3]
+    bad = int((~np.isfinite(co)).any(axis=1).sum())
+    if bad:
+        return "%d vertex position(s) are not finite" % bad
+    tri = np.searchsorted(used, tri).astype(np.int64)
+    return {"co": co, "tri": tri, "used": np.arange(len(used))}
+
+
+def parts(n, tri):
+    """Loose part label of each vertex, or None past the pass budget."""
+    lab = np.arange(n)
+    a = np.concatenate([tri[:, 0], tri[:, 1]])
+    b = np.concatenate([tri[:, 1], tri[:, 2]])
+    for _ in range(MAX_PASSES):
+        la, lb = lab[a], lab[b]
+        if (la == lb).all():
+            return lab
+        m = np.minimum(la, lb)
+        np.minimum.at(lab, la, m)
+        np.minimum.at(lab, lb, m)
+        for _ in range(MAX_PASSES):
+            nxt = lab[lab]
+            if (nxt == lab).all():
+                break
+            lab = nxt
+    return None
+
+
+def sizes(p, lab):
+    """Per label: twice the farthest point from the part's centroid."""
+    keys, inv = np.unique(lab, return_inverse=True)
+    cnt = np.bincount(inv)
+    cen = np.stack([np.bincount(inv, p[:, i]) for i in range(3)], 1) / cnt[:, None]
+    far = np.zeros(len(keys))
+    np.maximum.at(far, inv, np.sqrt(((p - cen[inv]) ** 2).sum(axis=1)))
+    return keys, 2.0 * far
+
+
+def tree(co, tri):
+    # BVHTree stores 32-bit floats: callers pass coordinates near the origin.
+    return BVHTree.FromPolygons(co.tolist(), tri.tolist(), all_triangles=True)
+
+
+def nearest(t, pts):
+    out = np.empty(len(pts))
+    for i, p in enumerate(pts.tolist()):
+        hit = t.find_nearest(p)
+        out[i] = np.inf if hit[0] is None else hit[3]
+    return out
+
+
+def pick(lab):
+    """Indices of at most MAX_SAMPLES points: one per part first, then up to
+    PER_PART per part, then an even stride over the rest."""
+    n = len(lab)
+    if n <= MAX_SAMPLES:
+        return np.arange(n)
+    order = np.argsort(lab, kind="stable")
+    sl = lab[order]
+    start = np.r_[0, np.flatnonzero(sl[1:] != sl[:-1]) + 1]
+    rank = np.arange(n) - np.repeat(start, np.diff(np.r_[start, n]))
+    taken = []
+    room = MAX_SAMPLES
+    for lo, hi in ((0, 1), (1, PER_PART), (PER_PART, None)):
+        tier = order[(rank >= lo) & ((rank < hi) if hi else True)]
+        if room <= 0 or len(tier) == 0:
+            continue
+        if len(tier) > room:
+            tier = tier[np.linspace(0, len(tier) - 1, room).astype(np.int64)]
+        taken.append(tier)
+        room -= len(tier)
+    return np.sort(np.concatenate(taken))
+
+
+def dilate(m):
+    d = m.copy()
+    d[1:, :] |= m[:-1, :]
+    d[:-1, :] |= m[1:, :]
+    d[:, 1:] |= m[:, :-1]
+    d[:, :-1] |= m[:, 1:]
+    return d
+
+
+def silhouettes(tb, ta, pts):
+    """Per world axis: silhouette pixels gained or lost beyond one pixel, over
+    the old silhouette's area; None when the view is too thin or the old
+    silhouette covers too few pixels to judge."""
+    lo, hi = pts.min(axis=0), pts.max(axis=0)
+    out = []
+    for k in range(3):
+        u, v = [i for i in range(3) if i != k]
+        eu, ev = hi[u] - lo[u], hi[v] - lo[v]
+        if not min(eu, ev) > 0:
+            out.append(None)
+            continue
+        # Pixel centres, at most RAYS of them, with a margin of one pixel.
+        px = float(np.sqrt((eu * ev) / RAYS)) * 1.05
+        nu, nv = int(np.ceil(eu / px)) + 2, int(np.ceil(ev / px)) + 2
+        while nu * nv > RAYS:
+            px *= 1.02
+            nu, nv = int(np.ceil(eu / px)) + 2, int(np.ceil(ev / px)) + 2
+        if min(nu, nv) < 8:
+            out.append(None)
+            continue
+        d = Vector((0.0, 0.0, 0.0))
+        d[k] = -1.0
+        o = Vector((0.0, 0.0, 0.0))
+        o[k] = hi[k] + (hi[k] - lo[k]) + 1.0
+        masks = []
+        for t in (tb, ta):
+            mask = np.zeros((nu, nv), bool)
+            for i in range(nu):
+                o[u] = lo[u] + (i - 0.5) * px
+                for j in range(nv):
+                    o[v] = lo[v] + (j - 0.5) * px
+                    mask[i, j] = t.ray_cast(o, d)[0] is not None
+            masks.append(mask)
+        mb, ma = masks
+        area = int(mb.sum())
+        if area < 16:
+            out.append(None)
+            continue
+        out.append(int((mb & ~dilate(ma)).sum() + (ma & ~dilate(mb)).sum()) / area)
+    return out
+
+
+def compare(b, a, limit):
+    """How far the mesh after an edit is from before, in world space."""
+    if isinstance(b, str) or isinstance(a, str):
+        return {"checked": False, "reason": b if isinstance(b, str) else a}
+    if len(b["tri"]) == 0:
+        return {"checked": False, "reason": "the mesh had no faces"}
+    pb = b["co"][b["used"]]
+    # Both meshes relative to the old bounding-box centre, in float64, so the
+    # 32-bit BVH keeps its precision far from the world origin.
+    origin = (pb.min(axis=0) + pb.max(axis=0)) / 2.0
+    cb = b["co"] - origin
+    ca = a["co"] - origin
+    pb = cb[b["used"]]
+    _, whole = sizes(pb, np.zeros(len(pb), np.int64))
+    size = float(whole[0])
+    if not size > 0:
+        return {"checked": False, "reason": "the mesh has no extent"}
+    lab = parts(len(cb), b["tri"])
+    nparts = None if lab is None else int(len(np.unique(lab[b["used"]])))
+    if lab is None:
+        lab = np.zeros(len(cb), np.int64)
+    if (
+        len(a["tri"]) == len(b["tri"])
+        and np.array_equal(a["tri"], b["tri"])
+        and np.array_equal(ca[a["used"]], pb)
+    ):
+        return {"checked": True, "unchanged": True, "parts": nparts}
+    if len(a["tri"]) == 0:
+        return {"checked": True, "gone": True, "parts": nparts}
+    # Surface points: the vertices and the triangle centroids, so a face that
+    # disappears while its corners stay on other faces is still seen.
+    tri = b["tri"]
+    pts = np.r_[pb, cb[tri].mean(axis=1)]
+    plab = np.r_[lab[b["used"]], lab[tri[:, 0]]]
+    idx = pick(plab)
+    tb, ta = tree(cb, tri), tree(ca, a["tri"])
+    dist = nearest(ta, pts[idx])
+    keys, part_size = sizes(pb, lab[b["used"]])
+    seen = np.zeros(len(keys), bool)
+    seen[np.searchsorted(keys, plab[idx])] = True
+    worst = np.zeros(len(keys))
+    np.maximum.at(worst, np.searchsorted(keys, plab[idx]), dist)
+    ok = part_size > 0
+    rel = np.where(ok, worst / np.where(ok, part_size, 1.0), 0.0)
+    top = np.argsort(-rel, kind="stable")[:5]
+    la = parts(len(ca), a["tri"])
+    after_parts = None if la is None else int(len(np.unique(la[a["used"]])))
+    apts = ca[a["used"]]
+    ja = pick(np.zeros(len(apts), np.int64))
+    spike = nearest(tb, apts[ja])
+    return {
+        "checked": True,
+        "parts": nparts,
+        "parts_after": after_parts,
+        "damaged": int((rel > limit).sum()),
+        "unsampled_parts": int((~seen).sum()) if nparts is not None else 0,
+        "worst": [(float(rel[i]), float(part_size[i] / size)) for i in top],
+        "spike": float(spike.max() / size),
+        "silhouette": silhouettes(tb, ta, np.r_[pb, apts]),
+        "sampled": int(len(idx)),
+        "points": int(len(pts)),
+        "sampled_after": int(len(ja)),
+        "points_after": int(len(apts)),
+    }
+"#;
+
+/// A loose part lost its shape when a point of its old surface lies farther
+/// than this share of the part's own size from the new surface.
+const PART_LIMIT: f64 = 0.05;
+/// New vertices farther than this share of the object's size from the old
+/// surface.
+const SPIKE_LIMIT: f64 = 0.05;
+/// Silhouette pixels gained or lost beyond a one-pixel margin, over the old
+/// silhouette's area.
+const SILHOUETTE_LIMIT: f64 = 0.02;
+
+/// What the shape check measured for one object.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ShapeCheck {
+    /// Why the shape was not compared.
+    unchecked: Option<String>,
+    /// The edit left the mesh exactly as it was.
+    unchanged: bool,
+    /// The edit left no faces.
+    gone: bool,
+    /// Loose parts before and after the edit; None past the budget.
+    parts: Option<usize>,
+    parts_after: Option<usize>,
+    /// Parts over PART_LIMIT, among the sampled ones.
+    damaged: usize,
+    /// Parts with no sampled point.
+    unsampled_parts: usize,
+    /// (distance over the part's size, part's size over the object's), worst
+    /// first.
+    worst: Vec<(f64, f64)>,
+    spike: f64,
+    /// Along world X, Y and Z; None when a view was too thin or too sparse to
+    /// judge.
+    silhouette: [Option<f64>; 3],
+    /// Old surface points (vertices and triangle centroids) looked up, of all.
+    sampled: usize,
+    points: usize,
+    /// New vertices looked up, of all.
+    sampled_after: usize,
+    points_after: usize,
+}
+
+impl ShapeCheck {
+    /// Every part, point and view was measured.
+    fn complete(&self) -> bool {
+        self.parts.is_some()
+            && self.parts_after.is_some()
+            && self.unsampled_parts == 0
+            && self.sampled == self.points
+            && self.sampled_after == self.points_after
+            && self.silhouette.iter().all(Option::is_some)
+    }
+}
+
+/// The shape helper, compiled once per request; its triangle budget spans
+/// the request.
+fn shape_scope(py: Python<'_>) -> Result<Bound<'_, PyDict>, String> {
+    let scope = PyDict::new(py);
+    py.run(SHAPE, Some(&scope), None)
+        .map_err(|e| describe(py, &e))?;
+    Ok(scope)
+}
+
+/// The snapshot taken before an edit, or why there is none.
+struct ShapeBefore<'py> {
+    scope: Bound<'py, PyDict>,
+    mesh: Obj<'py>,
+}
+
+fn shape_fn<'py>(scope: &Bound<'py, PyDict>, name: &str) -> Result<Obj<'py>, String> {
+    scope
+        .get_item(name)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("the shape helper has no {name}"))
+}
+
+fn shape_before<'py>(
+    py: Python<'py>,
+    scope: &Result<Bound<'py, PyDict>, String>,
+    o: &Obj<'py>,
+) -> Result<ShapeBefore<'py>, String> {
+    let scope = scope.clone()?;
+    let mesh = shape_fn(&scope, "snapshot")?
+        .call1((o, true))
+        .map_err(|e| describe(py, &e))?;
+    Ok(ShapeBefore { scope, mesh })
+}
+
+fn shape_after<'py>(
+    py: Python<'py>,
+    before: Result<ShapeBefore<'py>, String>,
+    o: &Obj<'py>,
+) -> ShapeCheck {
+    let measured = before.and_then(|b| {
+        // A mesh the check refused before the edit is not read after it.
+        if let Ok(reason) = b.mesh.extract::<String>() {
+            return Ok(ShapeCheck {
+                unchecked: Some(reason),
+                ..Default::default()
+            });
+        }
+        let after = shape_fn(&b.scope, "snapshot")?
+            .call1((o, false))
+            .map_err(|e| describe(py, &e))?;
+        let r = shape_fn(&b.scope, "compare")?
+            .call1((&b.mesh, after, PART_LIMIT))
+            .map_err(|e| describe(py, &e))?;
+        read_shape(&r).map_err(|e| describe(py, &e))
+    });
+    measured.unwrap_or_else(|e| ShapeCheck {
+        unchecked: Some(format!("the check failed: {e}")),
+        ..Default::default()
+    })
+}
+
+fn read_shape(r: &Obj<'_>) -> PyResult<ShapeCheck> {
+    let get = |k: &str| r.call_method1("get", (k,));
+    if !get("checked")?.is_truthy()? {
+        return Ok(ShapeCheck {
+            unchecked: Some(get("reason")?.extract()?),
+            ..Default::default()
+        });
+    }
+    let parts = get("parts")?.extract()?;
+    if get("unchanged")?.is_truthy()? || get("gone")?.is_truthy()? {
+        return Ok(ShapeCheck {
+            unchanged: get("unchanged")?.is_truthy()?,
+            gone: get("gone")?.is_truthy()?,
+            parts,
+            ..Default::default()
+        });
+    }
+    let silhouette: Vec<Option<f64>> = get("silhouette")?.extract()?;
+    Ok(ShapeCheck {
+        parts,
+        parts_after: get("parts_after")?.extract()?,
+        damaged: get("damaged")?.extract()?,
+        unsampled_parts: get("unsampled_parts")?.extract()?,
+        worst: get("worst")?.extract()?,
+        spike: get("spike")?.extract()?,
+        silhouette: [silhouette[0], silhouette[1], silhouette[2]],
+        sampled: get("sampled")?.extract()?,
+        points: get("points")?.extract()?,
+        sampled_after: get("sampled_after")?.extract()?,
+        points_after: get("points_after")?.extract()?,
+        ..Default::default()
+    })
+}
+
+/// Said with every clean result: the check cannot promise the shape was kept.
+const WELDED: &str = "small welded details can still be lost";
+
+fn pct(x: f64) -> String {
+    format!("{:.1}%", x * 100.0)
+}
+
+fn round4(x: f64) -> f64 {
+    (x * 1e4).round() / 1e4
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// What the check compares and what it cannot see, for the reply data.
+fn shape_method() -> Value {
+    json!({
+        "compared": "the mesh before and after, in world space: per loose part, the farthest old vertex or triangle centre from the new surface over the part's size; new vertices against the old surface; silhouettes along world X, Y and Z; loose parts that disappeared",
+        "limits": {
+            "part_deviation": PART_LIMIT,
+            "spike": SPIKE_LIMIT,
+            "silhouette_change": SILHOUETTE_LIMIT,
+            "silhouette_tolerance": "one pixel, at most 16384 pixels per view",
+        },
+        "not_detected": format!(
+            "small welded details: detail smaller than {} of its loose part's size (a bolt welded onto a large body) whose silhouette change stays below the {} silhouette limit or within one pixel; and changes in unsampled points or unjudged views",
+            pct(PART_LIMIT),
+            pct(SILHOUETTE_LIMIT)
+        ),
+    })
+}
+
+/// The shape check as reply data, and the text added to the object's line.
+fn shape_report(c: &ShapeCheck) -> (Value, String) {
+    let unchecked = |reason: &str| {
+        (
+            json!({"checked": false, "reason": reason}),
+            format!("; shape not checked: {reason}"),
+        )
+    };
+    if let Some(reason) = &c.unchecked {
+        return unchecked(reason);
+    }
+    if c.unchanged {
+        return (
+            json!({"checked": true, "lost": false, "unchanged": true, "complete": true, "parts": c.parts}),
+            "; shape unchanged".to_string(),
+        );
+    }
+    let finite = c
+        .worst
+        .iter()
+        .flat_map(|(d, s)| [*d, *s])
+        .chain([c.spike])
+        .chain(c.silhouette.iter().flatten().copied())
+        .all(f64::is_finite);
+    if !finite {
+        return unchecked("a measurement was not finite");
+    }
+    let mut reasons = Vec::new();
+    let worst = c.worst.first().map_or(0.0, |w| w.0);
+    if c.gone {
+        reasons.push("no faces are left".to_string());
+    }
+    if let (Some(b), Some(a)) = (c.parts, c.parts_after)
+        && a < b
+    {
+        reasons.push(format!(
+            "{} of {b} disappeared",
+            plural(b - a, "loose part", "loose parts")
+        ));
+    }
+    if c.damaged > 0 {
+        let of = c.parts.map(|n| format!(" of {n}")).unwrap_or_default();
+        reasons.push(format!(
+            "{}{of} moved more than {} of their size (worst {})",
+            plural(c.damaged, "loose part", "loose parts"),
+            pct(PART_LIMIT),
+            pct(worst)
+        ));
+    }
+    for (axis, s) in ["X", "Y", "Z"].iter().zip(&c.silhouette) {
+        if let Some(s) = s
+            && *s > SILHOUETTE_LIMIT
+        {
+            reasons.push(format!("the silhouette along {axis} changed {}", pct(*s)));
+        }
+    }
+    if c.spike > SPIKE_LIMIT {
+        reasons.push(format!(
+            "new vertices lie up to {} of the object's size off the old surface",
+            pct(c.spike)
+        ));
+    }
+    // What was not measured, so a clean result is never read as complete.
+    let mut gaps = Vec::new();
+    if !c.gone {
+        if c.sampled < c.points {
+            gaps.push(format!(
+                "{} of {} old surface points sampled",
+                c.sampled, c.points
+            ));
+        }
+        if c.sampled_after < c.points_after {
+            gaps.push(format!(
+                "{} of {} new vertices sampled",
+                c.sampled_after, c.points_after
+            ));
+        }
+        if c.parts.is_some() && c.parts_after.is_none() {
+            gaps.push(
+                "loose parts after the edit not separated (over budget), so disappeared parts were not counted"
+                    .to_string(),
+            );
+        }
+        match c.parts {
+            None => gaps.push("loose parts not separated (over budget)".to_string()),
+            Some(n) if c.unsampled_parts > 0 => gaps.push(format!(
+                "{} of {n} not sampled",
+                plural(c.unsampled_parts, "loose part", "loose parts")
+            )),
+            _ => {}
+        }
+        let unjudged: Vec<&str> = ["X", "Y", "Z"]
+            .iter()
+            .zip(&c.silhouette)
+            .filter(|(_, s)| s.is_none())
+            .map(|(a, _)| *a)
+            .collect();
+        if !unjudged.is_empty() {
+            gaps.push(format!(
+                "silhouette along {} not judged (view too thin or too sparse)",
+                unjudged.join(", ")
+            ));
+        }
+    }
+    let lost = !reasons.is_empty();
+    let complete = c.gone || c.complete();
+    let silhouettes: Vec<f64> = c.silhouette.iter().flatten().copied().collect();
+    let worst_parts: Vec<Value> = c
+        .worst
+        .iter()
+        .map(|(d, s)| json!({"deviation": round4(*d), "size": round4(*s)}))
+        .collect();
+    let mut data = json!({
+        "checked": true,
+        "lost": lost,
+        "complete": complete,
+        "reasons": reasons,
+        "gaps": gaps,
+        "parts": c.parts,
+        "parts_after": c.parts_after,
+        "damaged_parts": c.damaged,
+        "unsampled_parts": c.unsampled_parts,
+        "max_part_deviation": round4(worst),
+        "worst_parts": worst_parts,
+        "spike": round4(c.spike),
+        "silhouette_change": c.silhouette.iter().map(|s| s.map(round4)).collect::<Vec<_>>(),
+        "sampled_points": c.sampled,
+        "points": c.points,
+        "sampled_new_vertices": c.sampled_after,
+        "new_vertices": c.points_after,
+    });
+    if let (Some(d), Value::Object(m)) = (data.as_object_mut(), shape_method()) {
+        d.extend(m);
+    }
+    let partial = if gaps.is_empty() {
+        String::new()
+    } else {
+        format!("; partial check: {}", gaps.join("; "))
+    };
+    let text = if lost {
+        format!(
+            "; WARNING: shape lost: {}{partial}. Look at it before keeping it; undo restores the mesh",
+            reasons.join("; ")
+        )
+    } else if !complete {
+        format!(
+            "; no shape loss found in what was checked (loose parts within {} of their size; {WELDED}){partial}. Look at it before relying on this",
+            pct(worst)
+        )
+    } else {
+        format!(
+            "; no shape loss detected above the check thresholds (loose parts within {} of their size, silhouettes within {}); {WELDED}",
+            pct(worst),
+            pct(silhouettes.iter().copied().fold(0.0, f64::max))
+        )
+    };
+    (data, text)
+}
+
 pub fn run(py: Python<'_>, a: &MeshEditArgs) -> OpResult {
     check_args(a)?;
     object_mode(py)?;
@@ -1022,6 +1603,10 @@ pub fn run(py: Python<'_>, a: &MeshEditArgs) -> OpResult {
         }
     }
     update(py);
+    // Decimate reports how much shape it lost; the helper is compiled once.
+    let helper = (a.op == MeshEditOp::Decimate
+        && (a.ratio.is_some() || a.target_tris.is_some() || a.angle.is_some()))
+    .then(|| shape_scope(py));
     let mut lines = Vec::new();
     let mut report = Vec::new();
     let mut edited_data = std::collections::HashSet::new();
@@ -1038,6 +1623,8 @@ pub fn run(py: Python<'_>, a: &MeshEditArgs) -> OpResult {
             continue;
         }
         let before = mesh_counts(&mesh)?;
+        // Read before the edit, so the check never sees its own changes.
+        let shape = helper.as_ref().map(|h| shape_before(py, h, o));
         let done = one(py, a, o, cutter.as_ref())?;
         let mesh = o.g("data")?;
         let after = mesh_counts(&mesh)?;
@@ -1085,6 +1672,11 @@ pub fn run(py: Python<'_>, a: &MeshEditArgs) -> OpResult {
             ),
             None => {}
         }
+        let shape = shape.map(|b| {
+            let (data, text) = shape_report(&shape_after(py, b, o));
+            line.push_str(&text);
+            data
+        });
         let mut evaluated = Value::Null;
         if let Some(m) = &done.modifier {
             update(py);
@@ -1096,7 +1688,7 @@ pub fn run(py: Python<'_>, a: &MeshEditArgs) -> OpResult {
             evaluated = json!({"verts": e.0, "faces": e.1, "tris": e.2});
         }
         lines.push(line);
-        report.push(json!({
+        let mut row = json!({
             "name": name,
             "before": {"verts": before.0, "faces": before.1, "tris": before.2},
             "after": {"verts": after.0, "faces": after.1, "tris": after.2},
@@ -1105,7 +1697,11 @@ pub fn run(py: Python<'_>, a: &MeshEditArgs) -> OpResult {
             "custom_normals_preserved": done.normals,
             "modifier": done.modifier,
             "evaluated": evaluated,
-        }));
+        });
+        if let Some(s) = shape {
+            row["shape"] = s;
+        }
+        report.push(row);
     }
     let mut removed = None;
     if let Some(c) = &cutter {
@@ -1136,4 +1732,245 @@ pub fn run(py: Python<'_>, a: &MeshEditArgs) -> OpResult {
         })),
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::*;
+
+    fn kept() -> ShapeCheck {
+        ShapeCheck {
+            parts: Some(2),
+            parts_after: Some(2),
+            worst: vec![(0.01, 1.0), (0.0, 0.1)],
+            spike: 0.001,
+            silhouette: [Some(0.0), Some(0.001), Some(0.0)],
+            sampled: 10,
+            points: 10,
+            sampled_after: 6,
+            points_after: 6,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_complete_clean_result_is_qualified_not_kept() {
+        let (data, text) = shape_report(&kept());
+        assert_eq!(data["checked"], true);
+        assert_eq!(data["lost"], false);
+        assert_eq!(data["complete"], true);
+        assert_eq!(data["reasons"], json!([]));
+        assert_eq!(data["gaps"], json!([]));
+        assert_eq!(data["silhouette_change"], json!([0.0, 0.001, 0.0]));
+        assert_eq!(data["limits"]["part_deviation"], PART_LIMIT);
+        let blind = data["not_detected"].as_str().unwrap();
+        assert!(blind.contains("welded"), "{blind}");
+        assert!(blind.contains("below the 2.0% silhouette limit"), "{blind}");
+        assert_eq!(
+            text,
+            "; no shape loss detected above the check thresholds (loose parts within 1.0% of their size, silhouettes within 0.1%); small welded details can still be lost"
+        );
+    }
+
+    #[test]
+    fn anything_unmeasured_makes_a_clean_result_partial() {
+        let cases: [(ShapeCheck, &str); 6] = [
+            (
+                ShapeCheck {
+                    sampled: 6,
+                    ..kept()
+                },
+                "6 of 10 old surface points sampled",
+            ),
+            (
+                ShapeCheck {
+                    sampled_after: 3,
+                    ..kept()
+                },
+                "3 of 6 new vertices sampled",
+            ),
+            (
+                ShapeCheck {
+                    unsampled_parts: 1,
+                    ..kept()
+                },
+                "1 loose part of 2 not sampled",
+            ),
+            (
+                ShapeCheck {
+                    parts: None,
+                    parts_after: None,
+                    ..kept()
+                },
+                "loose parts not separated (over budget)",
+            ),
+            (
+                ShapeCheck {
+                    parts_after: None,
+                    ..kept()
+                },
+                "loose parts after the edit not separated (over budget), so disappeared parts were not counted",
+            ),
+            (
+                ShapeCheck {
+                    silhouette: [None, Some(0.0), None],
+                    ..kept()
+                },
+                "silhouette along X, Z not judged (view too thin or too sparse)",
+            ),
+        ];
+        for (c, gap) in cases {
+            let (data, text) = shape_report(&c);
+            assert_eq!(data["lost"], false, "{text}");
+            assert_eq!(data["complete"], false, "{text}");
+            assert_eq!(data["gaps"], json!([gap]), "{text}");
+            assert!(!text.contains("shape kept"), "{text}");
+            assert!(
+                text.contains("small welded details can still be lost"),
+                "{text}"
+            );
+            assert!(
+                text.starts_with("; no shape loss found in what was checked")
+                    && text.contains(&format!("partial check: {gap}"))
+                    && text.ends_with("Look at it before relying on this"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_collapsed_part_is_reported_as_lost() {
+        let c = ShapeCheck {
+            damaged: 1,
+            worst: vec![(0.3, 0.05), (0.01, 1.0)],
+            ..kept()
+        };
+        let (data, text) = shape_report(&c);
+        assert_eq!(data["lost"], true);
+        assert_eq!(data["damaged_parts"], 1);
+        assert_eq!(data["max_part_deviation"], 0.3);
+        assert_eq!(
+            text,
+            "; WARNING: shape lost: 1 loose part of 2 moved more than 5.0% of their size (worst 30.0%). Look at it before keeping it; undo restores the mesh"
+        );
+        // Without a part count (over budget) the count stands alone, and the
+        // gap is named.
+        let (_, text) = shape_report(&ShapeCheck {
+            parts: None,
+            damaged: 2,
+            ..c
+        });
+        assert!(text.contains(": 2 loose parts moved"), "{text}");
+        assert!(
+            text.contains("partial check: loose parts not separated"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn disappeared_parts_are_lost() {
+        let (data, text) = shape_report(&ShapeCheck {
+            parts: Some(60001),
+            parts_after: Some(60000),
+            unsampled_parts: 1,
+            ..kept()
+        });
+        assert_eq!(data["lost"], true);
+        assert!(text.contains("1 loose part of 60001 disappeared"), "{text}");
+        assert!(text.contains("1 loose part of 60001 not sampled"), "{text}");
+    }
+
+    #[test]
+    fn limits_are_exceeded_only_above_them_and_shown_to_a_tenth() {
+        let at = ShapeCheck {
+            silhouette: [Some(SILHOUETTE_LIMIT), Some(0.0), Some(0.0)],
+            spike: SPIKE_LIMIT,
+            worst: vec![(PART_LIMIT, 1.0)],
+            ..kept()
+        };
+        assert_eq!(shape_report(&at).0["lost"], false);
+        let (data, text) = shape_report(&ShapeCheck {
+            silhouette: [Some(0.0), Some(0.021), Some(0.0)],
+            ..kept()
+        });
+        assert_eq!(data["lost"], true);
+        assert!(
+            text.contains("the silhouette along Y changed 2.1%"),
+            "{text}"
+        );
+        let (data, text) = shape_report(&ShapeCheck {
+            spike: 0.051,
+            ..kept()
+        });
+        assert_eq!(data["lost"], true);
+        assert!(text.contains("new vertices lie up to 5.1%"), "{text}");
+    }
+
+    #[test]
+    fn non_finite_measurements_are_not_reported_as_kept() {
+        for c in [
+            ShapeCheck {
+                worst: vec![(f64::NAN, 1.0)],
+                ..kept()
+            },
+            ShapeCheck {
+                worst: vec![(0.0, f64::INFINITY)],
+                ..kept()
+            },
+            ShapeCheck {
+                spike: f64::INFINITY,
+                ..kept()
+            },
+            ShapeCheck {
+                silhouette: [None, Some(f64::NAN), None],
+                ..kept()
+            },
+        ] {
+            let (data, text) = shape_report(&c);
+            assert_eq!(
+                data,
+                json!({"checked": false, "reason": "a measurement was not finite"})
+            );
+            assert_eq!(text, "; shape not checked: a measurement was not finite");
+        }
+    }
+
+    #[test]
+    fn unchecked_unchanged_and_emptied_meshes() {
+        let (data, text) = shape_report(&ShapeCheck {
+            unchecked: Some("the mesh has no extent".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            data,
+            json!({"checked": false, "reason": "the mesh has no extent"})
+        );
+        assert_eq!(text, "; shape not checked: the mesh has no extent");
+        let (data, text) = shape_report(&ShapeCheck {
+            unchanged: true,
+            parts: Some(3),
+            ..Default::default()
+        });
+        assert_eq!(
+            (
+                data["lost"].clone(),
+                data["unchanged"].clone(),
+                data["parts"].clone()
+            ),
+            (json!(false), json!(true), json!(3))
+        );
+        assert_eq!(text, "; shape unchanged");
+        let (data, text) = shape_report(&ShapeCheck {
+            gone: true,
+            parts: Some(4),
+            ..Default::default()
+        });
+        assert_eq!(data["lost"], true);
+        assert_eq!(data["parts"], 4);
+        assert_eq!(data["reasons"], json!(["no faces are left"]));
+        assert!(
+            text.starts_with("; WARNING: shape lost: no faces are left."),
+            "{text}"
+        );
+    }
 }
