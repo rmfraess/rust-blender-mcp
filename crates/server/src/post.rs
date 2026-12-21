@@ -3,7 +3,8 @@
 //! its colour management (view transform, look, exposure, gamma); numpy in it
 //! adds the vignette and the exposure variants. The server checks the
 //! arguments, expands globs, applies a .cube LUT to the display images, and
-//! reports each output with its size and sha256.
+//! reports each output with its size and sha256, and for a PNG the sha256
+//! of its decoded pixels.
 
 use anyhow::{Context, bail, ensure};
 use bmcp_proto::{PostEffects, RenderArgs};
@@ -934,8 +935,10 @@ pub async fn run(blender: &Path, a: &RenderArgs, preview_size: u32) -> anyhow::R
     let sheet_to = sheet_path.clone();
     let (records, sheet) = tokio::task::spawn_blocking(move || {
         let mut tiles: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut budget = crate::images::PIXEL_BUDGET;
         for rec in &mut records {
-            if let Err(e) = finish_record(rec, lut.as_ref(), sheet_wanted.then_some(&mut tiles)) {
+            let tiles = sheet_wanted.then_some(&mut tiles);
+            if let Err(e) = finish_record(rec, lut.as_ref(), tiles, &mut budget) {
                 rec["error"] = json!(format!("{e:#}"));
             }
         }
@@ -991,10 +994,17 @@ pub async fn run(blender: &Path, a: &RenderArgs, preview_size: u32) -> anyhow::R
         ));
         for out in rec["outputs"].as_array().into_iter().flatten() {
             lines.push(format!(
-                "  {} ({} bytes, sha256={}, mean {}, noise {})",
+                "  {} ({} bytes, sha256={}{}, mean {}, noise {})",
                 name(Path::new(out["path"].as_str().unwrap_or(""))),
                 out["size_bytes"],
                 out["sha256"].as_str().unwrap_or(""),
+                match (out["pixels_sha256"].as_str(), out["pixels_note"].as_str()) {
+                    (Some(p), _) => format!(", pixels_sha256={p}"),
+                    (None, Some(n)) if out["format"] == "png" => {
+                        format!(", no pixels_sha256: {n}")
+                    }
+                    _ => String::new(),
+                },
                 out["stats"]["mean"],
                 out["stats"]["noise"]
             ));
@@ -1048,12 +1058,14 @@ pub async fn run(blender: &Path, a: &RenderArgs, preview_size: u32) -> anyhow::R
     })
 }
 
-/// Applies the LUT to one input's display outputs, adds size and sha256, and
-/// collects its contact sheet tiles.
+/// Applies the LUT to one input's display outputs, adds size, sha256 and the
+/// pixel hash (from the same bytes, within `budget`), and collects its
+/// contact sheet tiles.
 fn finish_record(
     rec: &mut Value,
     lut: Option<&Lut>,
     tiles: Option<&mut Vec<(String, Vec<u8>)>>,
+    budget: &mut u64,
 ) -> anyhow::Result<()> {
     if rec.get("error").is_some() {
         return Ok(());
@@ -1079,9 +1091,13 @@ fn finish_record(
         if display && let Some(l) = lut {
             l.apply_to_file(&path)?;
         }
-        let (size, sha) = sha256_file(&path)?;
+        // A PNG within the pixel budget is read once for both hashes (and
+        // its sheet tile); anything else is streamed for its sha256.
+        let (size, sha, pixels, mut bytes) =
+            crate::images::output_hashes(&path, budget, sha256_file)?;
         out["size_bytes"] = json!(size);
         out["sha256"] = json!(sha);
+        crate::images::annotate(out, &pixels);
         if let Some(t) = tiles.as_deref_mut() {
             let label = if several {
                 format!(
@@ -1091,11 +1107,12 @@ fn finish_record(
             } else {
                 format!("{stem} after")
             };
-            let source = match out.get("preview").and_then(Value::as_str) {
-                Some(p) => PathBuf::from(p),
-                None => path.clone(),
+            let tile = match (out.get("preview").and_then(Value::as_str), bytes.take()) {
+                (Some(p), _) => std::fs::read(p)?,
+                (None, Some(read)) => read,
+                (None, None) => std::fs::read(&path)?,
             };
-            t.push((label, std::fs::read(&source)?));
+            t.push((label, tile));
         }
         if let Some(obj) = out.as_object_mut() {
             obj.remove("preview");

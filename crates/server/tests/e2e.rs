@@ -8625,3 +8625,468 @@ fn misspelt_arguments_and_lossy_steps_are_refused() {
     mcp.ok("session", json!({"action": "close"}));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Every render output with a file sha256 also gets `pixels_sha256`, the
+/// hash of its decoded PNG samples: pixel-identical renders whose files
+/// differ only in Blender's metadata match, a changed pixel does not, and a
+/// file changed after its sha256 was recorded is reported, not hashed.
+/// `engine_*` checks record what Blender and the files do and hold on the
+/// base too; the others need the pixel hashes.
+#[test]
+#[ignore = "needs Blender installed"]
+fn render_outputs_report_decoded_pixel_hashes() {
+    fn record(checks: &mut Vec<(String, bool, String)>, name: &str, ok: bool, detail: String) {
+        checks.push((name.to_string(), ok, detail));
+    }
+    /// Decoded samples at their stored depth, for an independent comparison.
+    fn decoded(path: &std::path::Path) -> (image::ColorType, Vec<u8>) {
+        let img = image::open(path).unwrap();
+        (img.color(), img.as_bytes().to_vec())
+    }
+    let dir = std::env::temp_dir().join(format!("bmcp_e2e_pixels_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut checks = Vec::new();
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    mcp.ok(
+        "exec",
+        json!({"code": "s = C.scene\ns.render.engine = 'CYCLES'\ns.cycles.device = 'CPU'\ns.cycles.samples = 2\ns.cycles.use_denoising = False\ns.render.resolution_x, s.render.resolution_y, s.render.resolution_percentage = 64, 48, 100\ns.render.image_settings.file_format = 'PNG'\ns.render.image_settings.color_mode = 'RGBA'\ns.render.image_settings.color_depth = '8'"}),
+    );
+    let run = |mcp: &mut Mcp, name: &str| -> (Value, String, std::path::PathBuf) {
+        let path = dir.join(name);
+        let out = mcp.ok("render", json!({"output": path, "preview_size": 0}));
+        (out.data["cells"][0].clone(), out.text, path)
+    };
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+
+    // The same scene rendered twice into two files whose metadata differs:
+    // a note Blender writes into the file without drawing it.
+    let note = |mcp: &mut Mcp, text: &str| {
+        mcp.ok(
+            "set",
+            json!({"target": "scene", "values": {"render.use_stamp_note": true,
+                   "render.use_stamp": false, "render.stamp_note_text": text}}),
+        );
+    };
+    note(&mut mcp, "first take");
+    let (a, a_text, a_path) = run(&mut mcp, "a.png");
+    note(&mut mcp, "second take");
+    let (b, _, b_path) = run(&mut mcp, "b.png");
+    let notes = |p: &std::path::Path| {
+        let raw = std::fs::read(p).unwrap();
+        let has = |t: &[u8]| raw.windows(t.len()).any(|w| w == t);
+        (has(b"first take"), has(b"second take"))
+    };
+    record(
+        &mut checks,
+        "engine_notes_in_metadata",
+        notes(&a_path) == (true, false) && notes(&b_path) == (false, true),
+        format!("{:?} {:?}", notes(&a_path), notes(&b_path)),
+    );
+    let (da, db) = (decoded(&a_path), decoded(&b_path));
+    record(
+        &mut checks,
+        "engine_same_decoded_pixels",
+        da == db && da.0 == image::ColorType::Rgba8,
+        format!("{:?} {} bytes, equal {}", da.0, da.1.len(), da == db),
+    );
+    record(
+        &mut checks,
+        "engine_file_hashes_differ",
+        a["sha256"].is_string() && a["sha256"] != b["sha256"],
+        format!("{} vs {}", a["sha256"], b["sha256"]),
+    );
+    record(
+        &mut checks,
+        "engine_sha256_is_file_bytes",
+        s(&a["sha256"]) == sha256_hex(&a_path),
+        format!("{}", a["sha256"]),
+    );
+    record(
+        &mut checks,
+        "run_pixels_match",
+        a["pixels_sha256"].as_str().is_some_and(|p| p.len() == 64)
+            && a["pixels_sha256"] == b["pixels_sha256"],
+        format!("{} vs {}", a["pixels_sha256"], b["pixels_sha256"]),
+    );
+    record(
+        &mut checks,
+        "run_pixel_shape",
+        a["pixel_size"] == json!([64, 48]) && a["pixel_format"] == "rgba8",
+        format!("{} {}", a["pixel_size"], a["pixel_format"]),
+    );
+    record(
+        &mut checks,
+        "run_text_names_pixels",
+        a_text.contains(&format!("pixels_sha256 Camera: {}", s(&a["pixels_sha256"]))),
+        a_text.clone(),
+    );
+
+    // One changed pixel region: the cube turns red.
+    mcp.ok(
+        "exec",
+        json!({"code": "m = D.materials.new('PixelRed')\nm.diffuse_color = (1, 0, 0, 1)\nm.use_nodes = True\nm.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = (1, 0, 0, 1)\nD.objects['Cube'].data.materials.clear()\nD.objects['Cube'].data.materials.append(m)"}),
+    );
+    let (c, _, c_path) = run(&mut mcp, "c.png");
+    let dc = decoded(&c_path);
+    record(
+        &mut checks,
+        "engine_changed_decoded_pixels",
+        dc.0 == da.0 && dc.1.len() == da.1.len() && dc.1 != da.1,
+        format!(
+            "{} of {} bytes differ",
+            dc.1.iter().zip(&da.1).filter(|(x, y)| x != y).count(),
+            da.1.len()
+        ),
+    );
+    record(
+        &mut checks,
+        "run_changed_pixels_differ",
+        c["pixels_sha256"].as_str().is_some_and(|p| p.len() == 64)
+            && c["pixels_sha256"] != a["pixels_sha256"],
+        format!("{} vs {}", c["pixels_sha256"], a["pixels_sha256"]),
+    );
+
+    // EXIF control: a's samples with an EXIF block that differs only in its
+    // DateTime, then with a rotating orientation. skip_existing makes the
+    // server report the files as they are, through the same render reply.
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    /// `png` with its eXIf chunk (Blender writes one) replaced by `exif`.
+    fn with_exif(png: &[u8], exif: &[u8]) -> Vec<u8> {
+        let mut out = png[..8].to_vec();
+        let mut at = 8;
+        let mut replaced = false;
+        while at < png.len() {
+            let len = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+            let kind = &png[at + 4..at + 8];
+            if kind == b"eXIf" {
+                let mut chunk = (exif.len() as u32).to_be_bytes().to_vec();
+                chunk.extend_from_slice(b"eXIf");
+                chunk.extend_from_slice(exif);
+                let crc = crc32(&chunk[4..]);
+                chunk.extend_from_slice(&crc.to_be_bytes());
+                out.extend_from_slice(&chunk);
+                replaced = true;
+            } else {
+                out.extend_from_slice(&png[at..at + 12 + len]);
+            }
+            at += 12 + len;
+        }
+        assert!(replaced, "the render has no eXIf chunk");
+        out
+    }
+    /// Big-endian EXIF: IFD0 with Orientation and DateTime.
+    fn exif(orientation: u16, date: &str) -> Vec<u8> {
+        let mut e = b"MM\0*".to_vec();
+        e.extend_from_slice(&8u32.to_be_bytes());
+        e.extend_from_slice(&2u16.to_be_bytes());
+        e.extend_from_slice(&[0x01, 0x12, 0, 3, 0, 0, 0, 1]);
+        e.extend_from_slice(&orientation.to_be_bytes());
+        e.extend_from_slice(&[0, 0, 0x01, 0x32, 0, 2, 0, 0, 0, 20]);
+        e.extend_from_slice(&38u32.to_be_bytes());
+        e.extend_from_slice(&0u32.to_be_bytes());
+        let mut text = date.as_bytes().to_vec();
+        text.resize(20, 0);
+        e.extend_from_slice(&text);
+        e
+    }
+    let a_bytes = std::fs::read(&a_path).unwrap();
+    let mut exif_cells = Vec::new();
+    for (name, orientation, date) in [
+        ("x1.png", 1, "2026:12:21 01:00:00"),
+        ("x2.png", 1, "2026:12:21 01:00:01"),
+        ("x6.png", 6, "2026:12:21 01:00:00"),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, with_exif(&a_bytes, &exif(orientation, date))).unwrap();
+        let out = mcp.ok(
+            "render",
+            json!({"output": path, "skip_existing": true, "preview_size": 0}),
+        );
+        exif_cells.push((out.data["cells"][0].clone(), path));
+    }
+    let (x1, x2, x6) = (&exif_cells[0].0, &exif_cells[1].0, &exif_cells[2].0);
+    record(
+        &mut checks,
+        "engine_exif_files_skipped_as_written",
+        exif_cells.iter().all(|(c, p)| {
+            c["state"] == "skipped" && s(&c["sha256"]) == sha256_hex(p) && decoded(p) == da
+        }) && x1["sha256"] != x2["sha256"],
+        format!("{x1} | {x2} | {x6}"),
+    );
+    record(
+        &mut checks,
+        "exif_date_ignored",
+        x1["pixels_sha256"].is_string()
+            && x1["pixels_sha256"] == x2["pixels_sha256"]
+            && x1["pixels_sha256"] == a["pixels_sha256"],
+        format!(
+            "{} {} a={}",
+            x1["pixels_sha256"], x2["pixels_sha256"], a["pixels_sha256"]
+        ),
+    );
+    record(
+        &mut checks,
+        "exif_orientation_counts",
+        x6["pixels_sha256"].is_string() && x6["pixels_sha256"] != x1["pixels_sha256"],
+        format!("{} vs {}", x6["pixels_sha256"], x1["pixels_sha256"]),
+    );
+
+    // Pass PNGs written next to the output get theirs too.
+    let passes = mcp.ok(
+        "render",
+        json!({"output": dir.join("p.png"), "passes": ["z"], "pass_format": "png", "preview_size": 0}),
+    );
+    let zf = passes.data["cells"][0]["files"]
+        .as_array()
+        .and_then(|f| f.iter().find(|f| f["pass"] == "z"))
+        .cloned()
+        .unwrap_or_default();
+    let z_path = std::path::PathBuf::from(s(&zf["path"]));
+    record(
+        &mut checks,
+        "engine_pass_file_hashed",
+        zf["sha256"].is_string() && z_path.is_file() && s(&zf["sha256"]) == sha256_hex(&z_path),
+        format!("{zf}"),
+    );
+    record(
+        &mut checks,
+        "run_pass_pixels",
+        zf["pixels_sha256"].as_str().is_some_and(|p| p.len() == 64)
+            && zf["pixel_size"] == json!([64, 48])
+            && zf["pixels_sha256"] != passes.data["cells"][0]["pixels_sha256"],
+        format!("{zf}"),
+    );
+
+    // 16-bit output keeps its depth; EXR gets no pixel hash, with the reason.
+    mcp.ok(
+        "set",
+        json!({"target": "scene", "values": {"render.image_settings.color_depth": "16"}}),
+    );
+    let (d16, _, d16_path) = run(&mut mcp, "d16.png");
+    record(
+        &mut checks,
+        "engine_sixteen_bit_file",
+        decoded(&d16_path).0 == image::ColorType::Rgba16,
+        format!("{:?}", decoded(&d16_path).0),
+    );
+    record(
+        &mut checks,
+        "run_sixteen_bit_unreduced",
+        d16["pixel_format"] == "rgba16" && d16["pixels_sha256"].is_string(),
+        format!("{} {}", d16["pixel_format"], d16["pixels_sha256"]),
+    );
+    mcp.ok(
+        "set",
+        json!({"target": "scene", "values": {"render.image_settings.file_format": "OPEN_EXR", "render.image_settings.color_depth": "16"}}),
+    );
+    let (exr, _, _) = run(&mut mcp, "e.exr");
+    record(
+        &mut checks,
+        "run_exr_not_hashed",
+        exr["sha256"].is_string()
+            && exr["pixels_sha256"].is_null()
+            && exr.get("pixels_sha256").is_some()
+            && s(&exr["pixels_note"]).contains("not a PNG"),
+        format!("{exr}"),
+    );
+    mcp.ok(
+        "set",
+        json!({"target": "scene", "values": {"render.image_settings.file_format": "PNG", "render.image_settings.color_depth": "8"}}),
+    );
+
+    // A background job: status hashes the finished cell, image agrees, and
+    // a file replaced afterwards is reported instead of hashed.
+    let job_path = dir.join("job.png");
+    let started = mcp.ok("render", json!({"action": "start", "output": job_path}));
+    let job_id = s(&started.data["job_id"]);
+    let st = wait_for_job(&mut mcp, &job_id);
+    let cell = st["cells"][0].clone();
+    let job_decoded = decoded(&job_path);
+    record(
+        &mut checks,
+        "engine_job_succeeded",
+        st["state"] == "succeeded" && s(&cell["sha256"]) == sha256_hex(&job_path),
+        format!("{} {}", st["state"], cell["sha256"]),
+    );
+    record(
+        &mut checks,
+        "status_pixels",
+        cell["pixels_sha256"]
+            .as_str()
+            .is_some_and(|p| p.len() == 64)
+            && (job_decoded == dc) == (cell["pixels_sha256"] == c["pixels_sha256"]),
+        format!(
+            "{} (run c {}; decoded equal to c: {})",
+            cell["pixels_sha256"],
+            c["pixels_sha256"],
+            job_decoded == dc
+        ),
+    );
+    let img = mcp.ok(
+        "render",
+        json!({"action": "image", "job_id": job_id, "preview_size": 64}),
+    );
+    record(
+        &mut checks,
+        "image_pixels_match_status",
+        img.data["pixels_sha256"].is_string()
+            && img.data["pixels_sha256"] == cell["pixels_sha256"]
+            && img.data["sha256"] == cell["sha256"]
+            && img
+                .text
+                .contains(&format!("pixels_sha256={}", s(&cell["pixels_sha256"]))),
+        format!("{} | {}", img.data["pixels_sha256"], img.text),
+    );
+    std::fs::copy(&a_path, &job_path).unwrap();
+    let replaced = mcp.ok(
+        "render",
+        json!({"action": "image", "job_id": job_id, "preview_size": 64}),
+    );
+    record(
+        &mut checks,
+        "image_changed_file_reported",
+        replaced.data["pixels_sha256"].is_null()
+            && replaced.data.get("pixels_sha256").is_some()
+            && s(&replaced.data["pixels_note"]).contains("changed after its sha256 was recorded"),
+        format!("{}", replaced.data),
+    );
+    // Recorded and current hashes are told apart, in the data and the text.
+    let (recorded, current) = (s(&cell["sha256"]), sha256_hex(&a_path));
+    record(
+        &mut checks,
+        "image_changed_recorded_vs_current",
+        replaced.data["sha256"] == cell["sha256"]
+            && replaced.data["current_sha256"] == json!(current)
+            && replaced.data.get("pixel_size").is_none()
+            && replaced.data.get("pixel_format").is_none()
+            && s(&replaced.data["pixels_note"]).contains(&format!(
+                "(recorded sha256={recorded}, current sha256={current})"
+            )),
+        format!("{}", replaced.data),
+    );
+    record(
+        &mut checks,
+        "image_changed_text_warns",
+        replaced.text.contains(&format!(
+            "recorded sha256={recorded}. WARNING: the file changed"
+        )) && replaced.text.contains(&format!("current sha256={current}"))
+            && replaced.text.contains("has no pixels_sha256")
+            && !replaced
+                .text
+                .contains(&format!("pixels_sha256={}", s(&cell["pixels_sha256"]))),
+        replaced.text.clone(),
+    );
+    let st2 = mcp.ok("render", json!({"action": "status", "job_id": job_id}));
+    record(
+        &mut checks,
+        "status_keeps_recorded_pair",
+        st2.data["cells"][0]["pixels_sha256"].is_string()
+            && st2.data["cells"][0]["pixels_sha256"] == cell["pixels_sha256"]
+            && st2.data["cells"][0]["sha256"] == cell["sha256"],
+        format!("{}", st2.data["cells"][0]),
+    );
+
+    // An EXR job is shown through a PNG preview, which is not the output.
+    mcp.ok(
+        "set",
+        json!({"target": "scene", "values": {"render.image_settings.file_format": "OPEN_EXR"}}),
+    );
+    let started = mcp.ok(
+        "render",
+        json!({"action": "start", "output": dir.join("job.exr")}),
+    );
+    let exr_job = s(&started.data["job_id"]);
+    let exr_st = wait_for_job(&mut mcp, &exr_job);
+    let exr_img = mcp.ok(
+        "render",
+        json!({"action": "image", "job_id": exr_job, "preview_size": 64}),
+    );
+    record(
+        &mut checks,
+        "engine_exr_job_previewed",
+        exr_st["state"] == "succeeded" && exr_img.images == 1 && exr_img.data["sha256"].is_string(),
+        format!("{} {}", exr_st["state"], exr_img.data),
+    );
+    record(
+        &mut checks,
+        "exr_job_not_hashed",
+        exr_st["cells"][0]["pixels_sha256"].is_null()
+            && s(&exr_st["cells"][0]["pixels_note"]).contains("not a PNG")
+            && exr_img.data["pixels_sha256"].is_null()
+            && exr_img.data.get("pixels_sha256").is_some()
+            && s(&exr_img.data["pixels_note"]).contains("converted from"),
+        format!("{} | {}", exr_st["cells"][0], exr_img.data),
+    );
+    mcp.ok(
+        "set",
+        json!({"target": "scene", "values": {"render.image_settings.file_format": "PNG"}}),
+    );
+
+    // post: two inputs with the same pixels give outputs with the same pixels.
+    let post = mcp.ok(
+        "render",
+        json!({"action": "post", "files": [a_path, b_path], "effects": {"vignette": 0.3}, "file_format": "png"}),
+    );
+    let outs: Vec<Value> = post.data["files"]
+        .as_array()
+        .map(|f| f.iter().map(|r| r["outputs"][0].clone()).collect())
+        .unwrap_or_default();
+    let post_ok = outs.len() == 2
+        && outs.iter().all(|o| {
+            o["pixels_sha256"].as_str().is_some_and(|p| p.len() == 64)
+                && s(&o["sha256"]) == sha256_hex(std::path::Path::new(&s(&o["path"])))
+        })
+        && outs[0]["pixels_sha256"] == outs[1]["pixels_sha256"]
+        && outs[0]["pixels_sha256"] != a["pixels_sha256"]
+        && post
+            .text
+            .contains(&format!("pixels_sha256={}", s(&outs[0]["pixels_sha256"])));
+    let post_decoded = outs.len() == 2
+        && decoded(std::path::Path::new(&s(&outs[0]["path"])))
+            == decoded(std::path::Path::new(&s(&outs[1]["path"])));
+    record(
+        &mut checks,
+        "engine_post_same_decoded_pixels",
+        post_decoded,
+        format!("{}", post_decoded),
+    );
+    record(
+        &mut checks,
+        "post_pixels",
+        post_ok,
+        format!("{outs:?} | {}", post.text),
+    );
+
+    mcp.ok("session", json!({"action": "close"}));
+    let failed: Vec<Value> = checks
+        .iter()
+        .filter(|c| !c.1)
+        .map(|c| json!({"check": c.0, "detail": c.2}))
+        .collect();
+    let passed: Vec<&str> = checks
+        .iter()
+        .filter(|c| c.1)
+        .map(|c| c.0.as_str())
+        .collect();
+    println!(
+        "PIXEL_CHECKS {}",
+        json!({"total": checks.len(), "passed": passed, "failed": failed})
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(failed.is_empty(), "failed checks: {failed:#?}");
+}

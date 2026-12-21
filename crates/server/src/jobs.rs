@@ -483,6 +483,8 @@ impl Drop for PreviewDirGuard {
 #[derive(Default)]
 pub struct RenderJobs {
     jobs: Mutex<HashMap<String, JobRecord>>,
+    /// Pixel hashes of finished outputs, by file sha256.
+    pub pixels: crate::images::PixelCache,
 }
 
 impl RenderJobs {
