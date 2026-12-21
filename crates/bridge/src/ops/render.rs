@@ -6,6 +6,7 @@
 
 use super::look::eevee_id;
 use super::render_passes::{self as passes, Extras};
+use super::render_pose as pose;
 use crate::error::{OpErr, OpResult, describe, invalid};
 use crate::px::{Obj, Px, Saved, bpy};
 use crate::transport::Job;
@@ -200,6 +201,7 @@ fn plan(py: Python<'_>, a: &RenderArgs) -> OpResult {
                 "light_groups": p.light_groups,
                 "legend": p.legend,
                 "warnings": p.warnings,
+                "keyed_pose": p.keyed_pose,
                 "disk": {"path": target, "free_bytes": free},
             })),
             blobs: Vec::new(),
@@ -376,6 +378,8 @@ pub(crate) struct Prepared<'py> {
     pub resolution: Option<[u32; 2]>,
     /// What could not be done as asked (a pass this Blender does not have).
     pub warnings: Vec<String>,
+    /// Animated properties compared with their keys (render_pose).
+    pub keyed_pose: Option<Value>,
 }
 
 fn upper(s: &str) -> String {
@@ -395,6 +399,20 @@ fn prepare<'py>(
     if let Some(frames) = a.frames {
         names::check_frames(frames).map_err(invalid)?;
     }
+    // Before any temporary setting: unkeyed changes the keys will replace in
+    // the frames this renders (a range wins over frame, as render() sets it).
+    let shown = match (a.frame, a.frames) {
+        (_, Some(range)) => pose::Frames::Range(range),
+        (Some(f), None) => pose::Frames::Still(f),
+        (None, None) => pose::Frames::Current,
+    };
+    // Viewpoints detach their camera's keys: those are not compared.
+    let detached: Vec<String> = passes::viewpoints(scene, &a.viewpoints)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|(_, vp)| vp["camera"].as_str().map(String::from))
+        .collect();
+    let keyed = pose::scan(scene, shown, &detached)?;
     if let Some(engine) = &a.engine {
         let id = match upper(engine).as_str() {
             "EEVEE" | "BLENDER_EEVEE" | "BLENDER_EEVEE_NEXT" => eevee_id(&render).to_string(),
@@ -569,7 +587,7 @@ fn prepare<'py>(
             "no view layer is enabled for rendering (scene view_layer_action=list shows them)",
         ));
     }
-    let mut warnings: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = keyed.warnings;
     let mut available: Vec<&'static PassSpec> = Vec::new();
     for spec in pass_list {
         let (prop, _) = spec.for_engine(&engine).expect("resolved for the engine");
@@ -758,6 +776,7 @@ fn prepare<'py>(
         movie,
         resolution: a.resolution,
         warnings,
+        keyed_pose: keyed.data,
     })
 }
 
@@ -1004,6 +1023,9 @@ fn render<'py>(
         }
     }
     data["cells"] = json!(cell_results);
+    if let Some(keyed) = &p.keyed_pose {
+        data["keyed_pose"] = keyed.clone();
+    }
     if !p.passes.is_empty() {
         data["passes"] = json!(p.passes.iter().map(|s| s.name).collect::<Vec<_>>());
         data["pass_format"] = json!(if p.extras.pass_png {
