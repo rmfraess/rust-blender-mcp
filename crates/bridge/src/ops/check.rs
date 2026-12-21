@@ -16,7 +16,7 @@ const GAME_TRIS: usize = 100_000;
 
 fn targets<'py>(py: Python<'py>, names: &[String]) -> Result<Vec<Obj<'py>>, OpErr> {
     if !names.is_empty() {
-        return names.iter().map(|n| lookup::object(py, n)).collect();
+        return lookup::objects(py, names);
     }
     let mut visible = Vec::new();
     for o in bpy(py)?.path("context.scene.objects")?.each()? {

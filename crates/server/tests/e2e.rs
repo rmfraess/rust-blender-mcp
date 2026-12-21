@@ -8625,3 +8625,218 @@ fn misspelt_arguments_and_lossy_steps_are_refused() {
     mcp.ok("session", json!({"action": "close"}));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Names of the objects a mesh check reported, in report order.
+fn checked_objects(text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|l| !l.starts_with(' '))
+        .filter_map(|l| {
+            let (name, rest) = l.rsplit_once(": ")?;
+            let verts = rest.split_once('v')?.0;
+            (!verts.is_empty() && verts.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| name.to_owned())
+        })
+        .collect()
+}
+
+/// measure check takes names and globs in objects, like every other measure
+/// action: exact names first, case-insensitive * and ?, no duplicates, and a
+/// clear error when a pattern matches nothing, directly and inside a batch.
+#[test]
+#[ignore = "needs Blender installed"]
+fn check_objects_accept_names_and_globs() {
+    let mut mcp = Mcp::start();
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    for (name, kind, x) in [
+        ("GlobProp_LOD0", "cube", 0),
+        ("GlobProp_LOD1", "cube", 3),
+        ("GlobOther", "cube", 6),
+        ("GlobStar*", "cube", 9),
+        ("GlobStar_B", "cube", 12),
+        ("GlobRig_Root", "empty", 15),
+    ] {
+        mcp.ok(
+            "object",
+            json!({"action": "create", "kind": kind, "name": name, "location": [x, 0, 0]}),
+        );
+    }
+    let names = mcp.ok(
+        "exec",
+        json!({"code": "sorted(o.name for o in C.scene.objects if o.name.startswith('Glob'))", "read_only": true}),
+    );
+    assert!(
+        names.text.contains("=> ['GlobOther', 'GlobProp_LOD0', 'GlobProp_LOD1', 'GlobRig_Root', 'GlobStar*', 'GlobStar_B']"),
+        "fixture: {}",
+        names.text
+    );
+
+    // (check name, passed, detail); every case runs so a base run reports
+    // which ones fail instead of stopping at the first.
+    let mut checks: Vec<(&str, bool, String)> = Vec::new();
+    let sorted = |text: &str| {
+        let mut v = checked_objects(text);
+        v.sort();
+        v
+    };
+    let check =
+        |objects: Value| json!({"action": "check", "profile": "general", "objects": objects});
+
+    let exact = mcp.call("measure", check(json!(["GlobProp_LOD0"])));
+    checks.push((
+        "exact_name_checks_one",
+        !exact.error
+            && sorted(&exact.text) == ["GlobProp_LOD0"]
+            && exact.text.contains("1 object(s)"),
+        exact.text.clone(),
+    ));
+
+    let glob = mcp.call("measure", check(json!(["GlobProp_LOD*"])));
+    checks.push((
+        "star_glob_checks_matches_only",
+        !glob.error
+            && sorted(&glob.text) == ["GlobProp_LOD0", "GlobProp_LOD1"]
+            && glob.text.contains("2 object(s)"),
+        glob.text.clone(),
+    ));
+
+    let mixed = mcp.call(
+        "measure",
+        check(json!(["GlobProp_LOD0", "globprop_lod?", "GlobProp_LOD1"])),
+    );
+    checks.push((
+        "overlapping_patterns_dedupe_case_insensitive",
+        !mixed.error
+            && checked_objects(&mixed.text) == ["GlobProp_LOD0", "GlobProp_LOD1"]
+            && mixed.text.contains("2 object(s)"),
+        mixed.text.clone(),
+    ));
+
+    let literal = mcp.call("measure", check(json!(["GlobStar*"])));
+    checks.push((
+        "exact_name_wins_over_glob_characters",
+        !literal.error
+            && sorted(&literal.text) == ["GlobStar*"]
+            && literal.text.contains("1 object(s)"),
+        literal.text.clone(),
+    ));
+
+    let none = mcp.call("measure", check(json!(["GlobMissing_*"])));
+    checks.push((
+        "zero_match_glob_is_an_error",
+        none.error
+            && none
+                .text
+                .contains("no object in the scene matches 'GlobMissing_*'"),
+        none.text.clone(),
+    ));
+
+    let missing = mcp.call("measure", check(json!(["GlobMissing"])));
+    checks.push((
+        "unknown_exact_name_is_an_error",
+        missing.error && missing.text.contains("no object named 'GlobMissing'"),
+        missing.text.clone(),
+    ));
+
+    let empty = mcp.call("measure", check(json!(["GlobRig*"])));
+    checks.push((
+        "glob_matching_a_non_mesh_names_it",
+        empty.error
+            && empty
+                .text
+                .contains("'GlobRig_Root' (EMPTY) has no mesh representation"),
+        empty.text.clone(),
+    ));
+
+    // The same globs inside a batch.
+    let batch = mcp.call(
+        "batch",
+        json!({"steps": [{"id": "lods", "op": "measure", "args": check(json!(["GlobProp_LOD*"]))}]}),
+    );
+    let step = batch.data["results"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    checks.push((
+        "batch_star_glob_checks_matches_only",
+        !batch.error
+            && batch.data["results"][0]["ok"] == true
+            && sorted(&step) == ["GlobProp_LOD0", "GlobProp_LOD1"]
+            && step.contains("2 object(s)"),
+        format!("{}\n{step}", batch.text),
+    ));
+
+    // Exact names in a batch: a plain name, and a name that contains '*'
+    // checks only itself, not every object the glob would match.
+    let exact_batch = mcp.call(
+        "batch",
+        json!({"steps": [
+            {"id": "one", "op": "measure", "args": check(json!(["GlobProp_LOD0"]))},
+            {"id": "star", "op": "measure", "args": check(json!(["GlobStar*"]))}
+        ]}),
+    );
+    let one = exact_batch.data["results"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let star = exact_batch.data["results"][1]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    checks.push((
+        "batch_exact_name_checks_one",
+        !exact_batch.error
+            && exact_batch.data["results"][0]["ok"] == true
+            && sorted(&one) == ["GlobProp_LOD0"]
+            && one.contains("1 object(s)"),
+        format!("{}\n{one}", exact_batch.text),
+    ));
+    checks.push((
+        "batch_exact_name_wins_over_glob_characters",
+        !exact_batch.error
+            && exact_batch.data["results"][1]["ok"] == true
+            && sorted(&star) == ["GlobStar*"]
+            && star.contains("1 object(s)"),
+        format!("{}\n{star}", exact_batch.text),
+    ));
+
+    let rolled = mcp.call(
+        "batch",
+        json!({"steps": [
+            {"id": "make", "op": "object", "args": {"action": "create", "kind": "cube", "name": "GlobBatchCube"}},
+            {"id": "lods", "op": "measure", "args": check(json!(["GlobMissing_*"]))}
+        ]}),
+    );
+    let left = mcp.ok(
+        "exec",
+        json!({"code": "'GlobBatchCube' in D.objects", "read_only": true}),
+    );
+    checks.push((
+        "batch_zero_match_glob_rolls_back",
+        rolled.error
+            && rolled
+                .text
+                .contains("Batch step [1] measure (lods) of 2 failed")
+            && rolled
+                .text
+                .contains("no object in the scene matches 'GlobMissing_*'")
+            && rolled.text.contains("The whole batch was rolled back")
+            && left.text.contains("=> False"),
+        format!("{}\n{}", rolled.text, left.text),
+    ));
+
+    let report = json!({
+        "passed": checks.iter().filter(|c| c.1).map(|c| c.0).collect::<Vec<_>>(),
+        "failed": checks.iter().filter(|c| !c.1).map(|c| c.0).collect::<Vec<_>>(),
+    });
+    println!("CHECK_GLOB_CHECKS {report}");
+    for (name, ok, detail) in &checks {
+        if !ok {
+            eprintln!("FAILED {name}:\n{detail}\n");
+        }
+    }
+    assert!(checks.iter().all(|c| c.1), "{report}");
+    mcp.ok("session", json!({"action": "close"}));
+}
