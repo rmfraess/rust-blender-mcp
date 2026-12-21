@@ -20,5 +20,10 @@ getrandom.workspace = true
 crossbeam-channel = "0.5"
 bytemuck = "1"
 
+[target.'cfg(windows)'.dependencies]
+# File IDs, to recognise a file after a rename (std's are unstable). The
+# version and features the lockfile already builds for interprocess and tokio.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 [build-dependencies]
 pyo3-build-config = "0.30"

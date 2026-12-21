@@ -3031,6 +3031,10 @@ fn view_layers_saved_viewpoints_and_atomic_cold_validate() {
     let path = dir.join("checkpoint.blend");
     std::fs::write(&path, b"an older checkpoint").unwrap();
     let path_str = path.to_str().unwrap();
+    mcp.ok(
+        "exec",
+        json!({"code": "C.preferences.filepaths.save_version = 1"}),
+    );
     let saved = mcp.ok(
         "file",
         json!({"action": "save_copy", "path": path_str, "atomic": true}),
@@ -3056,9 +3060,13 @@ fn view_layers_saved_viewpoints_and_atomic_cold_validate() {
         .unwrap()
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n != "checkpoint.blend")
+        .filter(|n| n != "checkpoint.blend" && n != "checkpoint.blend1")
         .collect();
     assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+    assert_eq!(
+        std::fs::read(dir.join("checkpoint.blend1")).unwrap(),
+        b"an older checkpoint"
+    );
     let info = mcp.ok("file", json!({}));
     assert!(info.text.contains("<never saved>"), "{}", info.text);
 
@@ -8621,6 +8629,382 @@ fn misspelt_arguments_and_lossy_steps_are_refused() {
     );
     let groups = exec(&mut mcp, "print(len(C.view_layer.lightgroups))");
     assert!(groups.contains('0'), "{groups}");
+
+    mcp.ok("session", json!({"action": "close"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn atomic_saves_keep_the_previous_file_as_the_backup() {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    fn exec(mcp: &mut Mcp, code: &str) -> String {
+        mcp.ok("exec", json!({"code": code})).text
+    }
+    fn take(mcp: &mut Mcp, name: &str) {
+        exec(mcp, &format!("C.scene.name = '{name}'"));
+    }
+    fn versions(mcp: &mut Mcp, n: u32) {
+        exec(mcp, &format!("C.preferences.filepaths.save_version = {n}"));
+    }
+    /// Save Versions and the preferences' unsaved flag, which saves restore.
+    fn prefs(mcp: &mut Mcp) -> String {
+        mcp.ok(
+            "exec",
+            json!({"read_only": true, "code": "(C.preferences.filepaths.save_version, C.preferences.is_dirty)"}),
+        )
+        .text
+    }
+    fn save(mcp: &mut Mcp, action: &str, path: &Path) -> Outcome {
+        mcp.call(
+            "file",
+            json!({"action": action, "path": path.to_str().unwrap(), "atomic": true}),
+        )
+    }
+    /// Every entry of `dir` with its bytes (None for a directory).
+    fn snapshot(dir: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                let bytes = e.path().is_file().then(|| std::fs::read(e.path()).unwrap());
+                (e.file_name().to_string_lossy().into_owned(), bytes)
+            })
+            .collect()
+    }
+    fn names(dir: &Path) -> Vec<String> {
+        snapshot(dir).into_keys().collect()
+    }
+    fn read(p: &Path) -> Vec<u8> {
+        std::fs::read(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+    }
+    /// The scene name a separate, factory-default Blender reads from a copy
+    /// of `file` (validate only takes .blend paths, so backups are copied).
+    fn cold_scene(mcp: &mut Mcp, file: &Path, reads: &Path) -> String {
+        let n = std::fs::read_dir(reads).unwrap().count();
+        let copy: PathBuf = reads.join(format!("read{n}.blend"));
+        std::fs::copy(file, &copy).unwrap();
+        assert_eq!(read(&copy), read(file));
+        let out = mcp.ok(
+            "file",
+            json!({"action": "validate", "path": copy.to_str().unwrap(), "cold_reopen": true}),
+        );
+        assert_eq!(out.data["valid"], true, "{}", out.text);
+        out.data["cold_reopen"]["scene"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+    fn saves_started(mcp: &mut Mcp) -> String {
+        exec(
+            mcp,
+            "import bpy\nprint('saves', len(bpy.app.driver_namespace['t41_saves']))",
+        )
+    }
+
+    // Full exec: the test registers save handlers to observe and interfere.
+    let mut mcp = Mcp::start_with(&["--exec", "full"]);
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("bmcp_e2e_backups_{}_{stamp}", std::process::id()));
+    assert!(!dir.exists(), "{} already exists", dir.display());
+    let saves = dir.join("saves");
+    let reads = dir.join("readback");
+    std::fs::create_dir_all(&saves).unwrap();
+    std::fs::create_dir_all(&reads).unwrap();
+    let work = saves.join("work.blend");
+    let backup = |p: &Path, n: u32| PathBuf::from(format!("{}{n}", p.display()));
+    exec(
+        &mut mcp,
+        "import bpy\nsaves = bpy.app.driver_namespace.setdefault('t41_saves', [])\nbpy.app.handlers.save_pre.append(lambda *a: saves.append(1))",
+    );
+    versions(&mut mcp, 1);
+
+    // First save into a new folder: nothing to back up, so no backup file.
+    take(&mut mcp, "Take_1");
+    let prefs_before = prefs(&mut mcp);
+    let first = save(&mut mcp, "save_as", &work);
+    assert!(!first.error, "{}", first.text);
+    assert_eq!(names(&saves), ["work.blend"], "{}", first.text);
+    assert_eq!(first.data["backup"], Value::Null, "{}", first.text);
+    assert_eq!(prefs(&mut mcp), prefs_before, "preferences restored");
+    assert_eq!(cold_scene(&mut mcp, &work, &reads), "Take_1");
+    let take1 = read(&work);
+
+    // Replacing it keeps the previous file as the backup.
+    take(&mut mcp, "Take_2");
+    let second = save(&mut mcp, "save_as", &work);
+    assert!(!second.error, "{}", second.text);
+    assert_eq!(names(&saves), ["work.blend", "work.blend1"]);
+    assert_eq!(
+        second.data["backup"],
+        backup(&work, 1).to_str().unwrap(),
+        "{}",
+        second.text
+    );
+    assert_eq!(read(&backup(&work, 1)), take1);
+    assert_eq!(cold_scene(&mut mcp, &backup(&work, 1), &reads), "Take_1");
+    assert_eq!(cold_scene(&mut mcp, &work, &reads), "Take_2");
+    assert_eq!(prefs(&mut mcp), prefs_before, "preferences restored");
+    let info = mcp.ok("file", json!({}));
+    assert!(
+        info.text.contains("work.blend") && info.text.contains("unsaved changes: no"),
+        "{}",
+        info.text
+    );
+    let take2 = read(&work);
+
+    // Save Versions 2 and 3 rotate the backups as Blender does.
+    versions(&mut mcp, 2);
+    take(&mut mcp, "Take_3");
+    assert!(!save(&mut mcp, "save_as", &work).error);
+    let take3 = read(&work);
+    versions(&mut mcp, 3);
+    take(&mut mcp, "Take_4");
+    assert!(!save(&mut mcp, "save_as", &work).error);
+    assert_eq!(
+        names(&saves),
+        ["work.blend", "work.blend1", "work.blend2", "work.blend3"]
+    );
+    assert_eq!(read(&backup(&work, 1)), take3);
+    assert_eq!(read(&backup(&work, 2)), take2);
+    assert_eq!(read(&backup(&work, 3)), take1);
+    let take4 = read(&work);
+    // With every slot taken, the oldest version goes and nothing is left over.
+    take(&mut mcp, "Take_5");
+    let prefs_three = prefs(&mut mcp);
+    let fifth = save(&mut mcp, "save_as", &work);
+    assert!(!fifth.error, "{}", fifth.text);
+    assert_eq!(
+        names(&saves),
+        ["work.blend", "work.blend1", "work.blend2", "work.blend3"],
+        "{}",
+        fifth.text
+    );
+    assert_eq!(read(&backup(&work, 1)), take4);
+    assert_eq!(read(&backup(&work, 2)), take3);
+    assert_eq!(read(&backup(&work, 3)), take2);
+    assert_eq!(cold_scene(&mut mcp, &backup(&work, 1), &reads), "Take_4");
+    assert_eq!(cold_scene(&mut mcp, &backup(&work, 3), &reads), "Take_2");
+    assert_eq!(cold_scene(&mut mcp, &work, &reads), "Take_5");
+    assert_eq!(prefs(&mut mcp), prefs_three, "preferences restored");
+
+    // A backup another program holds open cannot move: with three versions
+    // kept, the save is refused and the file and every backup stay put.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let before = snapshot(&saves);
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ only: no rename or delete.
+            .open(backup(&work, 1))
+            .unwrap();
+        take(&mut mcp, "Take_Locked_Backup");
+        let locked = save(&mut mcp, "save_as", &work);
+        drop(lock);
+        assert!(locked.error, "{}", locked.text);
+        assert!(
+            locked.text.contains("nothing was saved")
+                && locked
+                    .text
+                    .contains("move(s) this save had made among the backups were undone")
+                && !locked.text.contains("unchanged"),
+            "{}",
+            locked.text
+        );
+        assert_eq!(snapshot(&saves), before, "{}", locked.text);
+        assert_eq!(prefs(&mut mcp), prefs_three, "preferences restored");
+    }
+
+    // Save Versions 0 keeps no new backup and leaves older ones alone.
+    versions(&mut mcp, 0);
+    take(&mut mcp, "Take_6");
+    let sixth = save(&mut mcp, "save_as", &work);
+    assert!(!sixth.error, "{}", sixth.text);
+    assert_eq!(sixth.data["backup"], Value::Null, "{}", sixth.text);
+    assert_eq!(read(&backup(&work, 1)), take4);
+    assert_eq!(read(&backup(&work, 3)), take2);
+    assert_eq!(cold_scene(&mut mcp, &work, &reads), "Take_6");
+    for n in 1..=3 {
+        std::fs::remove_file(backup(&work, n)).unwrap();
+    }
+    versions(&mut mcp, 1);
+
+    // save_copy keeps a backup too, like Blender's own save_as copy=True.
+    let copy = saves.join("copy.blend");
+    take(&mut mcp, "Copy_1");
+    let c1 = save(&mut mcp, "save_copy", &copy);
+    assert!(!c1.error, "{}", c1.text);
+    assert!(!backup(&copy, 1).exists(), "{}", c1.text);
+    let copy1 = read(&copy);
+    take(&mut mcp, "Copy_2");
+    let c2 = save(&mut mcp, "save_copy", &copy);
+    assert!(!c2.error, "{}", c2.text);
+    assert_eq!(read(&backup(&copy, 1)), copy1);
+    assert_eq!(cold_scene(&mut mcp, &backup(&copy, 1), &reads), "Copy_1");
+    assert_eq!(cold_scene(&mut mcp, &copy, &reads), "Copy_2");
+    let info = mcp.ok("file", json!({}));
+    assert!(info.text.contains("work.blend"), "{}", info.text);
+
+    // Blender's own (non-atomic) save_as does the same.
+    let plain = saves.join("plain.blend");
+    take(&mut mcp, "Plain_1");
+    mcp.ok(
+        "file",
+        json!({"action": "save_as", "path": plain.to_str().unwrap()}),
+    );
+    assert!(!backup(&plain, 1).exists());
+    let plain1 = read(&plain);
+    take(&mut mcp, "Plain_2");
+    mcp.ok(
+        "file",
+        json!({"action": "save_as", "path": plain.to_str().unwrap()}),
+    );
+    assert_eq!(read(&backup(&plain, 1)), plain1);
+    // Back to the atomic working file for the failure cases.
+    take(&mut mcp, "Take_6");
+    assert!(!save(&mut mcp, "save_as", &work).error);
+    let before_failures = snapshot(&saves);
+
+    // A directory where the backup would go is refused before Blender
+    // writes anything: the target and the directory stay as they were.
+    let blocked = saves.join("blocked.blend");
+    take(&mut mcp, "Blocked_1");
+    assert!(!save(&mut mcp, "save_copy", &blocked).error);
+    std::fs::create_dir(backup(&blocked, 1)).unwrap();
+    std::fs::write(backup(&blocked, 1).join("keep.txt"), b"keep").unwrap();
+    let held = snapshot(&saves);
+    take(&mut mcp, "Blocked_2");
+    let started = saves_started(&mut mcp);
+    let refused = save(&mut mcp, "save_copy", &blocked);
+    assert!(refused.error, "{}", refused.text);
+    assert!(refused.text.contains("blocked.blend1"), "{}", refused.text);
+    assert_eq!(
+        saves_started(&mut mcp),
+        started,
+        "Blender was asked to write"
+    );
+    assert_eq!(snapshot(&saves), held, "{}", refused.text);
+    assert_eq!(read(&backup(&blocked, 1).join("keep.txt")), b"keep");
+    std::fs::remove_dir_all(backup(&blocked, 1)).unwrap();
+
+    // The same, when the directory appears while Blender is writing: the
+    // folder is checked again before anything moves.
+    let appears = backup(&blocked, 1);
+    exec(
+        &mut mcp,
+        &format!(
+            "import bpy, os\nx = {:?}\ndef block(*a):\n    if not os.path.exists(x):\n        os.mkdir(x)\n        open(os.path.join(x, 'keep.txt'), 'w').write('keep')\nbpy.app.handlers.save_pre.append(block)",
+            appears.to_str().unwrap()
+        ),
+    );
+    let blocked_bytes = read(&blocked);
+    take(&mut mcp, "Blocked_3");
+    let raced = save(&mut mcp, "save_copy", &blocked);
+    exec(
+        &mut mcp,
+        "import bpy\nbpy.app.handlers.save_pre[:] = [h for h in bpy.app.handlers.save_pre if h.__name__ != 'block']",
+    );
+    assert!(raced.error, "{}", raced.text);
+    assert!(raced.text.contains("not a regular file"), "{}", raced.text);
+    assert_eq!(read(&blocked), blocked_bytes);
+    assert_eq!(read(&appears.join("keep.txt")), b"keep");
+    std::fs::remove_dir_all(&appears).unwrap();
+    std::fs::remove_file(&blocked).unwrap();
+    assert_eq!(snapshot(&saves), before_failures);
+
+    // A read-only target is refused; nothing in the folder changes.
+    let writable = std::fs::metadata(&work).unwrap().permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(&work, read_only).unwrap();
+    take(&mut mcp, "Take_RO");
+    let ro = save(&mut mcp, "save_as", &work);
+    std::fs::set_permissions(&work, writable).unwrap();
+    assert!(ro.error && ro.text.contains("is read-only"), "{}", ro.text);
+    assert_eq!(snapshot(&saves), before_failures, "{}", ro.text);
+
+    // A target another program holds open cannot be replaced: the save
+    // fails, and the target, its backups and the folder stay as they were.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ only: no rename or delete over it.
+            .open(&work)
+            .unwrap();
+        take(&mut mcp, "Take_Locked");
+        let locked = save(&mut mcp, "save_as", &work);
+        drop(lock);
+        assert!(locked.error, "{}", locked.text);
+        assert_eq!(snapshot(&saves), before_failures, "{}", locked.text);
+    }
+    assert_eq!(cold_scene(&mut mcp, &work, &reads), "Take_6");
+
+    // The file is in place but Blender cannot make it the working file (its
+    // own temporary name is taken): the error says what is on disk.
+    let other = saves.join("other.blend");
+    take(&mut mcp, "Other_1");
+    assert!(!save(&mut mcp, "save_copy", &other).error);
+    let other1 = read(&other);
+    let blender_tmp = PathBuf::from(format!("{}@", other.display()));
+    std::fs::create_dir(&blender_tmp).unwrap();
+    take(&mut mcp, "Other_2");
+    let prefs_before = prefs(&mut mcp);
+    let stuck = save(&mut mcp, "save_as", &other);
+    std::fs::remove_dir(&blender_tmp).unwrap();
+    assert!(stuck.error, "{}", stuck.text);
+    let kept = backup(&other, 1);
+    for part in [
+        format!("{} was saved", other.display()),
+        format!("the previous file is kept as {}", kept.display()),
+        "could not make it the working file".to_string(),
+        format!("still {}", work.display()),
+    ] {
+        assert!(stuck.text.contains(&part), "{part}: {}", stuck.text);
+    }
+    assert_eq!(read(&kept), other1);
+    assert_eq!(cold_scene(&mut mcp, &other, &reads), "Other_2");
+    assert_eq!(prefs(&mut mcp), prefs_before, "preferences restored");
+    let info = mcp.ok("file", json!({}));
+    assert!(
+        info.text.contains("work.blend") && info.text.contains("unsaved changes: yes"),
+        "{}",
+        info.text
+    );
+    assert!(stuck.text.contains("unsaved"), "{}", stuck.text);
+
+    // The same from a clean working file: the error does not claim
+    // unsaved changes that file info does not show.
+    assert!(!save(&mut mcp, "save_as", &work).error);
+    let info = mcp.ok("file", json!({}));
+    assert!(info.text.contains("unsaved changes: no"), "{}", info.text);
+    std::fs::create_dir(&blender_tmp).unwrap();
+    let clean = save(&mut mcp, "save_as", &other);
+    std::fs::remove_dir(&blender_tmp).unwrap();
+    assert!(clean.error, "{}", clean.text);
+    assert!(
+        clean.text.contains(&format!("still {}", work.display())),
+        "{}",
+        clean.text
+    );
+    assert!(!clean.text.contains("unsaved"), "{}", clean.text);
+    let info = mcp.ok("file", json!({}));
+    assert!(
+        info.text.contains("work.blend") && info.text.contains("unsaved changes: no"),
+        "{}",
+        info.text
+    );
 
     mcp.ok("session", json!({"action": "close"}));
     std::fs::remove_dir_all(&dir).unwrap();
