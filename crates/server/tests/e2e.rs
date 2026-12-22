@@ -14157,3 +14157,1388 @@ hook.append(on_frame)
     mcp.ok("session", json!({"action": "close"}));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Starts Blender with an empty scene and wipe(), mesh(name, parent) and
+/// empty(name, fbx_type, parent) for the exec calls that follow. in_file(path)
+/// prints what Blender's own FBX parser finds: each parent, the type of its
+/// node attribute and its children in the order of the connections.
+fn lod_session(tag: &str) -> (Mcp, std::path::PathBuf) {
+    let mut mcp = Mcp::start_with(&["--exec", "full"]);
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+import builtins, json
+def wipe():
+    for o in list(D.objects):
+        D.objects.remove(o)
+    for c in list(D.collections):
+        D.collections.remove(c)
+def add(name, data, parent, coll):
+    o = D.objects.new(name, data)
+    (coll or C.scene.collection).objects.link(o)
+    o.parent = parent
+    return o
+def mesh(name, parent=None, coll=None):
+    me = D.meshes.new(name)
+    me.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0)], [], [(0, 1, 2)])
+    return add(name, me, parent, coll)
+def empty(name, kind=None, parent=None, coll=None):
+    o = add(name, None, parent, coll)
+    if kind is not None:
+        o["fbx_type"] = kind
+    return o
+def in_file(path):
+    from io_scene_fbx import parse_fbx
+    root = parse_fbx.parse(path)[0]
+    part = {e.id: e.elems for e in root.elems}
+    names = {e.props[0]: e.props[1].split(b"\0")[0].decode() for e in part[b"Objects"] if e.id == b"Model"}
+    kinds = {e.props[0]: e.props[2].decode() for e in part[b"Objects"] if e.id == b"NodeAttribute"}
+    out = {}
+    for c in part[b"Connections"]:
+        child, parent = c.props[1:3]
+        if parent in names or parent == 0:
+            row = out.setdefault(names.get(parent, ""), [None, []])
+            if child in kinds:
+                row[0] = kinds[child]
+            elif child in names:
+                row[1].append(names[child])
+    print("FILE" + json.dumps(out))
+for f in (wipe, add, mesh, empty, in_file):
+    setattr(builtins, f.__name__, f)
+wipe()
+"#}),
+    );
+    let dir = std::env::temp_dir().join(format!("bmcp_lod_{tag}_{}", std::process::id()));
+    (mcp, dir)
+}
+
+/// Exports with the Unreal preset; extra goes into the call.
+fn unreal_export(mcp: &mut Mcp, path: &std::path::Path, extra: Value) -> Outcome {
+    let mut args = json!({"action": "export", "path": path, "preset": "unreal"});
+    for (k, v) in extra.as_object().unwrap() {
+        args[k] = v.clone();
+    }
+    mcp.ok("file", args)
+}
+
+/// What Blender's parser finds in the file, see lod_session.
+fn fbx_tree(mcp: &mut Mcp, path: &std::path::Path) -> Value {
+    let code = format!("in_file({:?})", path.to_str().unwrap());
+    let out = mcp.ok("exec", json!({"code": code}));
+    let line = out.text.lines().find_map(|l| l.strip_prefix("FILE"));
+    serde_json::from_str(line.unwrap_or_else(|| panic!("{}", out.text))).unwrap()
+}
+
+/// The warnings of a reply, which its text has to repeat, and no others.
+fn lod_warnings(out: &Outcome) -> Vec<String> {
+    let list = out.data["warnings"].as_array().cloned().unwrap_or_default();
+    let list: Vec<String> = list.iter().map(|w| w.as_str().unwrap().into()).collect();
+    for w in &list {
+        assert!(
+            out.text.contains(&format!("\nWarning: {w}")),
+            "{}",
+            out.text
+        );
+    }
+    assert_eq!(
+        out.text.matches("Warning: ").count(),
+        list.len(),
+        "{}",
+        out.text
+    );
+    list
+}
+
+/// The reported group of that name (null: no parent) and its issue codes.
+fn lod_group(out: &Outcome, name: Value) -> (Value, Vec<String>) {
+    let groups = out.data["lod_groups"].as_array();
+    let groups = groups.unwrap_or_else(|| panic!("no lod_groups: {}", out.data));
+    let found: Vec<&Value> = groups.iter().filter(|g| g["name"] == name).collect();
+    assert_eq!(found.len(), 1, "{name}: {}", out.data["lod_groups"]);
+    let issues = found[0]["issues"].as_array().unwrap().iter();
+    let codes = issues.map(|i| i["code"].as_str().unwrap().into()).collect();
+    (found[0].clone(), codes)
+}
+
+/// Only an Empty whose fbx_type is exactly LodGroup becomes an LOD group in
+/// the file. Groups are reported from the file, without a word when right.
+#[test]
+#[ignore = "needs Blender installed"]
+fn unreal_lod_groups_need_the_exact_type() {
+    let (mut mcp, dir) = lod_session("type");
+    let path = dir.join("scene.fbx");
+    let exec = |mcp: &mut Mcp, code: &str| mcp.ok("exec", json!({"code": code})).text;
+
+    // Valid, whatever the order the levels were made in.
+    exec(
+        &mut mcp,
+        "e = empty('Crate', 'LodGroup')\nfor n in (2, 0, 1):\n    mesh(f'Crate_LOD{n}', e)\nmesh('UCX_Crate_00')\nmesh('Table')\nempty('Spot')\nD.objects['Table'].select_set(True)",
+    );
+    let state = "print([(o.name, o.select_get(), o.parent and o.parent.name, dict(o.items())) for o in D.objects], len(D.meshes), len(D.collections), C.view_layer.objects.active)";
+    let before = exec(&mut mcp, state);
+    let out = unreal_export(&mut mcp, &path, json!({"verify_reimport": true}));
+    assert_eq!(exec(&mut mcp, state), before, "the scene changed");
+    assert_eq!(
+        fbx_tree(&mut mcp, &path)["Crate"],
+        json!(["LodGroup", ["Crate_LOD0", "Crate_LOD1", "Crate_LOD2"]])
+    );
+    assert_eq!(
+        out.data["lod_groups"],
+        json!([{"name": "Crate", "type": "LodGroup", "order_checked": true, "child_count": 3,
+                "children": [{"name": "Crate_LOD0", "lod": 0}, {"name": "Crate_LOD1", "lod": 1},
+                             {"name": "Crate_LOD2", "lod": 2}],
+                "issues": []}])
+    );
+    assert_eq!(out.data["verify"]["parity"], true, "{}", out.text);
+    assert!(lod_warnings(&out).is_empty());
+    assert!(!out.text.contains("LOD"), "{}", out.text);
+
+    // Nothing about LODs: nothing to report. Names only look like levels.
+    exec(
+        &mut mcp,
+        "wipe()\nmesh('Table')\nmesh('Leg', empty('Set'))\nfor n in ('LOD0', 'MELOD1', 'Crate_LODs', 'Crate_LOD', 'Crate_LOD1_old', 'UCX_Crate_LOD0', 'MCDCX_Crate_LOD0'):\n    mesh(n)",
+    );
+    let out = unreal_export(&mut mcp, &path, json!({}));
+    assert_eq!(out.data["lod_groups"], json!([]));
+    assert!(lod_warnings(&out).is_empty());
+    assert!(!out.text.contains("LOD"), "{}", out.text);
+
+    // The type the exporter wrote is what counts: other spellings are kept
+    // as they are, and values that are not text become Null.
+    for (kind, written) in [
+        ("'LODGroup'", "LODGroup"),
+        ("'lod_group'", "lod_group"),
+        ("''", "Null"),
+        ("1", "Null"),
+        ("None", "Null"),
+    ] {
+        exec(
+            &mut mcp,
+            &format!(
+                "wipe()\ne = empty('Crate', {kind})\nmesh('Crate_LOD0', e)\nmesh('Crate_LOD1', e)"
+            ),
+        );
+        let out = unreal_export(&mut mcp, &path, json!({}));
+        let tree = fbx_tree(&mut mcp, &path);
+        assert_eq!(
+            tree["Crate"],
+            json!([written, ["Crate_LOD0", "Crate_LOD1"]])
+        );
+        let (group, codes) = lod_group(&out, json!("Crate"));
+        assert_eq!(codes, ["wrong_type"], "{kind}");
+        assert_eq!(group["type"], written);
+        let warnings = lod_warnings(&out);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("'Crate'")
+                && warnings[0].contains(&format!("'{written}'"))
+                && warnings[0].contains("fbx_type = \"LodGroup\"")
+                && warnings[0].contains("Crate_LOD0, Crate_LOD1"),
+            "{warnings:?}"
+        );
+    }
+    // A misspelt type is an attempt at a group even without level names.
+    exec(
+        &mut mcp,
+        "wipe()\ne = empty('Crate', 'Lodgroup')\nmesh('High', e)\nmesh('Low', e)",
+    );
+    let out = unreal_export(&mut mcp, &path, json!({}));
+    assert_eq!(lod_group(&out, json!("Crate")).1, ["wrong_type"]);
+    assert_eq!(lod_warnings(&out).len(), 1);
+
+    // A mesh as the parent, and no parent at all.
+    exec(
+        &mut mcp,
+        "wipe()\nmesh('Post_LOD1', mesh('Post'))\nmesh('Crate_LOD0.001')\nmesh('crate_lod1')",
+    );
+    let out = unreal_export(&mut mcp, &path, json!({}));
+    let (group, codes) = lod_group(&out, json!("Post"));
+    assert_eq!(
+        (group["type"].clone(), codes),
+        (json!("Mesh"), vec!["wrong_type".to_string()])
+    );
+    let (group, codes) = lod_group(&out, Value::Null);
+    assert_eq!(codes, ["no_parent"]);
+    assert_eq!(
+        group["children"],
+        json!([{"name": "Crate_LOD0.001", "lod": 0}, {"name": "crate_lod1", "lod": 1}])
+    );
+    let warnings = lod_warnings(&out);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("Crate_LOD0.001, crate_lod1 have no parent in the file")),
+        "{warnings:?}"
+    );
+
+    // Other presets and plain FBX exports are not checked.
+    for args in [json!({"preset": "unity"}), json!({"preset": null})] {
+        let out = unreal_export(&mut mcp, &path, args);
+        assert!(out.data.get("lod_groups").is_none(), "{}", out.data);
+        assert!(lod_warnings(&out).is_empty());
+    }
+
+    mcp.ok("session", json!({"action": "close"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Levels are read by position, and Blender orders them by object name:
+/// what is missing, doubled, out of order or in between is named.
+#[test]
+#[ignore = "needs Blender installed"]
+fn unreal_lod_levels_are_checked_in_file_order() {
+    let (mut mcp, dir) = lod_session("levels");
+    let path = dir.join("scene.fbx");
+    // Children of the group, the order they have in the file, the issues
+    // and what the warning says.
+    type Names = &'static [&'static str];
+    let cases: [(Names, Names, Names, Names); 9] = [
+        (&[], &[], &["empty"], &["'Crate' has no meshes"]),
+        (
+            &["Crate_LOD1", "Crate_LOD3"],
+            &["Crate_LOD1", "Crate_LOD3"],
+            &["missing"],
+            &["no LOD0, LOD2"],
+        ),
+        (
+            &["Crate_LOD0", "Crate_LOD1", "Lid_LOD1"],
+            &["Crate_LOD0", "Crate_LOD1", "Lid_LOD1"],
+            &["duplicate"],
+            &["more than one LOD1"],
+        ),
+        // Text order puts 10 before 2.
+        (
+            &[
+                "C_LOD0", "C_LOD1", "C_LOD2", "C_LOD3", "C_LOD4", "C_LOD5", "C_LOD6", "C_LOD7",
+                "C_LOD8", "C_LOD9", "C_LOD10",
+            ],
+            &[
+                "C_LOD0", "C_LOD1", "C_LOD10", "C_LOD2", "C_LOD3", "C_LOD4", "C_LOD5", "C_LOD6",
+                "C_LOD7", "C_LOD8", "C_LOD9",
+            ],
+            &["order"],
+            &["LOD0, LOD1, LOD10, LOD2", "_LOD02"],
+        ),
+        (
+            &["Low_LOD0", "High_LOD1"],
+            &["High_LOD1", "Low_LOD0"],
+            &["order"],
+            &["LOD1, LOD0"],
+        ),
+        (
+            &["Crate_LOD0", "Crate_LOD1", "Shadow"],
+            &["Crate_LOD0", "Crate_LOD1", "Shadow"],
+            &["unnumbered"],
+            &["Shadow"],
+        ),
+        // A gap is named by its ends, however wide.
+        (
+            &["C_LOD0", "C_LOD2000000000"],
+            &["C_LOD0", "C_LOD2000000000"],
+            &["missing"],
+            &["no LOD1 to LOD1999999999 with a mesh"],
+        ),
+        // No numbers at all: listed, but nothing to compare the order with.
+        (&["High", "Low"], &["High", "Low"], &[], &[]),
+        (&["C_LOD00", "C_LOD01"], &["C_LOD00", "C_LOD01"], &[], &[]),
+    ];
+    for (made, written, issues, says) in cases {
+        mcp.ok(
+            "exec",
+            json!({"code": format!("wipe()\ne = empty('Crate', 'LodGroup')\nfor n in {made:?}:\n    mesh(n, e)")}),
+        );
+        let out = unreal_export(&mut mcp, &path, json!({}));
+        let tree = fbx_tree(&mut mcp, &path);
+        assert_eq!(tree["Crate"], json!(["LodGroup", written]));
+        let (group, codes) = lod_group(&out, json!("Crate"));
+        let names = group["children"].as_array().unwrap().iter();
+        let names: Vec<&str> = names.map(|c| c["name"].as_str().unwrap()).collect();
+        assert_eq!(names, written);
+        assert_eq!(codes, issues, "{made:?}: {group}");
+        assert_eq!(
+            group["order_checked"],
+            json!(made.iter().any(|n| n.contains("_LOD")))
+        );
+        let warnings = lod_warnings(&out);
+        assert_eq!(
+            warnings.len(),
+            usize::from(!issues.is_empty()),
+            "{warnings:?}"
+        );
+        for part in says {
+            assert!(warnings[0].contains(part), "{part}: {warnings:?}");
+        }
+    }
+
+    // A level can be an Empty with meshes in it. One without is no level,
+    // and neither is a mesh below another level.
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+wipe()
+e = empty("Good", "LodGroup")
+top = empty("Good_LOD0", None, e)
+mesh("Body", top)
+mesh("Lid", empty("Parts", None, top))
+mesh("Good_LOD1", e)
+empty("SOCKET_Top", None, e)
+e = empty("Hollow", "LodGroup")
+mesh("Hollow_LOD0", e)
+empty("Hollow_LOD1", None, e)
+mesh("Hollow_LOD2", e)
+e = empty("Chain", "LodGroup")
+mesh("Chain_LOD1", mesh("Chain_LOD0", e))
+"#}),
+    );
+    let out = unreal_export(&mut mcp, &path, json!({}));
+    assert_eq!(lod_group(&out, json!("Good")).1, [""; 0]);
+    assert_eq!(lod_group(&out, json!("Hollow")).1, ["missing"]);
+    assert_eq!(lod_group(&out, json!("Chain")).1, ["nested"]);
+    let warnings = lod_warnings(&out);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("Chain_LOD1") && w.contains("'Chain'")),
+        "{warnings:?}"
+    );
+
+    // Long lists are cut, the ones with problems come first.
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+wipe()
+for i in range(100):
+    mesh(f"A{i:03}_LOD0", empty(f"A{i:03}", "LodGroup"))
+for i in range(12):
+    empty(f"B{i:03}", "LodGroup")
+for i in range(103):
+    mesh(f"C{i:03}_LOD0")
+"#}),
+    );
+    let out = unreal_export(&mut mcp, &path, json!({}));
+    assert_eq!(out.data["lod_groups"].as_array().unwrap().len(), 100);
+    assert_eq!(out.data["lod_groups_total"], 113);
+    let (group, _) = lod_group(&out, Value::Null);
+    assert_eq!(group["child_count"], 103);
+    assert_eq!(group["children"].as_array().unwrap().len(), 100);
+    let warnings = lod_warnings(&out);
+    assert_eq!(warnings.len(), 11, "{warnings:?}");
+    assert_eq!(
+        warnings[10],
+        "3 more LOD groups have problems, see lod_groups."
+    );
+    let out = unreal_export(&mut mcp, &path, json!({"objects": ["C*"]}));
+    assert!(
+        lod_warnings(&out)[0].starts_with("C000_LOD0, "),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("C007_LOD0 and 95 more have no parent"),
+        "{}",
+        out.text
+    );
+
+    mcp.ok("session", json!({"action": "close"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A group that exists in Blender and not in the file: the reply says which
+/// one and why. A file that cannot be checked is still an export.
+#[test]
+#[ignore = "needs Blender installed"]
+fn unreal_lod_groups_left_out_of_the_file_are_named() {
+    let (mut mcp, dir) = lod_session("left_out");
+    let path = dir.join("scene.fbx");
+    let exec = |mcp: &mut Mcp, code: &str| mcp.ok("exec", json!({"code": code})).text;
+    let build =
+        "wipe()\ne = empty('Crate', 'LodGroup')\nmesh('Crate_LOD0', e)\nmesh('Crate_LOD1', e)\n";
+    let left_out = |out: &Outcome| {
+        let (group, codes) = lod_group(out, Value::Null);
+        assert_eq!(codes, ["parent_left_out"], "{group}");
+        let warnings = lod_warnings(out);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("Crate_LOD0, Crate_LOD1 "),
+            "{warnings:?}"
+        );
+        (group, warnings[0].clone())
+    };
+
+    // The parent was not asked for, is of a type that was not, or is in a
+    // collection the view layer excludes.
+    exec(&mut mcp, build);
+    let out = unreal_export(&mut mcp, &path, json!({"objects": ["Crate_LOD*"]}));
+    assert_eq!(
+        fbx_tree(&mut mcp, &path)[""],
+        json!([null, ["Crate_LOD0", "Crate_LOD1"]])
+    );
+    let (group, w) = left_out(&out);
+    assert_eq!(
+        group["blender_parent"],
+        json!({"name": "Crate", "type": "EMPTY", "fbx_type": "LodGroup"})
+    );
+    assert!(
+        w.contains("LodGroup 'Crate'") && w.contains("not among the exported objects"),
+        "{w}"
+    );
+    let out = unreal_export(
+        &mut mcp,
+        &path,
+        json!({"options": {"object_types": ["MESH"]}}),
+    );
+    let (_, w) = left_out(&out);
+    assert!(
+        w.contains("LodGroup 'Crate'") && w.contains("object_types has no EMPTY"),
+        "{w}"
+    );
+    exec(
+        &mut mcp,
+        "ex = D.collections.new('Ex')\nC.scene.collection.children.link(ex)\ne = D.objects['Crate']\nC.scene.collection.objects.unlink(e)\nex.objects.link(e)\nC.view_layer.layer_collection.children['Ex'].exclude = True",
+    );
+    let out = unreal_export(&mut mcp, &path, json!({}));
+    assert!(left_out(&out).1.contains("not among the exported objects"));
+    // One that is no group either would not have helped as it is.
+    exec(&mut mcp, &build.replace("LodGroup", "LODGroup"));
+    let out = unreal_export(&mut mcp, &path, json!({"objects": ["Crate_LOD*"]}));
+    let (group, w) = left_out(&out);
+    assert_eq!(group["blender_parent"]["fbx_type"], "LODGroup");
+    assert!(
+        w.contains("'Crate'") && w.contains("fbx_type = \"LodGroup\""),
+        "{w}"
+    );
+    // Only the levels are left out: the group is there, and empty.
+    exec(&mut mcp, build);
+    let out = unreal_export(&mut mcp, &path, json!({"objects": ["Crate"]}));
+    assert_eq!(lod_group(&out, json!("Crate")).1, ["empty"]);
+
+    // Skinned meshes: the exporter cuts the parenting to the rig itself, not
+    // the one to a group under it.
+    let rig = r#"
+wipe()
+rig = add("Rig", D.armatures.new("Rig"), None, None)
+C.view_layer.objects.active = rig
+bpy.ops.object.mode_set(mode="EDIT")
+rig.data.edit_bones.new("root").tail = (0, 0, 1)
+bpy.ops.object.mode_set(mode="OBJECT")
+def skin(o):
+    o.vertex_groups.new(name="root").add([0, 1, 2], 1, "REPLACE")
+    o.modifiers.new("Rig", "ARMATURE").object = rig
+"#;
+    exec(
+        &mut mcp,
+        &format!(
+            "{rig}e = empty('Crate', 'LodGroup', rig)\nfor n in (0, 1):\n    skin(mesh(f'Crate_LOD{{n}}', e))"
+        ),
+    );
+    let out = unreal_export(&mut mcp, &path, json!({}));
+    assert_eq!(lod_group(&out, json!("Crate")).1, [""; 0]);
+    assert!(lod_warnings(&out).is_empty(), "{}", out.text);
+    exec(
+        &mut mcp,
+        &format!("{rig}for n in (0, 1):\n    skin(mesh(f'Crate_LOD{{n}}', rig))"),
+    );
+    let out = unreal_export(&mut mcp, &path, json!({}));
+    let (group, w) = left_out(&out);
+    assert_eq!(
+        group["blender_parent"],
+        json!({"name": "Rig", "type": "ARMATURE", "fbx_type": null})
+    );
+    assert!(w.contains("does not write this parenting"), "{w}");
+
+    // Blender writes a collection instance flat: the levels end up beside
+    // their group. The original keeps its own.
+    exec(
+        &mut mcp,
+        "wipe()\nlib = D.collections.new('Lib')\ne = empty('Crate', 'LodGroup', None, lib)\nmesh('Crate_LOD0', e, lib)\nmesh('Crate_LOD1', e, lib)\nC.scene.collection.children.link(lib)\ni = empty('Copy')\ni.instance_type, i.instance_collection = 'COLLECTION', lib\ntable = D.collections.new('Plain')\nmesh('Table', None, table)\ni = empty('Tables')\ni.instance_type, i.instance_collection = 'COLLECTION', table",
+    );
+    let out = unreal_export(&mut mcp, &path, json!({}));
+    let tree = fbx_tree(&mut mcp, &path);
+    assert_eq!(tree["Copy"][1].as_array().unwrap().len(), 3, "{tree}");
+    assert_eq!(lod_group(&out, json!("Crate")).1, [""; 0]);
+    assert_eq!(lod_group(&out, json!("Copy")).1, ["instanced"]);
+    assert_eq!(out.data["lod_groups_total"], 2);
+    let warnings = lod_warnings(&out);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("'Copy'") && warnings[0].contains("real objects"),
+        "{warnings:?}"
+    );
+
+    // Linked objects carry their library's name in the file.
+    let library = dir.join("library.blend");
+    exec(
+        &mut mcp,
+        &format!(
+            "path = {:?}\n{build}D.libraries.write(path, set(D.objects))\nwipe()\nwith D.libraries.load(path, link=True) as (have, get):\n    get.objects = have.objects\nfor o in get.objects:\n    C.scene.collection.objects.link(o)",
+            library.to_str().unwrap()
+        ),
+    );
+    let out = unreal_export(&mut mcp, &path, json!({}));
+    let (group, codes) = lod_group(&out, json!("Crate_L_library.blend"));
+    assert_eq!(codes, [""; 0]);
+    assert_eq!(
+        group["children"][1],
+        json!({"name": "Crate_LOD1_L_library.blend", "lod": 1})
+    );
+
+    // batch_mode writes other files than the one at the path.
+    exec(&mut mcp, build);
+    let out = unreal_export(&mut mcp, &path, json!({"options": {"batch_mode": "SCENE"}}));
+    assert_eq!(out.data["lod_groups"], Value::Null);
+    let why = out.data["lod_groups_unchecked"].as_str().unwrap();
+    assert!(why.contains("batch_mode"), "{why}");
+    assert!(
+        out.text
+            .contains(&format!("\nLOD groups were not checked: {why}")),
+        "{}",
+        out.text
+    );
+    assert!(lod_warnings(&out).is_empty());
+
+    mcp.ok("session", json!({"action": "close"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Builds a scene, exports it and compares the issue codes over all groups,
+/// sorted, and that one warning has all of says. No codes: no warning.
+fn lod_case(
+    mcp: &mut Mcp,
+    path: &std::path::Path,
+    (build, extra): (&str, Value),
+    codes: &[&str],
+    says: &[&str],
+) -> Outcome {
+    mcp.ok("exec", json!({"code": format!("wipe()\n{build}")}));
+    let out = unreal_export(mcp, path, extra);
+    let groups = out.data["lod_groups"].as_array().unwrap().iter();
+    let issues = groups.flat_map(|g| g["issues"].as_array().unwrap());
+    let mut found: Vec<&str> = issues.map(|i| i["code"].as_str().unwrap()).collect();
+    found.sort_unstable();
+    assert_eq!(found, codes, "{build}\n{}", out.text);
+    let warnings = lod_warnings(&out);
+    assert_eq!(warnings.is_empty(), codes.is_empty(), "{build}");
+    let all = |w: &String| says.iter().all(|s| w.contains(s));
+    assert!(
+        codes.is_empty() || warnings.iter().any(all),
+        "{build}\n{says:?}: {warnings:?}"
+    );
+    out
+}
+
+/// Every mesh in an LOD group is geometry of the level it is under, so
+/// collision belongs beside the group. Empties only sort meshes into levels.
+#[test]
+#[ignore = "needs Blender installed"]
+fn unreal_lod_groups_hold_only_their_levels() {
+    let (mut mcp, dir) = lod_session("inside");
+    let path = dir.join("scene.fbx");
+    let mut check = |build: &str, codes: &[&str], says: &[&str]| {
+        lod_case(&mut mcp, &path, (build, json!({})), codes, says)
+    };
+    let group = "e = empty('Crate', 'LodGroup')\n";
+    let valid = format!("{group}mesh('Crate_LOD0', e)\nmesh('Crate_LOD1', e)\n");
+
+    // Collision after the levels, before them, without numbered ones, alone
+    // and below a level.
+    for name in [
+        "UCX_Crate_00",
+        "UBX_Crate",
+        "USP_Crate_00",
+        "UCP_Crate_00",
+        "ucx_crate",
+        "MCDCX_Crate_00",
+        "UCX_Crate_LOD0",
+    ] {
+        check(
+            &format!("{valid}mesh('{name}', e)"),
+            &["collision"],
+            &[
+                "LOD group 'Crate'",
+                name,
+                "beside the group",
+                "UCX_Crate_00",
+            ],
+        );
+    }
+    let before = format!("{group}mesh('Wagon_LOD0', e)\nmesh('UCX_Crate_00', e)");
+    check(&before, &["collision"], &[": UCX_Crate_00."]);
+    let plain = format!("{group}mesh('High', e)\nmesh('Low', e)\nmesh('UCX_Crate_00', e)");
+    check(&plain, &["collision"], &[": UCX_Crate_00."]);
+    let alone = format!("{group}mesh('UCX_Crate_00', e)");
+    check(
+        &alone,
+        &["collision", "empty"],
+        &[": UCX_Crate_00.", "no meshes for its levels"],
+    );
+    let below = format!("{valid}mesh('UCX_Crate_00', D.objects['Crate_LOD0'])");
+    check(&below, &["collision"], &[": UCX_Crate_00."]);
+    // Beside the group is where it belongs, under any name Unreal takes.
+    for name in [
+        "UCX_Crate",
+        "UCX_Crate_00",
+        "UCX_Crate_LOD0",
+        "MCDCX_Crate_LOD0",
+    ] {
+        check(&format!("{valid}mesh('{name}')"), &[], &[]);
+    }
+    check(
+        "r = empty('Root')\ne = empty('Crate', 'LodGroup', r)\nmesh('Crate_LOD0', e)\nmesh('Crate_LOD1', e)\nmesh('UCX_Crate_00', r)",
+        &[],
+        &[],
+    );
+
+    // Empties for levels of several meshes, whatever they are called.
+    for name in ["LOD", "Level", "Crate_LOD_"] {
+        let out = check(
+            &format!(
+                "{group}a = empty('{name}0', None, e)\nb = empty('{name}1', None, e)\nmesh('Crate_LOD0', a)\nmesh('Lid_LOD0', a)\nmesh('Crate_LOD1', b)"
+            ),
+            &[],
+            &[],
+        );
+        let (crate_group, _) = lod_group(&out, json!("Crate"));
+        assert_eq!(
+            crate_group["children"][1],
+            json!({"name": format!("{name}1"), "lod": 1})
+        );
+        assert_eq!(crate_group["order_checked"], true);
+    }
+    // They still have to agree with their meshes and be in order.
+    for (build, code, says) in [
+        (
+            "a = empty('Parts', None, e)\nmesh('Crate_LOD0', a)\nmesh('Crate_LOD1', a)",
+            "nested",
+            "Crate_LOD1 (under Parts)",
+        ),
+        (
+            "mesh('Body_LOD1', empty('Crate_LOD0', None, e))\nmesh('Crate_LOD1', e)",
+            "nested",
+            "Body_LOD1 (under Crate_LOD0)",
+        ),
+        (
+            "mesh('Crate_LOD1', empty('LOD0', None, e))\nmesh('Crate_LOD0', empty('LOD1', None, e))",
+            "nested",
+            "Crate_LOD1 (under LOD0)",
+        ),
+        (
+            "mesh('Crate_LOD1', empty('High', None, e))\nmesh('Crate_LOD0', empty('Low', None, e))",
+            "order",
+            "LOD1, LOD0",
+        ),
+        (
+            "for i in range(11):\n    mesh(f'Part{i}', empty(f'LOD{i}', None, e))",
+            "order",
+            "LOD0, LOD1, LOD10, LOD2",
+        ),
+        (
+            "mesh('Crate_LOD1', mesh('Crate_LOD0', e))",
+            "nested",
+            "Crate_LOD1 (under Crate_LOD0)",
+        ),
+        (
+            "mesh('Crate_LOD0', mesh('Body', e))",
+            "nested",
+            "Crate_LOD0 (under Body)",
+        ),
+    ] {
+        check(&format!("{group}{build}"), &[code], &["'Crate'", says]);
+    }
+
+    // A group in a group is one level of the outer one.
+    let inner = "mesh('Crate_LOD0', e)\nmesh('Crate_LOD1', e)";
+    check(
+        &format!("e = empty('Crate', 'LodGroup', empty('Outer', 'LodGroup'))\n{inner}"),
+        &["nested_group"],
+        &["LOD group 'Outer'", ": Crate."],
+    );
+    check(
+        &format!(
+            "e = empty('Crate', 'LodGroup', empty('Lod', None, empty('Outer', 'LodGroup')))\n{inner}"
+        ),
+        &["nested_group"],
+        &["LOD group 'Outer'", ": Crate."],
+    );
+    check(
+        &format!("e = empty('Crate', 'LodGroup', empty('Root'))\n{inner}"),
+        &[],
+        &[],
+    );
+
+    // An Empty is no mesh, not even with fbx_type Mesh.
+    let dummy = format!("{group}empty('Crate_LOD0', 'Mesh', e)");
+    let out = check(&dummy, &["empty"], &["'Crate' has no meshes"]);
+    assert_eq!(out.data["lod_groups_total"], 1);
+    check("empty('Crate_LOD0', 'Mesh')", &[], &[]);
+    let gap = format!(
+        "{group}mesh('Crate_LOD0', e)\nempty('Crate_LOD1', 'Mesh', e)\nmesh('Crate_LOD2', e)"
+    );
+    check(&gap, &["missing"], &["no LOD1 with a mesh"]);
+
+    // A misspelt group without children, and types of any length.
+    let out = check(
+        "empty('Crate', 'LODGroup')",
+        &["empty", "wrong_type"],
+        &["does not read it as an LOD group"],
+    );
+    assert!(!out.text.contains("()"), "{}", out.text);
+    let huge = "'T' * (2 * 1024 * 1024)";
+    let size = |out: &Outcome| out.text.len() + out.data.to_string().len();
+    let out = check(
+        &format!("e = empty('Crate', {huge})\nmesh('Crate_LOD0', e)\nmesh('Crate_LOD1', e)"),
+        &["wrong_type"],
+        &[&format!("type '{}…'", "T".repeat(64))],
+    );
+    assert!(size(&out) < 5000, "{}", size(&out));
+    let out = check(&format!("{valid}empty('Other', {huge})"), &[], &[]);
+    assert!(size(&out) < 5000, "{}", size(&out));
+    // The children of all groups share one limit, the ones to fix first.
+    let many = "for g in range(30):\n    e = empty(f'G{g:02}', 'LodGroup' if g < 29 else 'Lodgroup')\n    for i in range(60):\n        mesh(f'G{g:02}_LOD{i:02}', e)";
+    let out = check(many, &["wrong_type"], &["'G29'"]);
+    let groups = out.data["lod_groups"].as_array().unwrap();
+    let rows = groups
+        .iter()
+        .map(|g| g["children"].as_array().unwrap().len());
+    assert_eq!((groups.len(), rows.sum::<usize>()), (30, 1000));
+    assert_eq!(
+        (&groups[0]["name"], &groups[29]["child_count"]),
+        (&json!("G29"), &json!(60))
+    );
+
+    mcp.ok("session", json!({"action": "close"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Numbers of any width count, too large ones are named. Linked objects are
+/// found by what the exporter calls them, never by a local object's name.
+#[test]
+#[ignore = "needs Blender installed"]
+fn unreal_lod_names_are_read_as_blender_wrote_them() {
+    let (mut mcp, dir) = lod_session("names");
+    let path = dir.join("scene.fbx");
+    mcp.ok(
+        "exec",
+        json!({"code": format!(r#"
+import builtins
+def link(name="library.blend"):
+    """Moves the objects of the scene to a library file and links them."""
+    path = {:?} + "/" + name
+    D.libraries.write(path, set(D.objects))
+    wipe()
+    for l in list(D.libraries):
+        D.libraries.remove(l)
+    with D.libraries.load(path, link=True) as (have, get):
+        get.objects = have.objects
+    for o in get.objects:
+        C.scene.collection.objects.link(o)
+builtins.link = link
+"#, dir.to_str().unwrap())}),
+    );
+    let mut check = |build: &str, extra: Value, codes: &[&str], says: &[&str]| {
+        lod_case(&mut mcp, &path, (build, extra), codes, says)
+    };
+    let levels = json!({"objects": ["*_LOD*"]});
+    let meshes = json!({"options": {"object_types": ["MESH"]}});
+    let group = "e = empty('Crate', 'LodGroup')\n";
+    // The parents that were left out, each with its levels.
+    let parents = |out: &Outcome| -> Vec<Value> {
+        let groups = out.data["lod_groups"].as_array().unwrap().iter();
+        let left = groups.filter(|g| g.get("blender_parent").is_some());
+        let mut left: Vec<Value> = left
+            .map(|g| {
+                let names = g["children"].as_array().unwrap().iter();
+                let names: Vec<&Value> = names.map(|c| &c["name"]).collect();
+                json!([g["blender_parent"], names])
+            })
+            .collect();
+        left.sort_by_key(Value::to_string);
+        left
+    };
+
+    // Padded and wide numbers.
+    let padded = format!("{group}mesh('Crate_LOD0000', e)\nmesh('Crate_LOD0001', e)");
+    let out = check(&padded, json!({}), &[], &[]);
+    let (found, _) = lod_group(&out, json!("Crate"));
+    assert_eq!(found["order_checked"], true);
+    assert_eq!(
+        found["children"],
+        json!([{"name": "Crate_LOD0000", "lod": 0}, {"name": "Crate_LOD0001", "lod": 1}])
+    );
+    let out = check(
+        &padded,
+        levels.clone(),
+        &["parent_left_out"],
+        &["Crate_LOD0000, Crate_LOD0001 are without their LodGroup 'Crate'"],
+    );
+    assert_eq!(parents(&out).len(), 1);
+    check(
+        "mesh('Crate_LOD0000')\nmesh('Crate_LOD0001')",
+        json!({}),
+        &["no_parent"],
+        &["Crate_LOD0000, Crate_LOD0001 have no parent"],
+    );
+    let reversed = format!("{group}mesh('High_LOD0001', e)\nmesh('Low_LOD0000', e)");
+    check(&reversed, json!({}), &["order"], &["as LOD1, LOD0,"]);
+    let out = check(
+        "mesh('Crate_LOD1234')",
+        json!({}),
+        &["no_parent"],
+        &["Crate_LOD1234 has no parent"],
+    );
+    assert_eq!(lod_group(&out, Value::Null).0["children"][0]["lod"], 1234);
+    let far = ["The LOD number is out of range: Crate_LOD99999999999."];
+    let out = check(
+        "mesh('Crate_LOD99999999999')",
+        json!({}),
+        &["no_parent", "out_of_range"],
+        &far,
+    );
+    assert_eq!(
+        lod_group(&out, Value::Null).0["children"][0]["lod"],
+        Value::Null
+    );
+    let grouped = format!("{group}mesh('Crate_LOD0', e)\nmesh('Crate_LOD99999999999', e)");
+    check(&grouped, json!({}), &["out_of_range"], &far);
+
+    // The suffix of the whole name counts, with a library's name before it
+    // or after it.
+    let out = check(
+        "mesh('Door_L_kit.blend_LOD0')",
+        json!({}),
+        &["no_parent"],
+        &["Door_L_kit.blend_LOD0 has no parent"],
+    );
+    assert_eq!(lod_group(&out, Value::Null).0["children"][0]["lod"], 0);
+    let door = format!("{group}mesh('Door_L_kit.blend_LOD0', e)\nmesh('Door_L_kit.blend_LOD1', e)");
+    check(&door, json!({}), &[], &[]);
+    check(
+        &door,
+        levels.clone(),
+        &["parent_left_out"],
+        &["LodGroup 'Crate' in the file"],
+    );
+    // Linked, so that the number is in the middle, or not one at all.
+    let out = check(&format!("{door}\nlink()"), json!({}), &[], &[]);
+    let (found, _) = lod_group(&out, json!("Crate_L_library.blend"));
+    assert_eq!(
+        found["children"][1],
+        json!({"name": "Door_L_kit.blend_LOD1_L_library.blend", "lod": 1})
+    );
+    check("mesh('Crate_LOD1_L_side')\nlink()", json!({}), &[], &[]);
+    // The library's own name can look like the start of another one.
+    let out = check(
+        "mesh('Crate_LOD2')\nlink('my_L_kit.blend')",
+        json!({}),
+        &["no_parent"],
+        &["Crate_LOD2_L_my_L_kit.blend has no parent"],
+    );
+    assert_eq!(lod_group(&out, Value::Null).0["children"][0]["lod"], 2);
+    // A local name that only looks linked is still found by itself.
+    check(
+        &format!("{group}mesh('Crate_LOD0_L_library.blend', e)"),
+        levels.clone(),
+        &["parent_left_out"],
+        &["Crate_LOD0_L_library.blend is without its LodGroup 'Crate' in the file"],
+    );
+
+    // The linked parent, left out in three ways.
+    let linked = format!("{group}mesh('Crate_LOD0', e)\nmesh('Crate_LOD1', e)\nlink()\n");
+    let from_library = json!([
+        {"name": "Crate", "type": "EMPTY", "fbx_type": "LodGroup", "library": "library.blend"},
+        ["Crate_LOD0_L_library.blend", "Crate_LOD1_L_library.blend"]
+    ]);
+    check(&linked, json!({}), &[], &[]);
+    let selected = format!("{linked}for o in D.objects:\n    o.select_set(o.type == 'MESH')");
+    for (build, extra, why) in [
+        (&linked, levels.clone(), "not among the exported objects"),
+        (&linked, meshes.clone(), "object_types has no EMPTY"),
+        (
+            &selected,
+            json!({"selected": true}),
+            "not among the exported objects",
+        ),
+    ] {
+        let out = check(
+            build,
+            extra,
+            &["parent_left_out"],
+            &["LodGroup 'Crate' of library.blend", why],
+        );
+        assert_eq!(parents(&out), std::slice::from_ref(&from_library));
+    }
+    // Local objects of the same names: another parent, and a parent that is
+    // called the same.
+    for (local, parent, level) in [
+        ("mesh('Crate_LOD0', empty('Decoy'))", "Decoy", "Crate_LOD0"),
+        ("mesh('Crate_LOD7', empty('Crate'))", "Crate", "Crate_LOD7"),
+    ] {
+        let both = ["parent_left_out", "parent_left_out"];
+        let says = format!("{level} is without its parent '{parent}' in the file");
+        let out = check(&format!("{linked}{local}"), meshes.clone(), &both, &[&says]);
+        let mut want = vec![
+            from_library.clone(),
+            json!([{"name": parent, "type": "EMPTY", "fbx_type": null}, [level]]),
+        ];
+        want.sort_by_key(Value::to_string);
+        assert_eq!(parents(&out), want);
+    }
+    // Two objects under one exported name: Blender writes one of them. The
+    // file cannot tell which, so neither parent is named.
+    let out = check(
+        &format!("{linked}mesh('Crate_LOD0_L_library.blend', empty('Decoy'))"),
+        meshes.clone(),
+        &["no_parent", "parent_left_out"],
+        &["Crate_LOD0_L_library.blend has no parent"],
+    );
+    assert!(!out.text.contains("Decoy"), "{}", out.text);
+    // The rig is in the file, under its linked name.
+    let rig = "a = add('Rig', D.armatures.new('Rig'), None, None)\nC.view_layer.objects.active = a\nbpy.ops.object.mode_set(mode='EDIT')\na.data.edit_bones.new('root').tail = (0, 0, 1)\nbpy.ops.object.mode_set(mode='OBJECT')\no = mesh('Crate_LOD0', a)\no.vertex_groups.new(name='root').add([0, 1, 2], 1, 'REPLACE')\no.modifiers.new('Rig', 'ARMATURE').object = a\nlink()";
+    check(
+        rig,
+        json!({}),
+        &["parent_left_out"],
+        &[
+            "parent 'Rig' of library.blend",
+            "does not write this parenting",
+        ],
+    );
+
+    // Only an Empty can be a LodGroup, and its type is not repeated in full.
+    let out = check(
+        "p = mesh('Post')\np['fbx_type'] = 'LodGroup'\nmesh('Post_LOD0', p)",
+        json!({"objects": ["Post_LOD0"]}),
+        &["parent_left_out"],
+        &[
+            "Post_LOD0 is without its parent 'Post'",
+            "Parent the levels to an Empty",
+        ],
+    );
+    assert!(!out.text.contains("LodGroup 'Post'"), "{}", out.text);
+    let out = check(
+        "mesh('Crate_LOD0', empty('Crate', 'T' * (2 * 1024 * 1024)))",
+        levels.clone(),
+        &["parent_left_out"],
+        &["its parent 'Crate'"],
+    );
+    let size = out.text.len() + out.data.to_string().len();
+    assert!(size < 5000, "{size}");
+
+    mcp.ok("session", json!({"action": "close"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Blender writes the objects of a collection instance as children of the
+/// instancer. In an LOD group they are parts of its levels like any other
+/// mesh, and only outside of one are the levels lost.
+#[test]
+#[ignore = "needs Blender installed"]
+fn unreal_lod_instances_are_judged_by_where_they_are() {
+    let (mut mcp, dir) = lod_session("instances");
+    let path = dir.join("scene.fbx");
+    let library = dir.join("kit.blend");
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+import builtins
+def kit(name, *meshes):
+    """A collection that is only instanced, not in the scene itself."""
+    c = D.collections.new(name)
+    for m in meshes:
+        mesh(m, None, c)
+    return c
+def copy(o, c):
+    o.instance_type, o.instance_collection = "COLLECTION", c
+    return o
+builtins.kit, builtins.copy = kit, copy
+"#}),
+    );
+    // The children a model has in the file come first: the case is what it
+    // says it is.
+    let mut check =
+        |build: &str, (parent, children): (&str, &[&str]), codes: &[&str], says: &[&str]| {
+            let out = lod_case(&mut mcp, &path, (build, json!({})), codes, says);
+            let tree = fbx_tree(&mut mcp, &path);
+            assert_eq!(tree[parent][1], json!(children), "{build}\n{tree}");
+            if parent != "Copy" {
+                assert!(!out.text.contains("outside any LOD group"), "{}", out.text);
+            }
+            out
+        };
+    let group = "e = empty('Crate', 'LodGroup')\n";
+    let level = |objects: &str| {
+        format!(
+            "{group}copy(empty('Crate_LOD0', None, e), kit('Kit', {objects}))\nmesh('Crate_LOD1', e)"
+        )
+    };
+
+    // Collision in what a level instances is geometry of that level.
+    let advice = [
+        "LOD group 'Crate'",
+        ": Crate_LOD0|UCX_Body|Dupli|1.",
+        "Take UCX_Body out of what is instanced",
+        "like UCX_Crate_00",
+    ];
+    let out = check(
+        &level("'Body', 'UCX_Body'"),
+        (
+            "Crate_LOD0",
+            &["Crate_LOD0|Body|Dupli|", "Crate_LOD0|UCX_Body|Dupli|1"],
+        ),
+        &["collision"],
+        &advice,
+    );
+    assert!(!out.text.contains("Parent them beside"), "{}", out.text);
+    check(
+        &level("'UCX_Body'"),
+        ("Crate_LOD0", &["Crate_LOD0|UCX_Body|Dupli|"]),
+        &["collision", "missing"],
+        &["Take UCX_Body out", "no LOD0 with a mesh"],
+    );
+    // Real ones and copies each get their own advice.
+    check(
+        &(level("'Body', 'UCX_Body'") + "\nmesh('UCX_Crate_00', e)"),
+        ("Crate", &["Crate_LOD0", "Crate_LOD1", "UCX_Crate_00"]),
+        &["collision"],
+        &[
+            "Parent them beside the group instead",
+            "Take UCX_Body out of what is instanced",
+        ],
+    );
+    // An instance in what is instanced ends up in the same place.
+    check(
+        &format!(
+            "{group}k = kit('Outer')\ncopy(empty('Mid', None, None, k), kit('Inner', 'Body', 'UCX_Body'))\ncopy(empty('Crate_LOD0', None, e), k)\nmesh('Crate_LOD1', e)"
+        ),
+        (
+            "Crate_LOD0",
+            &[
+                "Crate_LOD0|Mid|Dupli|",
+                "Crate_LOD0|Body|Dupli|",
+                "Crate_LOD0|UCX_Body|Dupli|1",
+            ],
+        ),
+        &["collision"],
+        &advice,
+    );
+    // Linked, the usual way to reuse a kit.
+    check(
+        &format!(
+            "k = kit('Kit', 'Body', 'UCX_Body')\nD.libraries.write({0:?}, {{k}})\nwipe()\nwith D.libraries.load({0:?}, link=True) as (have, get):\n    get.collections = have.collections\n{group}copy(empty('Crate_LOD0', None, e), get.collections[0])\nmesh('Crate_LOD1', e)",
+            library.to_str().unwrap()
+        ),
+        (
+            "Crate_LOD0",
+            &[
+                "Crate_LOD0|Body_L_kit.blend|Dupli|",
+                "Crate_LOD0|UCX_Body_L_kit.blend|Dupli|1",
+            ],
+        ),
+        &["collision"],
+        &["Take UCX_Body out of what is instanced"],
+    );
+
+    // Numbered copies: fine when they agree with their level, also as what
+    // gives an Empty its number.
+    for name in ["Crate_LOD", "Level"] {
+        let out = check(
+            &format!(
+                "{group}copy(empty('{name}0', None, e), kit('A', 'Body_LOD0', 'Lid_LOD0'))\ncopy(empty('{name}1', None, e), kit('B', 'Body_LOD1'))"
+            ),
+            ("Crate", &[&format!("{name}0"), &format!("{name}1")]),
+            &[],
+            &[],
+        );
+        assert_eq!(
+            lod_group(&out, json!("Crate")).0["children"],
+            json!([{"name": format!("{name}0"), "lod": 0}, {"name": format!("{name}1"), "lod": 1}])
+        );
+        assert_eq!(out.data["lod_groups_total"], 1);
+    }
+    check(
+        &level("'Body', 'Lid'"),
+        ("Crate", &["Crate_LOD0", "Crate_LOD1"]),
+        &[],
+        &[],
+    );
+    check(
+        &level("'Body_LOD1'"),
+        ("Crate_LOD0", &["Crate_LOD0|Body_LOD1|Dupli|"]),
+        &["nested"],
+        &["Crate_LOD0|Body_LOD1|Dupli| (under Crate_LOD0)"],
+    );
+    // The group itself as the instancer: the copies are its levels.
+    let levels = ["Crate|Body_LOD0|Dupli|", "Crate|Body_LOD1|Dupli|1"];
+    let itself = |more: &str| {
+        format!("copy(empty('Crate', 'LodGroup'), kit('Kit', 'Body_LOD0', 'Body_LOD1'{more}))")
+    };
+    let out = check(&itself(""), ("Crate", &levels), &[], &[]);
+    assert_eq!(lod_group(&out, json!("Crate")).0["children"][1]["lod"], 1);
+    check(
+        &itself(", 'UCX_Body'"),
+        ("Crate", &[levels[0], levels[1], "Crate|UCX_Body|Dupli|2"]),
+        &["collision"],
+        &["Take UCX_Body out"],
+    );
+    check(
+        &itself("").replace("LodGroup", "LODGroup"),
+        ("Crate", &levels),
+        &["wrong_type"],
+        &["'LODGroup'"],
+    );
+
+    // The copy of a whole group has no levels in the file, they are beside
+    // it. In a level that can be a mistake, whatever they are called, and
+    // their numbers are compared as well.
+    let whole = "k = kit('Kit')\ng = empty('Part', 'LodGroup', None, k)\nmesh('Part_LOD0', g, k)\nmesh('Part_LOD1', g, k)\n";
+    check(
+        &format!("{group}{whole}copy(empty('Crate_LOD0', None, e), k)\nmesh('Crate_LOD1', e)"),
+        (
+            "Crate_LOD0",
+            &[
+                "Crate_LOD0|Part|Dupli|",
+                "Crate_LOD0|Part_LOD0|Dupli|1",
+                "Crate_LOD0|Part_LOD1|Dupli|2",
+            ],
+        ),
+        &["flattened", "nested"],
+        &["Part_LOD1|Dupli|2 (under Crate_LOD0)"],
+    );
+    let plain = "k = kit('Kit')\ng = empty('Part', 'LodGroup', None, k)\nmesh('High', g, k)\nmesh('Low', g, k)\n";
+    let flat = [
+        "LOD group 'Crate'",
+        ": Crate_LOD0|Part|Dupli|.",
+        "Check whether that is intended",
+    ];
+    check(
+        &format!("{group}{plain}copy(empty('Crate_LOD0', None, e), k)\nmesh('Crate_LOD1', e)"),
+        (
+            "Crate_LOD0",
+            &[
+                "Crate_LOD0|Part|Dupli|",
+                "Crate_LOD0|High|Dupli|1",
+                "Crate_LOD0|Low|Dupli|2",
+            ],
+        ),
+        &["flattened"],
+        &flat,
+    );
+    // One warning for all levels, with a short list.
+    let out = check(
+        &format!(
+            "{group}{plain}for i in range(12):\n    copy(empty(f'Crate_LOD{{i:02}}', None, e), k)"
+        ),
+        (
+            "Crate_LOD11",
+            &[
+                "Crate_LOD11|Part|Dupli|",
+                "Crate_LOD11|High|Dupli|1",
+                "Crate_LOD11|Low|Dupli|2",
+            ],
+        ),
+        &["flattened"],
+        &["Crate_LOD07|Part|Dupli| and 4 more."],
+    );
+    assert!(out.text.len() < 1500, "{}", out.text);
+    // Nothing to mix up: no group in the kit, a group with one mesh, also
+    // with collision, and an outer group whose levels the copies are.
+    let one = "k = kit('Kit')\ng = empty('Part', 'LodGroup', None, k)\nmesh('High', g, k)\n";
+    let in_level = |kit: &str| {
+        format!("{group}{kit}copy(empty('Crate_LOD0', None, e), k)\nmesh('Crate_LOD1', e)")
+    };
+    check(
+        &in_level(&plain.replace(", 'LodGroup'", ", None")),
+        (
+            "Crate_LOD0",
+            &[
+                "Crate_LOD0|Part|Dupli|",
+                "Crate_LOD0|High|Dupli|1",
+                "Crate_LOD0|Low|Dupli|2",
+            ],
+        ),
+        &[],
+        &[],
+    );
+    check(
+        &in_level(one),
+        (
+            "Crate_LOD0",
+            &["Crate_LOD0|Part|Dupli|", "Crate_LOD0|High|Dupli|1"],
+        ),
+        &[],
+        &[],
+    );
+    check(
+        &in_level(&format!("{one}mesh('UCX_Part', g, k)\n")),
+        (
+            "Crate_LOD0",
+            &[
+                "Crate_LOD0|Part|Dupli|",
+                "Crate_LOD0|High|Dupli|1",
+                "Crate_LOD0|UCX_Part|Dupli|2",
+            ],
+        ),
+        &["collision"],
+        &["Take UCX_Part out"],
+    );
+    for (kit, names) in [
+        (plain, ["High", "Low"]),
+        (whole, ["Part_LOD0", "Part_LOD1"]),
+    ] {
+        let [a, b] = names;
+        check(
+            &format!("{kit}copy(empty('Crate', 'LodGroup'), k)"),
+            (
+                "Crate",
+                &[
+                    "Crate|Part|Dupli|",
+                    &format!("Crate|{a}|Dupli|1"),
+                    &format!("Crate|{b}|Dupli|2"),
+                ],
+            ),
+            &[],
+            &[],
+        );
+    }
+    let outside = ["'Copy'", "outside any LOD group"];
+    let lost = [
+        "Copy|Part|Dupli|",
+        "Copy|Part_LOD0|Dupli|1",
+        "Copy|Part_LOD1|Dupli|2",
+    ];
+    check(
+        &format!("{whole}copy(empty('Copy'), k)"),
+        ("Copy", &lost),
+        &["instanced"],
+        &outside,
+    );
+    check(
+        "copy(empty('Copy'), kit('Kit', 'Body_LOD0', 'Body_LOD1'))",
+        ("Copy", &["Copy|Body_LOD0|Dupli|", "Copy|Body_LOD1|Dupli|1"]),
+        &["instanced"],
+        &outside,
+    );
+    check(
+        &format!(
+            "{group}mesh('Crate_LOD0', e)\nmesh('Crate_LOD1', e)\ncopy(empty('Copy'), kit('Kit', 'UCX_Crate_00'))"
+        ),
+        ("Copy", &["Copy|UCX_Crate_00|Dupli|"]),
+        &[],
+        &[],
+    );
+
+    mcp.ok("session", json!({"action": "close"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A parent that was left out is read once, however many levels it has, and
+/// its type is cut by bytes between characters.
+#[test]
+#[ignore = "needs Blender installed"]
+fn unreal_lod_parents_are_read_once() {
+    let (mut mcp, dir) = lod_session("parents");
+    let path = dir.join("scene.fbx");
+    let library = dir.join("library.blend");
+    // counted() is how often fbx_type was read since count(), for each
+    // object as [name, linked, reads].
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+import builtins, json
+def count():
+    reads = {}
+    def get(self, key, *rest):
+        if key == "fbx_type":
+            who = (self.name, self.library is not None)
+            reads[who] = reads.get(who, 0) + 1
+        return super(bpy.types.Object, self).get(key, *rest)
+    bpy.types.Object.get = get
+    builtins.reads = reads
+def counted():
+    del bpy.types.Object.get
+    print("READS" + json.dumps(sorted([*who, n] for who, n in reads.items())))
+builtins.count, builtins.counted = count, counted
+"#}),
+    );
+    let meshes = json!({"options": {"object_types": ["MESH"]}});
+    let mut check = |build: &str, codes: &[&str]| {
+        let build = format!("{build}\ncount()");
+        let out = lod_case(&mut mcp, &path, (&build, meshes.clone()), codes, &[]);
+        let text = mcp.ok("exec", json!({"code": "counted()"})).text;
+        let line = text.lines().find_map(|l| l.strip_prefix("READS"));
+        let reads: Value = serde_json::from_str(line.unwrap()).unwrap();
+        (out, reads)
+    };
+    let kinds = |out: &Outcome| -> Vec<(Value, Value, usize)> {
+        let groups = out.data["lod_groups"].as_array().unwrap().iter();
+        groups
+            .map(|g| {
+                let p = &g["blender_parent"];
+                let children = g["children"].as_array().unwrap().len();
+                (p["name"].clone(), p["fbx_type"].clone(), children)
+            })
+            .collect()
+    };
+
+    for (character, kept) in [("T", 64), ("\u{8a9e}", 21), ("\u{1f4e6}", 16)] {
+        let (out, reads) = check(
+            &format!(
+                "e = empty('Crate', '{character}' * (32 * 1024))\nfor i in range(24):\n    mesh(f'Crate_LOD{{i:02}}', e)"
+            ),
+            &["parent_left_out"],
+        );
+        assert_eq!(reads, json!([["Crate", false, 1]]));
+        let cut = character.repeat(kept) + "…";
+        assert_eq!(kinds(&out), [(json!("Crate"), json!(cut), 24)]);
+    }
+    // Two parents whose levels take turns.
+    let both = ["parent_left_out", "parent_left_out"];
+    let (out, reads) = check(
+        "two = empty('Crate', 'LodGroup'), empty('Decoy', 'Other')\nfor i in range(24):\n    mesh(f'Crate_LOD{i:02}', two[i % 2])",
+        &both,
+    );
+    assert_eq!(reads, json!([["Crate", false, 1], ["Decoy", false, 1]]));
+    assert_eq!(
+        kinds(&out),
+        [
+            (json!("Crate"), json!("LodGroup"), 12),
+            (json!("Decoy"), json!("Other"), 12)
+        ]
+    );
+    // A linked and a local parent: with the same name in Blender, and with
+    // the same name for the exporter.
+    for local in ["Crate", "Crate_L_library.blend"] {
+        let (out, reads) = check(
+            &format!(
+                "e = empty('Crate', 'LodGroup')\nfor i in range(0, 24, 2):\n    mesh(f'Crate_LOD{{i:02}}', e)\nD.libraries.write({0:?}, set(D.objects))\nwipe()\nwith D.libraries.load({0:?}, link=True) as (have, get):\n    get.objects = have.objects\nfor o in get.objects:\n    C.scene.collection.objects.link(o)\ne = empty('{local}', 'Other')\nfor i in range(1, 24, 2):\n    mesh(f'Crate_LOD{{i:02}}', e)",
+                library.to_str().unwrap()
+            ),
+            &both,
+        );
+        let mut want = [json!(["Crate", true, 1]), json!([local, false, 1])];
+        want.sort_by_key(Value::to_string);
+        assert_eq!(reads, json!(want));
+        assert_eq!(
+            kinds(&out),
+            [
+                (json!("Crate"), json!("LodGroup"), 12),
+                (json!(local), json!("Other"), 12)
+            ]
+        );
+    }
+
+    // The same cut for a type that is in the file.
+    let build = "e = empty('Crate', 'xx' + '\u{1f4e6}' * 1000)\nmesh('Crate_LOD0', e)";
+    let kind = format!("xx{}…", "\u{1f4e6}".repeat(15));
+    let says = [&*format!("of type '{kind}' in the file")];
+    let out = lod_case(&mut mcp, &path, (build, json!({})), &["wrong_type"], &says);
+    assert_eq!(lod_group(&out, json!("Crate")).0["type"], kind);
+
+    mcp.ok("session", json!({"action": "close"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
