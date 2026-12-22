@@ -346,6 +346,18 @@ fn bounds(t: &[P; 3]) -> [f64; 4] {
     ]
 }
 
+/// Area over half the perimeter: how thin a shape is (the radius of the
+/// inscribed circle, for a triangle).
+fn width(p: &[P]) -> f64 {
+    let perimeter: f64 = (0..p.len())
+        .map(|i| {
+            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+            (b[0] - a[0]).hypot(b[1] - a[1])
+        })
+        .sum();
+    2.0 * signed_area(p) / perimeter
+}
+
 /// Area two counter-clockwise triangles both cover, or 0 when the common
 /// part is no wider than float noise on UVs stored as f32 (touching or
 /// abutting edges).
@@ -391,21 +403,20 @@ fn common_area(a: &[P; 3], b: &[P; 3]) -> f64 {
     if area <= 0.0 {
         return 0.0;
     }
-    // Width of the common part: area over half its perimeter. Narrower
-    // than a few f32 steps at these coordinates is two edges touching.
-    let perimeter: f64 = (0..poly.len())
-        .map(|i| {
-            let (p, q) = (poly[i], poly[(i + 1) % poly.len()]);
-            (q[0] - p[0]).hypot(q[1] - p[1])
-        })
-        .sum();
+    // A common part narrower than a few f32 steps at these coordinates is
+    // two edges touching.
     let reach = a
         .iter()
         .chain(b)
         .flatten()
         .fold(0.0f64, |m, x| m.max(x.abs()));
     let tolerance = (8.0 * f32::EPSILON as f64 * reach).max(1e-6);
-    if area <= tolerance * perimeter / 2.0 {
+    // A triangle thinner than that shares only thin parts even with an exact
+    // copy of itself, so for thin triangles the limit follows their own
+    // width, down to a quarter: below it a triangle is itself float noise.
+    let thinner = width(a).min(width(b));
+    let limit = thinner.clamp(tolerance, 4.0 * tolerance) / 4.0;
+    if width(poly) <= limit {
         return 0.0;
     }
     area
@@ -525,6 +536,85 @@ mod tests {
     }
 
     #[test]
+    fn thin_exact_and_contained_stacks_are_overlaps() {
+        // Narrower than the edge tolerance, but real copies.
+        let w = 2f32.powi(-19);
+        let near = |got: f64, want: f64| (got - want).abs() < want * 0.01;
+        for at in [0, 64] {
+            let mut squares = vec![[0.0, 0.0, w, 1.0]; 64];
+            squares.insert(at, [0.0, 0.0, 1.0, 1.0]);
+            let o = check(&squares, false);
+            assert!(o.complete() && o.self_overlaps.is_empty());
+            assert_eq!(o.overlaps.len(), 65 * 64 / 2);
+            assert!(
+                near(o.pairwise_overlap_area, 2080.0 * w as f64),
+                "{}",
+                o.pairwise_overlap_area
+            );
+        }
+        // One strip inside a square, wherever it meets the diagonal. A tip the
+        // diagonal cuts off can be too thin to count, so the area may fall
+        // slightly short.
+        let square = [0.0, 0.0, 1.0, 1.0];
+        for strip in [
+            [0.5, 0.0, 0.5 + w, 1.0],
+            [0.75, 0.125, 0.75 + w, 0.875],
+            [0.0, 0.5, 1.0, 0.5 + w],
+        ] {
+            let area = ((strip[2] - strip[0]) * (strip[3] - strip[1])) as f64;
+            for pair in [[square, strip], [strip, square]] {
+                let o = check(&pair, false);
+                assert_eq!(o.overlaps.len(), 1, "{strip:?} {o:?}");
+                let share = o.overlaps[0].pairwise_area / area;
+                assert!((0.95..1.001).contains(&share), "{strip:?} {share}");
+            }
+        }
+        // A strip across many small faces, and strips half on each other.
+        let mut squares: Vec<_> = (0..16)
+            .map(|i| [i as f32 / 16.0, 0.0, (i + 1) as f32 / 16.0, 0.0625])
+            .collect();
+        squares.push([0.0, 0.03125, 1.0, 0.03125 + w]);
+        let o = mixed_check(&squares, &(1..16).collect::<Vec<_>>());
+        assert_eq!(o.overlaps.len(), 1, "{o:?}");
+        let share = o.overlaps[0].pairwise_area / w as f64;
+        assert!((0.95..1.001).contains(&share), "{share}");
+        let o = check(&[[0.0, 0.0, w, 1.0], [w / 2.0, 0.0, w * 1.5, 1.0]], false);
+        assert_eq!(o.overlaps.len(), 1, "{o:?}");
+    }
+
+    #[test]
+    fn thin_faces_touching_with_float_noise_are_not_overlaps() {
+        let w = 2f32.powi(-19);
+        let noise = 2f32.powi(-23); // two f32 steps at 0.5
+        let strip = [0.5, 0.0, 0.5 + w, 1.0];
+        for other in [
+            // A neighbouring strip and wide squares on either side.
+            [0.5 + w - noise, 0.0, 0.5 + 2.0 * w, 1.0],
+            [0.0, 0.0, 0.5 + noise, 1.0],
+            [0.5 + w - noise, 0.0, 1.0, 1.0],
+        ] {
+            for pair in [[strip, other], [other, strip]] {
+                let o = check(&pair, false);
+                assert!(o.complete() && o.overlaps.is_empty(), "{other:?} {o:?}");
+            }
+        }
+        // A face flattened to noise along a square's edge covers nothing.
+        let (mut m, tris) = quads(&[[0.5, 0.5, 0.75, 0.75], [0.0; 4]], false);
+        m.uv.as_mut().unwrap()[8..].copy_from_slice(&[
+            0.5,
+            0.5,
+            0.75,
+            0.5,
+            0.625,
+            0.5 + noise,
+            0.5,
+            0.5,
+        ]);
+        let o = uv_overlaps(&m, &tris).unwrap();
+        assert!(o.complete() && o.overlaps.is_empty(), "{o:?}");
+    }
+
+    #[test]
     fn exact_and_mirrored_copies_are_overlaps() {
         let o = check(
             &[
@@ -586,7 +676,7 @@ mod tests {
     }
 
     #[test]
-    fn review_folded_island_over_half_of_another_island() {
+    fn folded_island_over_half_of_another_island() {
         // Island 0 folded twice over u 0-0.125; island 2 spans u 0-0.25.
         let o = mixed_check(
             &[
@@ -601,7 +691,7 @@ mod tests {
     }
 
     #[test]
-    fn review_partial_triple_fold_and_pile_are_self_overlaps() {
+    fn partial_triple_fold_and_pile_are_self_overlaps() {
         // u 0-0.125 three times, then 0-0.5 once: three pairs of 0.0625.
         let o = mixed_check(
             &[
@@ -628,7 +718,7 @@ mod tests {
     }
 
     #[test]
-    fn review_near_copies_are_every_pair() {
+    fn near_copies_are_every_pair() {
         let o = check(
             &[
                 [0.1, 0.1, 0.6, 0.6],
@@ -657,7 +747,7 @@ mod tests {
     }
 
     #[test]
-    fn review_matched_concave_faces_overlap_and_a_bad_split_overlaps_itself() {
+    fn matched_concave_faces_overlap_and_a_bad_split_overlaps_itself() {
         // Same outline, both split validly: one overlap of the whole face.
         let (m, tris) = concave_pair([0, 1, 2, 0, 2, 3]);
         let o = uv_overlaps(&m, &tris).unwrap();
@@ -672,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn review_bow_tie_beside_a_copied_square_is_reported() {
+    fn bow_tie_beside_a_copied_square_is_reported() {
         // Island 0: a 0.25 square and a bow-tie quad on its right edge.
         // Island 2: a copy of the square.
         let mut m = MeshData {

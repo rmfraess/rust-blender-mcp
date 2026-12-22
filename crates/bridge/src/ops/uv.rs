@@ -434,7 +434,7 @@ fn audit(py: Python<'_>, a: &UvArgs) -> OpResult {
         let has_custom = mesh.b("has_custom_normals").unwrap_or(false);
         let corners = corner_normal_stats(&mesh);
         let mut issues = Vec::new();
-        let mut coverage_over = false;
+        let (mut coverage, mut outside) = (0.0, false);
         let mut entry = Map::new();
         entry.insert("object".into(), json!(name));
         entry.insert("faces".into(), json!(faces));
@@ -467,7 +467,7 @@ fn audit(py: Python<'_>, a: &UvArgs) -> OpResult {
                 if u.flipped_faces > 0 {
                     issues.push(format!("{} mirrored UV faces", u.flipped_faces));
                 }
-                coverage_over = u.coverage > 1.0001;
+                (coverage, outside) = (u.coverage, u.islands_outside > 0);
                 lines.push(format!(
                     "{name}: layer {}{}, {faces} faces, {} islands, coverage {}%",
                     entry["layer"].as_str().unwrap_or_default(),
@@ -503,9 +503,11 @@ fn audit(py: Python<'_>, a: &UvArgs) -> OpResult {
                 &mut issues,
                 lines.last_mut(),
             )?;
-            let complete = overlap_report(&data, &tris, &mut entry, &mut issues, lines.last_mut())?;
-            // The total area says little once real overlaps are measured.
-            if coverage_over && !complete {
+            let found = overlap_report(&data, &tris, &mut entry, &mut issues, lines.last_mut())?;
+            // Area above 1 is explained by UVs outside the square, or by
+            // overlaps found that add up to the excess.
+            let explained = found.is_some_and(|area| outside || coverage - area <= 1.0001);
+            if coverage > 1.0001 && !explained {
                 issues.push("UV area above 1: tiling or overlaps".into());
             }
         }
@@ -563,22 +565,21 @@ const STACKING_ADVISORY: &str = "advisory: stacked, mirrored or folded copies ca
 
 /// Real UV overlaps for audit: every intersection with area, between
 /// islands and inside one, is an issue, whatever made it. Areas are
-/// pairwise sums, never union areas. Returns whether the whole layer was
-/// compared.
+/// pairwise sums, never union areas. Returns their total when the whole
+/// layer was compared.
 fn overlap_report(
     data: &bmcp_geom::MeshData,
     tris: &[i32],
     entry: &mut Map<String, Value>,
     issues: &mut Vec<String>,
     line: Option<&mut String>,
-) -> Result<bool, OpErr> {
+) -> Result<Option<f64>, OpErr> {
     let Some(o) = uv_overlaps_checked(data, tris, None, &mut crate::runtime::cancelled) else {
-        return Ok(false);
+        return Ok(None);
     };
     if o.cancelled {
         return Err(audit_cancelled());
     }
-    let r = |v: f64| (v * 1e6).round() / 1e6;
     let sum = |list: &[bmcp_geom::IslandOverlap]| list.iter().fold(0.0, |a, x| a + x.pairwise_area);
     entry.insert(
         "uv_overlap".into(),
@@ -589,14 +590,14 @@ fn overlap_report(
             "unchecked_triangles": o.unchecked_triangles,
             "overlapping_pairs": o.overlaps.len(),
             "self_overlapping_islands": o.self_overlaps.len(),
-            "pairwise_overlap_area": r(o.pairwise_overlap_area),
+            "pairwise_overlap_area": o.pairwise_overlap_area,
             "pairs": o.overlaps.iter().take(OVERLAP_LIST).map(|x| json!({
                 "islands": [x.faces.0, x.faces.1],
-                "pairwise_area": r(x.pairwise_area),
+                "pairwise_area": x.pairwise_area,
             })).collect::<Vec<_>>(),
             "self_overlaps": o.self_overlaps.iter().take(OVERLAP_LIST).map(|x| json!({
                 "island": x.faces.0,
-                "pairwise_area": r(x.pairwise_area),
+                "pairwise_area": x.pairwise_area,
             })).collect::<Vec<_>>(),
             "list_limit": OVERLAP_LIST,
             "pairs_listed": o.overlaps.len().min(OVERLAP_LIST),
@@ -604,21 +605,30 @@ fn overlap_report(
             "self_overlaps_listed": o.self_overlaps.len().min(OVERLAP_LIST),
             "self_overlaps_truncated": o.self_overlaps.len() > OVERLAP_LIST,
             "islands_named_by": "lowest face index",
-            "areas": "pairwise: triangle-pair intersection areas summed, so spots under three or more layers count more than once; not union areas",
+            "areas": "pairwise: triangle-pair intersection areas summed, so spots under three or more layers count more than once; not union areas. On an incomplete scan, only what was found",
             "compared": "Blender's triangles in raw UV coordinates: UDIM tiles and wrapped repeats are not folded together",
         }),
     );
-    let floor = if o.complete() { "" } else { "at least " };
+    // A stopped scan bounds the counts from below; the rounded area is only
+    // what was found.
+    let (floor, areas) = if o.complete() {
+        ("", "pairwise overlap areas sum to")
+    } else {
+        (
+            "at least ",
+            "pairwise overlap areas found so far sum to approximately",
+        )
+    };
     if !o.overlaps.is_empty() {
         issues.push(format!(
-            "UV overlaps: {floor}{} island pair(s); their pairwise overlap areas sum to {floor}{}% of the UV square",
+            "UV overlaps: {floor}{} island pair(s); their {areas} {}% of the UV square",
             o.overlaps.len(),
             percent(sum(&o.overlaps))
         ));
     }
     if !o.self_overlaps.is_empty() {
         issues.push(format!(
-            "{floor}{} UV island(s) overlap themselves; pairwise overlap areas sum to {floor}{}% of the UV square",
+            "{floor}{} UV island(s) overlap themselves; {areas} {}% of the UV square",
             o.self_overlaps.len(),
             percent(sum(&o.self_overlaps))
         ));
@@ -648,7 +658,7 @@ fn overlap_report(
         }
         entry.insert("notes".into(), json!(notes));
     }
-    Ok(o.complete())
+    Ok(o.complete().then_some(o.pairwise_overlap_area))
 }
 
 /// Tolerance on texture direction that audit and align report against.
