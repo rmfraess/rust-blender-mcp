@@ -4,7 +4,9 @@
 use crate::assets::{self, AssetKind, AssetSource};
 use crate::client::{CallError, Progress};
 use crate::jobs::RenderJobs;
-use crate::sessions::{Sessions, discover, find_blender, routed, routed_pid};
+use crate::sessions::{
+    Liveness, Sessions, Survey, Unreadable, find_blender, routed, routed_pid, survey,
+};
 use base64::Engine;
 use bmcp_proto::{
     AnimateArgs, AssetArgs, BakeArgs, BatchArgs, ExecArgs, FailKind, FileAction, FileArgs,
@@ -214,6 +216,68 @@ fn instance_line(
             capabilities.join(", ")
         }
     )
+}
+
+/// The instance line, with what a probe found when the instance is not live.
+fn surveyed_line(i: &bmcp_proto::InstanceFile, state: &Liveness) -> String {
+    let line = instance_line(
+        i.pid,
+        &i.blender_version,
+        &i.bridge_version,
+        i.headless,
+        &i.capabilities,
+    );
+    match state.reason() {
+        Some(why) => format!("{line} | {}: {why}", state.status().to_uppercase()),
+        None => line,
+    }
+}
+
+/// A discovery record or folder that could not be read, by name only.
+fn unreadable_line(u: &Unreadable) -> String {
+    format!(
+        "? {}: UNREADABLE: {}",
+        u.file.as_deref().unwrap_or("instances folder"),
+        u.reason
+    )
+}
+
+/// Explains the marks a survey's lines use.
+fn survey_legend(survey: &Survey) -> String {
+    let has = |status: &str| survey.instances.iter().any(|(_, s)| s.status() == status);
+    let mut legend = String::new();
+    if has("stale") {
+        legend.push_str("; STALE = its bridge is gone, the file is left on disk");
+    }
+    if has("inaccessible") {
+        legend.push_str("; INACCESSIBLE = its bridge could not be checked");
+    }
+    if !survey.unreadable.is_empty() {
+        legend.push_str("; UNREADABLE = a discovery record or the folder could not be read");
+    }
+    legend
+}
+
+/// What a survey lets a caller conclude when no instance is live. Absence is
+/// stated only when every record was read and every bridge was found gone.
+fn survey_verdict(survey: &Survey) -> Option<String> {
+    if survey.instances.iter().any(|(_, s)| *s == Liveness::Live) {
+        return None;
+    }
+    let unchecked = survey.unreadable.len()
+        + survey
+            .instances
+            .iter()
+            .filter(|(_, s)| !matches!(s, Liveness::Stale(_)))
+            .count();
+    Some(if unchecked == 0 {
+        "None of these is live. Use action=launch to start one.".to_string()
+    } else {
+        format!(
+            "No live bridge confirmed, but {unchecked} could not be checked or read, so a \
+             Blender may still be running behind them: do not take this as none running."
+        )
+    })
 }
 
 fn instance_json(
@@ -1256,31 +1320,33 @@ impl BlenderServer {
             }
             SessionAction::List => {
                 let active = self.sessions.active_pid().await;
-                let found = discover();
-                if found.is_empty() {
+                let survey = survey().await;
+                if survey.instances.is_empty() && survey.unreadable.is_empty() {
                     text_result(
                         "No local Blender instances are running. Use action=launch to start one.",
                     )
                 } else {
-                    let lines: Vec<String> = found
+                    let mut lines: Vec<String> = survey
+                        .instances
                         .iter()
-                        .map(|i| {
+                        .map(|(i, state)| {
                             format!(
                                 "{} {}",
                                 if active == Some(i.pid) { "*" } else { " " },
-                                instance_line(
-                                    i.pid,
-                                    &i.blender_version,
-                                    &i.bridge_version,
-                                    i.headless,
-                                    &i.capabilities
-                                )
+                                surveyed_line(i, state)
                             )
                         })
                         .collect();
-                    let instances: Vec<Value> = found
+                    lines.extend(
+                        survey
+                            .unreadable
+                            .iter()
+                            .map(|u| format!("  {}", unreadable_line(u))),
+                    );
+                    let instances: Vec<Value> = survey
+                        .instances
                         .iter()
-                        .map(|i| {
+                        .map(|(i, state)| {
                             let mut v = instance_json(
                                 i.pid,
                                 &i.blender_version,
@@ -1289,14 +1355,30 @@ impl BlenderServer {
                                 &i.capabilities,
                             );
                             v["active"] = json!(active == Some(i.pid));
+                            v["status"] = json!(state.status());
+                            if let Some(why) = state.reason() {
+                                v["reason"] = json!(why);
+                            }
                             v
                         })
                         .collect();
-                    let mut result =
-                        text_result(format!("{}\n(* = active)\n{policy}", lines.join("\n")));
+                    let unreadable: Vec<Value> = survey
+                        .unreadable
+                        .iter()
+                        .map(|u| json!({"file": u.file, "reason": u.reason}))
+                        .collect();
+                    let verdict = survey_verdict(&survey)
+                        .map(|v| format!("\n{v}"))
+                        .unwrap_or_default();
+                    let mut result = text_result(format!(
+                        "{}\n(* = active{}){verdict}\n{policy}",
+                        lines.join("\n"),
+                        survey_legend(&survey)
+                    ));
                     result.structured_content = Some(json!({
                         "active_pid": active,
                         "instances": instances,
+                        "unreadable": unreadable,
                         "server": server_json,
                     }));
                     result
@@ -1513,23 +1595,18 @@ impl ServerHandler for BlenderServer {
     ) -> Result<rmcp::model::ReadResourceResponse, McpError> {
         let text = match request.uri.as_str() {
             "blender://instances" => {
-                let found = discover();
-                if found.is_empty() {
+                let survey = survey().await;
+                if survey.instances.is_empty() && survey.unreadable.is_empty() {
                     "No Blender instances are running.".to_string()
                 } else {
-                    found
+                    let mut lines: Vec<String> = survey
+                        .instances
                         .iter()
-                        .map(|i| {
-                            instance_line(
-                                i.pid,
-                                &i.blender_version,
-                                &i.bridge_version,
-                                i.headless,
-                                &i.capabilities,
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                        .map(|(i, state)| surveyed_line(i, state))
+                        .collect();
+                    lines.extend(survey.unreadable.iter().map(unreadable_line));
+                    lines.extend(survey_verdict(&survey));
+                    lines.join("\n")
                 }
             }
             uri @ ("blender://scene" | "blender://file") => {
@@ -1577,5 +1654,101 @@ mod tests {
                 .structured_content
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod survey_text_tests {
+    use super::*;
+
+    fn record(pid: u32) -> bmcp_proto::InstanceFile {
+        bmcp_proto::InstanceFile {
+            pid,
+            pipe: format!("bmcp-{pid}-ab"),
+            token: String::new(),
+            blender_version: "5.3.0".into(),
+            bridge_version: "0".into(),
+            headless: true,
+            started_unix: 0,
+            capabilities: Vec::new(),
+            tcp: None,
+        }
+    }
+
+    fn survey_of(states: Vec<Liveness>, unreadable: usize) -> Survey {
+        Survey {
+            instances: states
+                .into_iter()
+                .enumerate()
+                .map(|(n, s)| (record(n as u32 + 1), s))
+                .collect(),
+            unreadable: (0..unreadable)
+                .map(|n| Unreadable {
+                    file: Some(format!("{n}.json")),
+                    reason: "could not be read".into(),
+                })
+                .collect(),
+        }
+    }
+
+    fn stale() -> Liveness {
+        Liveness::Stale("gone".into())
+    }
+
+    fn unknown() -> Liveness {
+        Liveness::Inaccessible("busy".into())
+    }
+
+    #[test]
+    fn states_absence_only_when_every_bridge_is_gone() {
+        let all_stale = survey_verdict(&survey_of(vec![stale(), stale()], 0)).unwrap();
+        assert!(all_stale.contains("None of these is live. Use action=launch"));
+        for (states, unreadable) in [
+            (vec![unknown()], 0),
+            (vec![unknown(), unknown()], 0),
+            (vec![stale(), unknown()], 0),
+            (vec![stale()], 1),
+            (vec![], 2),
+        ] {
+            let text = survey_verdict(&survey_of(states.clone(), unreadable)).unwrap();
+            assert!(
+                text.contains("No live bridge confirmed"),
+                "{states:?}: {text}"
+            );
+            assert!(!text.contains("launch"), "{states:?}: {text}");
+            assert!(
+                !text.contains("None of these is live"),
+                "{states:?}: {text}"
+            );
+        }
+        let mixed = survey_of(vec![stale(), Liveness::Live, unknown()], 1);
+        assert_eq!(survey_verdict(&mixed), None);
+    }
+
+    #[test]
+    fn explains_only_the_marks_it_uses() {
+        assert_eq!(survey_legend(&survey_of(vec![Liveness::Live], 0)), "");
+        let all = survey_legend(&survey_of(vec![stale(), unknown()], 1));
+        for mark in ["STALE", "INACCESSIBLE", "UNREADABLE"] {
+            assert!(all.contains(mark), "{all}");
+        }
+        assert!(!survey_legend(&survey_of(vec![stale()], 0)).contains("INACCESSIBLE"));
+    }
+
+    #[test]
+    fn names_unreadable_records_and_the_folder() {
+        let file = Unreadable {
+            file: Some("12.json".into()),
+            reason: "could not be read (denied)".into(),
+        };
+        assert_eq!(
+            unreadable_line(&file),
+            "? 12.json: UNREADABLE: could not be read (denied)"
+        );
+        let folder = Unreadable {
+            file: None,
+            reason: "the instances folder could not be listed".into(),
+        };
+        assert!(unreadable_line(&folder).starts_with("? instances folder: UNREADABLE"));
     }
 }

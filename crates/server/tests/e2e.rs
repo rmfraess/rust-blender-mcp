@@ -9848,3 +9848,711 @@ me.calc_loop_triangles()
         failed.join("\n---\n")
     );
 }
+
+/// A private home for one test: the servers and Blenders it starts get it
+/// through their own environment only, so their discovery folder holds just
+/// what this test makes, whatever runs beside it. Removed on drop.
+struct Home {
+    root: std::path::PathBuf,
+}
+
+impl Home {
+    fn new(test: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("bmcp-e2e-{test}-{}-{nanos:x}", std::process::id()));
+        for sub in [
+            "AppData/Local",
+            "AppData/Roaming",
+            ".local/share",
+            ".config",
+        ] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        Self { root }
+    }
+
+    /// The variables dirs::data_local_dir and Blender's user folders follow.
+    fn env(&self) -> Vec<(&'static str, String)> {
+        let at = |sub: &str| self.root.join(sub).to_string_lossy().into_owned();
+        vec![
+            ("HOME", at("")),
+            ("USERPROFILE", at("")),
+            ("LOCALAPPDATA", at("AppData/Local")),
+            ("APPDATA", at("AppData/Roaming")),
+            ("XDG_DATA_HOME", at(".local/share")),
+            ("XDG_CONFIG_HOME", at(".config")),
+        ]
+    }
+
+    fn mcp(&self) -> Mcp {
+        let env = self.env();
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        Mcp::start_env(&[], &env)
+    }
+
+    /// Where the server keeps its files under this home.
+    fn app_dir(&self) -> std::path::PathBuf {
+        let base = if cfg!(windows) {
+            self.root.join("AppData/Local")
+        } else if cfg!(target_os = "macos") {
+            self.root.join("Library/Application Support")
+        } else {
+            self.root.join(".local/share")
+        };
+        base.join("rust-blender-mcp")
+    }
+
+    /// The instance file a bridge started under this home writes.
+    fn record(&self, pid: u32) -> std::path::PathBuf {
+        self.app_dir().join("instances").join(format!("{pid}.json"))
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Instance files a test plants, removed on drop only while they still hold
+/// the bytes the test wrote.
+struct Planted<'h>(&'h Home, Vec<(std::path::PathBuf, Vec<u8>)>);
+
+impl<'h> Planted<'h> {
+    fn new(home: &'h Home) -> Self {
+        Self(home, Vec::new())
+    }
+
+    fn plant(&mut self, pid: u32, pipe: &str) -> std::path::PathBuf {
+        let bytes = serde_json::to_vec_pretty(&json!({
+            "pid": pid, "pipe": pipe, "token": "unused", "blender_version": "5.3.0",
+            "bridge_version": "0.0.0", "headless": true, "started_unix": 1, "capabilities": [],
+        }))
+        .unwrap();
+        self.plant_bytes(pid, bytes)
+    }
+
+    /// Writes `bytes` as the instance file of `pid`.
+    fn plant_bytes(&mut self, pid: u32, bytes: Vec<u8>) -> std::path::PathBuf {
+        let path = self.0.record(pid);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Never replace a file this test did not write.
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap_or_else(|e| panic!("{} exists already: {e}", path.display()));
+        out.write_all(&bytes).unwrap();
+        self.1.push((path.clone(), bytes));
+        path
+    }
+}
+
+impl Drop for Planted<'_> {
+    fn drop(&mut self) {
+        for (path, bytes) in &self.1 {
+            if std::fs::read(path).is_ok_and(|now| now == *bytes) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+/// A bridge socket name that was never created.
+fn unused_pipe(pid: u32) -> String {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("bmcp-{pid}-{:x}{nanos:x}{n:x}", std::process::id())
+}
+
+/// The pid of a process that has exited.
+fn exited_pid() -> u32 {
+    let mut quick = if cfg!(windows) {
+        Command::new("cmd").args(["/C", "exit 0"]).spawn()
+    } else {
+        Command::new("true").spawn()
+    }
+    .expect("a short process starts");
+    let pid = quick.id();
+    quick.wait().unwrap();
+    pid
+}
+
+/// A bridge socket that exists but cannot be checked: a Windows pipe whose
+/// only instance is taken answers busy. The record is planted under `pid`.
+#[cfg(windows)]
+fn busy_socket(
+    planted: &mut Planted<'_>,
+    pid: u32,
+) -> (std::path::PathBuf, Box<dyn std::any::Any>) {
+    use interprocess::local_socket::{ListenerOptions, Stream, prelude::*};
+    let pipe = unused_pipe(pid);
+    let name = || bmcp_proto::socket_name(&pipe).unwrap();
+    let listener = ListenerOptions::new().name(name()).create_sync().unwrap();
+    let holder = Stream::connect(name()).unwrap();
+    (planted.plant(pid, &pipe), Box::new((listener, holder)))
+}
+
+/// Named checks, reported together so one run shows every result.
+#[derive(Default)]
+struct Checks {
+    passed: Vec<String>,
+    failed: Vec<String>,
+    not_run: Vec<String>,
+}
+
+impl Checks {
+    fn check(&mut self, name: &str, ok: bool, detail: impl std::fmt::Display) {
+        if ok {
+            self.passed.push(name.to_string());
+        } else {
+            self.failed.push(format!("{name}: {detail}"));
+        }
+    }
+
+    fn skip(&mut self, name: &str, why: &str) {
+        self.not_run.push(format!("{name}: {why}"));
+    }
+
+    fn finish(self, test: &str) {
+        let report = json!({"test": test, "passed": self.passed, "failed": self.failed,
+                            "not_run": self.not_run});
+        println!("T36_CHECKS {report}");
+        assert!(self.failed.is_empty(), "{report:#}");
+    }
+}
+
+/// session action=list, as text and structured data.
+struct Listed {
+    text: String,
+    data: Value,
+}
+
+impl Listed {
+    fn of(mcp: &mut Mcp) -> Self {
+        let out = mcp.ok("session", json!({"action": "list"}));
+        Self {
+            text: out.text,
+            data: out.data,
+        }
+    }
+
+    fn status(&self, pid: u32) -> Value {
+        self.data["instances"]
+            .as_array()
+            .and_then(|all| all.iter().find(|i| i["pid"] == pid))
+            .map(|i| i["status"].clone())
+            .unwrap_or(Value::Null)
+    }
+
+    fn line(&self, pid: u32) -> String {
+        line_of(&self.text, &format!("pid {pid} |"))
+    }
+}
+
+fn line_of(text: &str, needle: &str) -> String {
+    text.lines()
+        .find(|l| l.contains(needle))
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The text of the blender://instances resource.
+fn instances_resource(mcp: &mut Mcp) -> String {
+    let resource = mcp.request("resources/read", json!({"uri": "blender://instances"}));
+    resource["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Whether a list or resource text tells the caller that nothing runs.
+fn claims_absence(text: &str) -> bool {
+    text.contains("launch")
+        || text.contains("None of these is live")
+        || text.contains("No local Blender instances are running")
+        || text.contains("No Blender instances are running")
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn session_list_tells_live_instances_from_stale_files() {
+    let mut checks = Checks::default();
+    let home = Home::new("tells");
+    let mut host = home.mcp();
+    let launched = host.ok("session", json!({"action": "launch", "headless": true}));
+    let live = launched.data["pid"].as_u64().expect("pid") as u32;
+    // A second server holds no connection to that Blender.
+    let mut observer = home.mcp();
+
+    // A pid now used by a process that is not Blender (a reused pid), and
+    // the pid of a process that has exited.
+    let reused = observer.child.id();
+    let exited = exited_pid();
+    let mut planted = Planted::new(&home);
+    let reused_file = planted.plant(reused, &unused_pipe(reused));
+    let exited_file = planted.plant(exited, &unused_pipe(exited));
+    #[cfg(windows)]
+    let busy = {
+        let pid = std::process::id();
+        let (file, socket) = busy_socket(&mut planted, pid);
+        Some((pid, file, socket))
+    };
+    #[cfg(not(windows))]
+    let busy: Option<(u32, std::path::PathBuf, ())> = None;
+    if busy.is_none() {
+        for name in [
+            "busy_is_inaccessible",
+            "busy_file_kept",
+            "busy_close_refused",
+        ] {
+            checks.skip(name, "needs a Windows pipe");
+        }
+    }
+
+    let listed = Listed::of(&mut observer);
+    let mut pids = vec![live, reused, exited];
+    pids.extend(busy.as_ref().map(|b| b.0));
+    checks.check(
+        "list_names_every_file",
+        pids.iter().all(|p| !listed.line(*p).is_empty()),
+        &listed.text,
+    );
+    checks.check(
+        "probed_live_is_live",
+        listed.status(live) == "live" && !listed.line(live).contains("STALE"),
+        format!("{} / {}", listed.status(live), listed.line(live)),
+    );
+    for (name, pid) in [
+        ("reused_pid_is_stale", reused),
+        ("exited_pid_is_stale", exited),
+    ] {
+        checks.check(
+            name,
+            listed.status(pid) == "stale" && listed.line(pid).contains("STALE: nothing listens"),
+            format!("{} / {}", listed.status(pid), listed.line(pid)),
+        );
+    }
+    if let Some((pid, ..)) = &busy {
+        checks.check(
+            "busy_is_inaccessible",
+            listed.status(*pid) == "inaccessible" && listed.line(*pid).contains("INACCESSIBLE"),
+            format!("{} / {}", listed.status(*pid), listed.line(*pid)),
+        );
+    }
+    checks.check(
+        "live_present_no_verdict",
+        !claims_absence(&listed.text) && !listed.text.contains("No live bridge confirmed"),
+        &listed.text,
+    );
+    checks.check(
+        "stale_files_kept",
+        reused_file.is_file() && exited_file.is_file(),
+        "a probe deleted a file",
+    );
+    if let Some((_, file, ..)) = &busy {
+        checks.check("busy_file_kept", file.is_file(), "a probe deleted it");
+    }
+
+    // The server holding the connection probes it too, and finds it live.
+    let own = Listed::of(&mut host);
+    checks.check(
+        "held_live_is_live",
+        own.status(live) == "live" && own.text.contains(&format!("* pid {live} |")),
+        &own.text,
+    );
+    let text = instances_resource(&mut observer);
+    checks.check(
+        "resource_marks_stale",
+        line_of(&text, &format!("pid {exited} |")).contains("STALE"),
+        &text,
+    );
+    let live_line = line_of(&text, &format!("pid {live} |"));
+    checks.check(
+        "resource_live_unmarked",
+        !live_line.is_empty() && !live_line.contains("STALE") && !live_line.contains("INACC"),
+        &text,
+    );
+    if let Some((pid, ..)) = &busy {
+        checks.check(
+            "resource_marks_inaccessible",
+            line_of(&text, &format!("pid {pid} |")).contains("INACCESSIBLE"),
+            &text,
+        );
+    } else {
+        checks.skip("resource_marks_inaccessible", "needs a Windows pipe");
+    }
+
+    // Closing a stale pid says so and closes nothing; unowned live or
+    // unchecked instances are still refused.
+    let closed = observer.call("session", json!({"action": "close", "pid": exited}));
+    checks.check(
+        "stale_close_explains",
+        closed.error && closed.text.contains("stale") && closed.text.contains("Nothing was closed"),
+        &closed.text,
+    );
+    checks.check(
+        "stale_close_keeps_file",
+        exited_file.is_file(),
+        "close deleted it",
+    );
+    let closed = observer.call("session", json!({"action": "close", "pid": live}));
+    checks.check(
+        "live_close_refused",
+        closed.error && closed.text.contains("it launched"),
+        &closed.text,
+    );
+    if let Some((pid, file, ..)) = &busy {
+        let closed = observer.call("session", json!({"action": "close", "pid": pid}));
+        checks.check(
+            "busy_close_refused",
+            closed.error && closed.text.contains("it launched") && file.is_file(),
+            &closed.text,
+        );
+    }
+
+    // The probes left the bridge serving the client it already had. The host
+    // keeps its connection, so this does not test the idle exit: see
+    // session_probe_leaves_an_unconnected_headless_blender_running.
+    let scene = host.call("scene", json!({}));
+    checks.check("live_still_serves", !scene.error, &scene.text);
+    drop(observer);
+    host.ok("session", json!({"action": "close"}));
+    drop(busy);
+    drop(planted);
+    drop(home);
+    checks.finish("session_list_tells_live_instances_from_stale_files");
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn session_list_never_calls_unchecked_instances_dead() {
+    let mut checks = Checks::default();
+    // The verdict covers every record in the folder, so the observer gets a
+    // folder that holds only what this test plants.
+    let home = Home::new("unchecked");
+    let mut observer = home.mcp();
+
+    // Every bridge gone: absence, and the advice to launch, are earned.
+    {
+        let mut stale = Planted::new(&home);
+        let (a, b) = (exited_pid(), exited_pid());
+        stale.plant(a, &unused_pipe(a));
+        stale.plant(b, &unused_pipe(b));
+        let listed = Listed::of(&mut observer);
+        checks.check(
+            "all_stale_listed_stale",
+            listed.status(a) == "stale" && listed.status(b) == "stale",
+            &listed.text,
+        );
+        checks.check(
+            "all_stale_advises_launch",
+            listed
+                .text
+                .contains("None of these is live. Use action=launch"),
+            &listed.text,
+        );
+        let text = instances_resource(&mut observer);
+        checks.check(
+            "all_stale_resource_says_none_live",
+            text.contains("None of these is live") && text.matches("STALE").count() == 2,
+            &text,
+        );
+    }
+
+    // Only bridges that could not be checked: nothing is known to be dead.
+    let mut odd = Planted::new(&home);
+    let named = exited_pid();
+    // The socket name of another pid fails the form check.
+    odd.plant(named, &unused_pipe(named + 1));
+    #[cfg(windows)]
+    let busy = Some(busy_socket(&mut odd, exited_pid()));
+    #[cfg(not(windows))]
+    let busy: Option<(std::path::PathBuf, ())> = None;
+    let unchecked = |checks: &mut Checks, observer: &mut Mcp, stage: &str, n: usize| {
+        let listed = Listed::of(observer);
+        let statuses: Vec<Value> = listed.data["instances"]
+            .as_array()
+            .map(|all| all.iter().map(|i| i["status"].clone()).collect())
+            .unwrap_or_default();
+        checks.check(
+            &format!("{stage}_listed"),
+            statuses.len() == n && !statuses.contains(&json!("live")),
+            &listed.text,
+        );
+        checks.check(
+            &format!("{stage}_no_absence_or_launch_advice"),
+            !claims_absence(&listed.text),
+            &listed.text,
+        );
+        checks.check(
+            &format!("{stage}_says_unconfirmed"),
+            listed.text.contains("No live bridge confirmed"),
+            &listed.text,
+        );
+        let text = instances_resource(observer);
+        checks.check(
+            &format!("{stage}_resource_unconfirmed"),
+            text.contains("INACCESSIBLE")
+                && text.contains("No live bridge confirmed")
+                && !claims_absence(&text),
+            &text,
+        );
+    };
+    let n = 1 + usize::from(busy.is_some());
+    unchecked(&mut checks, &mut observer, "unchecked_only", n);
+    let listed = Listed::of(&mut observer);
+    checks.check(
+        "bad_name_is_inaccessible",
+        listed.status(named) == "inaccessible"
+            && listed.line(named).contains("not a bridge socket"),
+        listed.line(named),
+    );
+
+    // Gone and unchecked together: still nothing known to be dead.
+    let gone = exited_pid();
+    odd.plant(gone, &unused_pipe(gone));
+    unchecked(&mut checks, &mut observer, "mixed", n + 1);
+    drop(busy);
+    drop(odd);
+
+    // Records that cannot be read are reported by file name, without their
+    // contents, and never taken as no instance at all.
+    let mut bad = Planted::new(&home);
+    let shape = exited_pid();
+    bad.plant_bytes(
+        shape,
+        br#"{"pid": "T36-SECRET-1", "pipe": "T36-SECRET-2", "token": "T36-SECRET-3"}"#.to_vec(),
+    );
+    let cut = exited_pid();
+    bad.plant_bytes(cut, br#"{"pid": 1, "token": "T36-SECRET-4"#.to_vec());
+    let denied = exited_pid();
+    let denied_file = bad.plant(denied, &unused_pipe(denied));
+    let unlock = deny_read(&denied_file);
+    let listed = Listed::of(&mut observer);
+    let text = instances_resource(&mut observer);
+    let unreadable = listed.data["unreadable"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let named_in = |pid: u32, reason: &str| {
+        let file = format!("{pid}.json");
+        unreadable.iter().any(|u| {
+            u["file"] == file.as_str() && u["reason"].as_str().unwrap_or("").contains(reason)
+        }) && line_of(&listed.text, &file).contains("UNREADABLE")
+            && line_of(&text, &file).contains("UNREADABLE")
+    };
+    checks.check(
+        "malformed_named",
+        named_in(shape, "not a valid instance record") && named_in(cut, "not a valid"),
+        &listed.text,
+    );
+    match &unlock {
+        Some(_) => checks.check(
+            "denied_named",
+            named_in(denied, "could not be read"),
+            &listed.text,
+        ),
+        None => checks.skip("denied_named", "the record stayed readable"),
+    }
+    checks.check(
+        "contents_not_repeated",
+        !listed.text.contains("SECRET")
+            && !listed.data.to_string().contains("SECRET")
+            && !text.contains("SECRET"),
+        &listed.text,
+    );
+    checks.check(
+        "unreadable_not_absence",
+        !claims_absence(&listed.text)
+            && listed.text.contains("No live bridge confirmed")
+            && !claims_absence(&text)
+            && text.contains("No live bridge confirmed"),
+        format!("{}\n---\n{text}", listed.text),
+    );
+    drop(unlock);
+
+    // The automatic client is unchanged: it skips what it cannot read and
+    // still removes the file of a bridge it finds gone.
+    let gone = exited_pid();
+    let gone_file = bad.plant(gone, &unused_pipe(gone));
+    let call = observer.call("scene", json!({}));
+    checks.check(
+        "client_unchanged",
+        call.error && !gone_file.exists() && home.record(shape).is_file(),
+        &call.text,
+    );
+    drop(observer);
+    drop(bad);
+    drop(home);
+    checks.finish("session_list_never_calls_unchecked_instances_dead");
+}
+
+/// Denies this account reading `path` until the guard drops; None if the
+/// file stays readable (an administrator or root reads anyway).
+fn deny_read(path: &std::path::Path) -> Option<Box<dyn std::any::Any>> {
+    #[cfg(windows)]
+    {
+        struct Undo(std::path::PathBuf, String);
+        impl Drop for Undo {
+            fn drop(&mut self) {
+                let _ = Command::new("icacls")
+                    .arg(&self.0)
+                    .args(["/remove:d", &self.1])
+                    .stdout(Stdio::null())
+                    .status();
+            }
+        }
+        let out = Command::new("whoami")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .ok()?;
+        let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let sid = format!("*{}", line.rsplit(',').next()?.trim_matches('"'));
+        let undo = Undo(path.to_path_buf(), sid.clone());
+        Command::new("icacls")
+            .arg(path)
+            .args(["/deny", &format!("{sid}:(RD)")])
+            .stdout(Stdio::null())
+            .status()
+            .ok()
+            .filter(|s| s.success())?;
+        std::fs::read(path)
+            .is_err()
+            .then(|| Box::new(undo) as Box<dyn std::any::Any>)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        struct Undo(std::path::PathBuf);
+        impl Drop for Undo {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, PermissionsExt::from_mode(0o600));
+            }
+        }
+        let undo = Undo(path.to_path_buf());
+        std::fs::set_permissions(path, PermissionsExt::from_mode(0o000)).ok()?;
+        std::fs::read(path)
+            .is_err()
+            .then(|| Box::new(undo) as Box<dyn std::any::Any>)
+    }
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn session_probe_leaves_an_unconnected_headless_blender_running() {
+    let mut checks = Checks::default();
+    // Its own folder: an unrelated Blender cannot be found or probed here.
+    let home = Home::new("idle");
+    // A launch puts this build's bridge where Blender can load it.
+    let mut host = home.mcp();
+    host.ok("session", json!({"action": "launch", "headless": true}));
+    host.ok("session", json!({"action": "close"}));
+    drop(host);
+    let bridges = home.app_dir().join("bridge");
+    let module = std::fs::read_dir(&bridges)
+        .unwrap()
+        .flatten()
+        .flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten())
+        .filter(|f| f.file_name().to_string_lossy().starts_with("bmcp_bridge"))
+        .max_by_key(|f| f.metadata().and_then(|m| m.modified()).ok())
+        .expect("a bridge copy");
+    let dir = serde_json::to_string(&module.path().parent().unwrap().to_string_lossy()).unwrap();
+    let Some(blender) = std::env::var_os("BLENDER_PATH") else {
+        checks.skip("all", "BLENDER_PATH is not set");
+        return checks.finish("session_probe_leaves_an_unconnected_headless_blender_running");
+    };
+
+    // A headless Blender serving a bridge no client has connected to. It
+    // leaves 2 s after its last client disconnects, or after 60 s with none.
+    let mut blender = Command::new(blender)
+        .args(["--background", "--python-exit-code", "1", "--python-expr"])
+        .arg(format!(
+            "import sys; sys.path.insert(0, {dir}); import bmcp_bridge; bmcp_bridge.serve_forever()"
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .envs(home.env())
+        .spawn()
+        .expect("Blender starts");
+    let pid = blender.id();
+    let started = Instant::now();
+    while !home.record(pid).is_file() && started.elapsed() < Duration::from_secs(90) {
+        assert!(
+            blender.try_wait().unwrap().is_none(),
+            "Blender exited at startup"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Probe it again and again for longer than the 2 s exit. A probe counted
+    // as a client that left would start the 2 s exit; but each new probe
+    // could also restart that timer, so probing alone cannot show it never
+    // started. The silence after the last probe can.
+    let mut observer = home.mcp();
+    let first = Instant::now();
+    let mut probes = 0;
+    let mut not_live = Vec::new();
+    while first.elapsed() < Duration::from_millis(4500) {
+        let listed = Listed::of(&mut observer);
+        probes += 1;
+        if listed.status(pid) != "live" {
+            not_live.push(format!("{:?}: {}", first.elapsed(), listed.line(pid)));
+        }
+        let _ = instances_resource(&mut observer);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    checks.check(
+        "live_at_every_probe",
+        probes >= 8 && not_live.is_empty(),
+        format!("{probes} probes; {not_live:?}"),
+    );
+    // 3 s of silence, longer than the 2 s exit: a timer started or restarted
+    // by the last probe would have ended the Blender by now.
+    let last_probe = Instant::now();
+    std::thread::sleep(Duration::from_secs(3));
+    checks.check(
+        "unconnected_blender_outlives_probes",
+        blender.try_wait().unwrap().is_none() && home.record(pid).is_file(),
+        format!(
+            "it exited within {:?} of the last probe",
+            last_probe.elapsed()
+        ),
+    );
+
+    // A real client connects and leaves; the Blender then exits on its own.
+    let used = observer.call("session", json!({"action": "use", "pid": pid}));
+    let scene = observer.call("scene", json!({}));
+    checks.check(
+        "serves_a_real_client",
+        !used.error && !scene.error,
+        format!("{}\n{}", used.text, scene.text),
+    );
+    drop(observer);
+    let left = Instant::now();
+    let exited = loop {
+        if blender.try_wait().unwrap().is_some() {
+            break true;
+        }
+        if left.elapsed() > Duration::from_secs(30) {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    checks.check(
+        "exits_on_its_own_after_its_client",
+        exited && !home.record(pid).exists(),
+        format!("pid {pid} did not exit within 30 s of its client leaving; nothing was ended"),
+    );
+    drop(home);
+    checks.finish("session_probe_leaves_an_unconnected_headless_blender_running");
+}
