@@ -16258,3 +16258,1214 @@ print('VOL', json.dumps(part_volumes(NAME)))
 
     mcp.ok("session", json!({"action": "close"}));
 }
+
+/// The pixels that differ from the corner pixel (the background): mask,
+/// count and box (width, height).
+struct KeyedPoseShape {
+    mask: Vec<bool>,
+    n: usize,
+    size: (u32, u32),
+}
+
+fn keyed_pose_silhouette(path: &std::path::Path) -> KeyedPoseShape {
+    let Ok(img) = image::open(path) else {
+        return KeyedPoseShape {
+            mask: Vec::new(),
+            n: 0,
+            size: (0, 0),
+        };
+    };
+    let img = img.to_rgb8();
+    let bg = *img.get_pixel(0, 0);
+    let (mut n, mut b) = (0, [u32::MAX, u32::MAX, 0, 0]);
+    let mut mask = Vec::new();
+    for (x, y, p) in img.enumerate_pixels() {
+        let on = (0..3).any(|c| p[c].abs_diff(bg[c]) > 12);
+        mask.push(on);
+        if on {
+            n += 1;
+            b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+        }
+    }
+    let size = if n == 0 {
+        (0, 0)
+    } else {
+        (b[2] - b[0] + 1, b[3] - b[1] + 1)
+    };
+    KeyedPoseShape { mask, n, size }
+}
+
+impl KeyedPoseShape {
+    /// Same silhouette within anti-aliasing: at most 3% of it differs.
+    fn same(&self, other: &Self) -> bool {
+        let diff = self
+            .mask
+            .iter()
+            .zip(&other.mask)
+            .filter(|(a, b)| a != b)
+            .count();
+        self.n > 50 && self.mask.len() == other.mask.len() && diff * 100 <= 3 * self.n.max(other.n)
+    }
+    /// Long side at least three times the short side.
+    fn wide(&self) -> bool {
+        self.n > 50 && self.size.0 > 3 * self.size.1
+    }
+    fn tall(&self) -> bool {
+        self.n > 50 && self.size.1 > 3 * self.size.0
+    }
+    /// Turned 45 degrees: a square box.
+    fn diagonal(&self) -> bool {
+        self.n > 50 && self.size.0.abs_diff(self.size.1) <= 2
+    }
+}
+
+/// Server and headless Blender with factory settings (also for render
+/// workers), and a new folder for this run's files.
+fn keyed_pose_session(tag: &str) -> (Mcp, std::path::PathBuf) {
+    let mut mcp = Mcp::start_with(&["--factory-startup"]);
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "bmcp_e2e_keyed_pose_{tag}_{}_{stamp}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&dir).expect("a new folder for this run");
+    (mcp, dir)
+}
+
+/// Prints, per object, curves, keys, muted curves, NLA tracks and drivers.
+const KEYED_POSE_PRELUDE_CURVES: &str = r#"
+def report(n):
+    ob = D.objects[n]
+    ad = ob.animation_data
+    if hasattr(ad, 'action_slot'):
+        from bpy_extras import anim_utils
+        b = anim_utils.action_get_channelbag_for_slot(ad.action, ad.action_slot)
+    else:
+        b = ad.action
+    print('curves', n, len(b.fcurves), sum(len(f.keyframe_points) for f in b.fcurves), sum(f.mute for f in b.fcurves), len(ad.nla_tracks), len(ad.drivers))
+"#;
+
+/// Python shared by the scenes: an empty scene, a mesh maker and the curves
+/// of an object's action in either action layout.
+const KEYED_POSE_PRELUDE: &str = r#"
+import bmesh, math
+for o in list(D.objects):
+    D.objects.remove(o)
+sc = C.scene
+sc.render.engine = 'BLENDER_WORKBENCH'
+sc.frame_set(1)
+def mesh(name):
+    me = D.meshes.new(name)
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0)
+    bm.to_mesh(me)
+    bm.free()
+    ob = D.objects.new(name, me)
+    sc.collection.objects.link(ob)
+    return ob
+def bag(ob):
+    ad = ob.animation_data
+    if hasattr(ad, 'action_slot'):
+        from bpy_extras import anim_utils
+        return anim_utils.action_get_channelbag_for_slot(ad.action, ad.action_slot)
+    return ad.action
+def camera(name, x):
+    cd = D.cameras.new(name)
+    cd.type = 'ORTHO'
+    cd.ortho_scale = 3.0
+    cam = D.objects.new(name, cd)
+    sc.collection.objects.link(cam)
+    cam.location = (x, 0, 6)
+    return cam
+"#;
+
+fn keyed_pose_wait_job(mcp: &mut Mcp, job_id: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut job = json!({});
+    while Instant::now() < deadline {
+        job = mcp
+            .ok("render", json!({"action": "status", "job_id": job_id}))
+            .data;
+        if job["state"] != "running" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    job
+}
+
+/// Named checks: `engine_*` record what Blender does and hold before and
+/// after the change; the others are the warning's. All run, then the test
+/// fails listing every failed name.
+#[derive(Default)]
+struct KeyedPoseChecks {
+    passed: Vec<String>,
+    failed: Vec<String>,
+}
+
+impl KeyedPoseChecks {
+    fn check(&mut self, name: &str, ok: bool, detail: impl std::fmt::Display) {
+        if ok {
+            self.passed.push(name.into());
+        } else {
+            self.failed.push(format!("{name}: {detail}"));
+        }
+    }
+    fn finish(self, test: &str) {
+        println!(
+            "KEYED_POSE_CHECKS {}",
+            json!({"test": test, "passed": self.passed, "failed": self.failed})
+        );
+        assert!(self.failed.is_empty(), "failed checks: {:#?}", self.failed);
+    }
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn render_keyed_pose_warns_when_keys_replace_an_unkeyed_pose() {
+    let (mut mcp, dir) = keyed_pose_session("still");
+    let png = |name: &str| dir.join(name).to_string_lossy().replace('\\', "/");
+    let exec = |mcp: &mut Mcp, code: &str| mcp.ok("exec", json!({"code": code})).text;
+    let mut c = KeyedPoseChecks::default();
+
+    // A long thin bar seen from above: its keys hold it flat (0 degrees).
+    // Off camera: a shape key (a datablock other than the object), a muted
+    // curve and a change too small to matter; an object with NLA tracks and
+    // a curve on a text property cannot be compared and say so.
+    let scene = r#"
+bar = mesh('Bar')
+bar.scale = (2.0, 0.2, 0.2)
+cd = D.cameras.new('Cam')
+cd.type = 'ORTHO'
+cd.ortho_scale = 3.0
+cam = D.objects.new('Cam', cd)
+sc.collection.objects.link(cam)
+cam.location = (0, 0, 5)
+sc.camera = cam
+bar.keyframe_insert('rotation_euler', index=2, frame=1)
+bar.keyframe_insert('rotation_euler', index=2, frame=10)
+aux = mesh('Aux')
+aux.location = (100.0, 0.0, 0.0)
+aux.shape_key_add(name='Basis')
+lift = aux.shape_key_add(name='Lift')
+lift.value = 0.0
+lift.keyframe_insert('value', frame=1)
+aux.keyframe_insert('location', index=0, frame=1)
+aux.keyframe_insert('scale', index=0, frame=1)
+aux.pass_index = 2
+aux.keyframe_insert('pass_index', frame=1)
+aux.keyframe_insert('hide_render', frame=1)
+bag(aux).fcurves.find('location', index=0).mute = True
+mode = bag(aux).fcurves.new('rotation_mode')
+mode.keyframe_points.insert(1, 0.0)
+nla = D.objects.new('Nla', None)
+sc.collection.objects.link(nla)
+nla.location = (200.0, 0.0, 0.0)
+nla.keyframe_insert('location', index=1, frame=1)
+track = nla.animation_data.nla_tracks.new()
+track.strips.new('hold', 1, nla.animation_data.action)
+sc.frame_set(1)
+"#;
+    exec(&mut mcp, &format!("{KEYED_POSE_PRELUDE}{scene}"));
+    let still = |mcp: &mut Mcp, name: &str| {
+        mcp.ok(
+            "render",
+            json!({"engine": "WORKBENCH", "resolution": [64, 64], "preview_size": 0,
+                   "file_format": "png", "output": png(name)}),
+        )
+    };
+    let warned = |o: &Outcome| o.text.contains("keyed animation");
+
+    // Keyed baseline: nothing to warn about, and what could not be compared
+    // is listed, not left out.
+    let base = still(&mut mcp, "base.png");
+    let pose = base.data["keyed_pose"].clone();
+    c.check("base_not_warned", !warned(&base), &base.text);
+    c.check("base_frame", pose["frame"] == json!(1.0), &pose);
+    c.check("base_differs_empty", pose["differs"] == json!([]), &pose);
+    c.check("base_complete", pose["complete"] == json!(true), &pose);
+    c.check("base_muted_count", pose["muted"] == json!(1), &pose);
+    // Bar rotation z; Aux scale x, pass index, render visibility; the shape
+    // key: compared values.
+    c.check("base_checked_count", pose["checked"] == json!(5), &pose);
+    let unchecked = pose["unchecked"].as_array().cloned().unwrap_or_default();
+    c.check("base_unchecked_count", unchecked.len() == 2, &pose);
+    let reason = |u: &Value, part: &str| u["reason"].as_str().is_some_and(|r| r.contains(part));
+    c.check(
+        "base_unchecked_nla",
+        unchecked
+            .iter()
+            .any(|u| u["id"] == "Nla" && reason(u, "NLA")),
+        &pose,
+    );
+    c.check(
+        "base_unchecked_summary",
+        base.text.contains(
+            "2 animated channel(s) or datablock(s) could not be compared with their keys",
+        ),
+        &base.text,
+    );
+    c.check(
+        "base_unchecked_text_property",
+        unchecked.iter().any(|u| {
+            u["id"] == "Aux" && u["data_path"] == "rotation_mode" && reason(u, "not a number")
+        }),
+        &pose,
+    );
+
+    // Unkeyed changes: the bar turned 45 degrees, the shape key fully on, an
+    // integer and a boolean, a muted channel and a 1e-5 change. Inspection
+    // (the evaluated scene) shows the turned bar.
+    exec(
+        &mut mcp,
+        "import math\nb = D.objects['Bar']\nb.rotation_euler[2] = math.radians(45)\na = D.objects['Aux']\na.data.shape_keys.key_blocks['Lift'].value = 1.0\na.location[0] = 101.0\na.scale[0] = 1.00001\na.pass_index = 3\na.hide_render = True",
+    );
+    let inspected = exec(
+        &mut mcp,
+        "print('m00', round(D.objects['Bar'].evaluated_get(C.evaluated_depsgraph_get()).matrix_world[0][0], 4))",
+    );
+    c.check(
+        "engine_inspection_shows_override",
+        inspected.contains("m00 1.4142"),
+        &inspected,
+    );
+    let over = still(&mut mcp, "override.png");
+    c.check("override_warned", warned(&over), &over.text);
+    c.check(
+        "override_text_bar",
+        over.text.contains(
+            "Object \"Bar\": rotation_euler[2] is 0.785 here, but its keyed animation gives 0 at frame 1",
+        ),
+        &over.text,
+    );
+    c.check(
+        "override_text_shape_key",
+        over.text
+            .contains("Key \"Key\" (object \"Aux\"): key_blocks[\"Lift\"].value is 1 here"),
+        &over.text,
+    );
+    let differs = over.data["keyed_pose"]["differs"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    c.check(
+        "override_text_int_and_bool",
+        over.text.contains(
+            "Object \"Aux\": pass_index is 3 here, but its keyed animation gives 2 at frame 1",
+        ) && over.text.contains(
+            "Object \"Aux\": hide_render is True here, but its keyed animation gives False at frame 1",
+        ),
+        &over.text,
+    );
+    c.check(
+        "override_differs_count",
+        differs.len() == 4,
+        format!("{differs:?}"),
+    );
+    let by_id = |id: &str| {
+        differs
+            .iter()
+            .find(|d| d["id"] == id)
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let bar = by_id("Bar");
+    c.check(
+        "override_bar_fields",
+        (
+            &bar["id_type"],
+            &bar["objects"],
+            &bar["data_path"],
+            &bar["index"],
+            &bar["frame"],
+        ) == (
+            &json!("OBJECT"),
+            &json!(["Bar"]),
+            &json!("rotation_euler"),
+            &json!(2),
+            &json!(1.0),
+        ) && bar["keyed"] == json!(0.0)
+            && bar["current"]
+                .as_f64()
+                .is_some_and(|v| (v - std::f64::consts::FRAC_PI_4).abs() < 1e-5),
+        &bar,
+    );
+    let key = by_id("Key");
+    c.check(
+        "override_shape_key_fields",
+        (
+            &key["id_type"],
+            &key["objects"],
+            &key["data_path"],
+            &key["current"],
+            &key["keyed"],
+        ) == (
+            &json!("KEY"),
+            &json!(["Aux"]),
+            &json!("key_blocks[\"Lift\"].value"),
+            &json!(1.0),
+            &json!(0.0),
+        ),
+        &key,
+    );
+    c.check(
+        "override_muted_and_tiny_not_flagged",
+        !over.text.contains("location[0]") && !over.text.contains("scale[0]"),
+        &over.text,
+    );
+    // Independent of the warning: the render shows the keyed (flat) bar, and
+    // Blender put the keyed value back into the property.
+    let base_shape = keyed_pose_silhouette(&dir.join("base.png"));
+    let over_shape = keyed_pose_silhouette(&dir.join("override.png"));
+    c.check("engine_bar_in_view", base_shape.wide(), base_shape.n);
+    c.check(
+        "engine_override_render_equals_keyed_baseline",
+        base_shape.same(&over_shape),
+        format!("{:?} vs {:?}", base_shape.size, over_shape.size),
+    );
+    let after = exec(
+        &mut mcp,
+        "print('rot_z', round(D.objects['Bar'].rotation_euler[2], 4))",
+    );
+    c.check(
+        "engine_render_puts_keyed_value_back",
+        after.contains("rot_z 0.0"),
+        &after,
+    );
+
+    // Keyed control: the same turn, keyed, renders turned and is not flagged.
+    exec(
+        &mut mcp,
+        "import math\nb = D.objects['Bar']\nb.rotation_euler[2] = math.radians(45)\nb.keyframe_insert('rotation_euler', index=2, frame=1)\nk = D.objects['Aux'].data.shape_keys.key_blocks['Lift']\nk.value = 1.0\nk.keyframe_insert('value', frame=1)",
+    );
+    let keyed = still(&mut mcp, "keyed.png");
+    c.check("keyed_not_warned", !warned(&keyed), &keyed.text);
+    c.check(
+        "keyed_differs_empty",
+        keyed.data["keyed_pose"]["differs"] == json!([]),
+        &keyed.data,
+    );
+    let keyed_shape = keyed_pose_silhouette(&dir.join("keyed.png"));
+    c.check(
+        "engine_keyed_turn_renders_turned",
+        keyed_shape.diagonal() && !keyed_shape.same(&base_shape),
+        format!("flat {:?}, turned {:?}", base_shape.size, keyed_shape.size),
+    );
+
+    // Animations and background jobs warn too.
+    exec(&mut mcp, "D.objects['Bar'].rotation_euler[2] = 0.0");
+    let frames = mcp.ok(
+        "render",
+        json!({"engine": "WORKBENCH", "resolution": [64, 64], "preview_size": 0,
+               "frames": [1, 1, 1], "output": png("frames_")}),
+    );
+    c.check(
+        "frames_warned",
+        frames.text.contains(
+            "Object \"Bar\": rotation_euler[2] is 0 here, but its keyed animation gives 0.785 at frame 1",
+        ),
+        &frames.text,
+    );
+    exec(&mut mcp, "D.objects['Bar'].rotation_euler[2] = 0.0");
+    let started = mcp.ok(
+        "render",
+        json!({"action": "start", "engine": "WORKBENCH", "resolution": [64, 64],
+               "file_format": "png", "output": png("job.png")}),
+    );
+    c.check(
+        "job_start_warned",
+        started.data["warnings"]
+            .to_string()
+            .contains("Object \\\"Bar\\\": rotation_euler[2] is 0 here"),
+        &started.data,
+    );
+    let job_id = started.data["job_id"].as_str().expect("job_id").to_string();
+    let job = keyed_pose_wait_job(&mut mcp, &job_id);
+    c.check("engine_job_succeeded", job["state"] == "succeeded", &job);
+    c.check(
+        "job_warned",
+        job["warnings"].as_array().is_some_and(|w| {
+            w.iter().any(|w| {
+                w.as_str()
+                    .is_some_and(|w| w.contains("Object \"Bar\": rotation_euler[2] is 0 here"))
+            })
+        }),
+        &job,
+    );
+    let job_shape = keyed_pose_silhouette(&dir.join("job.png"));
+    c.check(
+        "engine_job_renders_keyed_turn",
+        job_shape.same(&keyed_shape),
+        format!("{:?}", job_shape.size),
+    );
+
+    // Nothing was keyed, cleared or muted by the checks.
+    let curves = exec(
+        &mut mcp,
+        &format!("{KEYED_POSE_PRELUDE_CURVES}for n in ('Bar', 'Aux', 'Nla'):\n    report(n)"),
+    );
+    c.check(
+        "animation_untouched",
+        curves.contains("curves Bar 1 2 0 0 0")
+            && curves.contains("curves Aux 5 5 1 0 0")
+            && curves.contains("curves Nla 1 1 0 1 0"),
+        &curves,
+    );
+    mcp.ok("session", json!({"action": "close"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    c.finish("still");
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn render_keyed_pose_follows_frames_drivers_bones_and_viewpoints() {
+    let (mut mcp, dir) = keyed_pose_session("frames");
+    let png = |name: &str| dir.join(name).to_string_lossy().replace('\\', "/");
+    let exec = |mcp: &mut Mcp, code: &str| mcp.ok("exec", json!({"code": code})).text;
+    let mut c = KeyedPoseChecks::default();
+
+    // The bar is keyed flat at frame 1 and upright (90 degrees) at frame 10.
+    // A rig at x=50 holds a bar on its bone, seen by RigCam. Off camera: an
+    // empty keyed and driven on location x (keyed only on y), one whose NLA
+    // track is muted, and one with ten keyed custom properties.
+    let scene = r#"
+bar = mesh('Bar')
+bar.scale = (2.0, 0.2, 0.2)
+cam = camera('Cam', 0.0)
+sc.camera = cam
+cam.keyframe_insert('location', index=2, frame=1)
+bar.keyframe_insert('rotation_euler', index=2, frame=1)
+bar.rotation_euler[2] = math.pi / 2
+bar.keyframe_insert('rotation_euler', index=2, frame=10)
+drv = D.objects.new('Drv', None)
+sc.collection.objects.link(drv)
+drv.location = (300.0, 0.0, 0.0)
+drv.keyframe_insert('location', index=0, frame=1)
+drv.keyframe_insert('location', index=1, frame=1)
+drv.driver_add('location', 0).driver.expression = '305.0'
+nm = D.objects.new('NlaMuted', None)
+sc.collection.objects.link(nm)
+nm.location = (400.0, 0.0, 0.0)
+nm.keyframe_insert('location', index=2, frame=1)
+track = nm.animation_data.nla_tracks.new()
+track.strips.new('hold', 1, nm.animation_data.action)
+track.mute = True
+many = D.objects.new('Many', None)
+sc.collection.objects.link(many)
+many.location = (500.0, 0.0, 0.0)
+for i in range(10):
+    many['p%d' % i] = 0.0
+    many.keyframe_insert('["p%d"]' % i, frame=1)
+arm = D.armatures.new('Rig')
+rig = D.objects.new('Rig', arm)
+sc.collection.objects.link(rig)
+rig.location = (50.0, 0.0, 0.0)
+C.view_layer.objects.active = rig
+bpy.ops.object.mode_set(mode='EDIT')
+bone = arm.edit_bones.new('Bone')
+bone.head = (0.0, 0.0, 0.0)
+bone.tail = (0.0, 0.0, 1.0)
+bpy.ops.object.mode_set(mode='OBJECT')
+pb = rig.pose.bones['Bone']
+pb.rotation_mode = 'XYZ'
+pb.keyframe_insert('rotation_euler', index=1, frame=1)
+held = mesh('Held')
+held.scale = (2.0, 0.2, 0.2)
+held.parent = rig
+held.parent_type = 'BONE'
+held.parent_bone = 'Bone'
+camera('RigCam', 50.0)
+sc.frame_set(1)
+print('scene ready', len(D.objects))
+"#;
+    let ready = exec(&mut mcp, &format!("{KEYED_POSE_PRELUDE}{scene}"));
+    c.check("scene_ready", ready.contains("scene ready 8"), &ready);
+    mcp.ok(
+        "stage",
+        json!({"viewpoint_action": "save", "viewpoint": "Top"}),
+    );
+    let render = |mcp: &mut Mcp, extra: Value| {
+        let mut args = json!({"engine": "WORKBENCH", "resolution": [64, 64],
+                              "preview_size": 0, "file_format": "png"});
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        mcp.ok("render", args)
+    };
+    let claims = |o: &Outcome| o.text.contains("the render uses the keyed value");
+    let bar_turn = |mcp: &mut Mcp, deg: &str| {
+        exec(
+            mcp,
+            &format!("D.objects['Bar'].rotation_euler[2] = math.radians({deg})"),
+        )
+    };
+    let read = |mcp: &mut Mcp, expr: &str| exec(mcp, &format!("print('value', {expr})"));
+
+    // Keyed references, nothing edited: frame 1 flat, frame 10 upright.
+    let base = render(&mut mcp, json!({"output": png("ref1.png")}));
+    let pose = base.data["keyed_pose"].clone();
+    c.check("base_no_claim", !claims(&base), &base.text);
+    c.check("base_differs_empty", pose["differs"] == json!([]), &pose);
+    // Bar, Cam, Drv y, NlaMuted (muted track), Many x10, the pose bone.
+    c.check("base_checked_count", pose["checked"] == json!(15), &pose);
+    c.check("base_driven_count", pose["driven"] == json!(1), &pose);
+    c.check(
+        "base_driver_unchecked",
+        pose["unchecked"].as_array().is_some_and(|u| {
+            u.len() == 1
+                && u[0]["id"] == "Drv"
+                && u[0]["data_path"] == "location"
+                && u[0]["index"] == json!(0)
+                && u[0]["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("driver"))
+        }),
+        &pose,
+    );
+    c.check(
+        "base_coverage_reported",
+        pose["complete"] == json!(true) && pose["covered"] == json!(false),
+        &pose,
+    );
+    render(&mut mcp, json!({"frame": 10, "output": png("ref10.png")}));
+    let ref1 = keyed_pose_silhouette(&dir.join("ref1.png"));
+    let ref10 = keyed_pose_silhouette(&dir.join("ref10.png"));
+    c.check(
+        "engine_keys_flat_then_upright",
+        ref1.wide() && ref10.tall(),
+        format!("{:?} {:?}", ref1.size, ref10.size),
+    );
+
+    // An unkeyed 45 degree turn at frame 1, rendered at frame 10: the
+    // render shows frame 10's keys and Blender resets the edit. That is the
+    // frame asked for, not the keys replacing the pose being rendered.
+    bar_turn(&mut mcp, "45");
+    let f10 = render(&mut mcp, json!({"frame": 10, "output": png("f10.png")}));
+    c.check("frame10_no_claim", !claims(&f10), &f10.text);
+    c.check(
+        "frame10_reset_text",
+        f10.text.contains(
+            "Object \"Bar\": rotation_euler[2] is 0.785 at frame 1 without a key (its keys give 0 there); rendering frame 10 uses the keys there (1.571), not this edit",
+        ),
+        &f10.text,
+    );
+    let d = f10.data["keyed_pose"]["differs"]
+        .as_array()
+        .and_then(|d| d.iter().find(|d| d["id"] == "Bar").cloned())
+        .unwrap_or(Value::Null);
+    c.check(
+        "frame10_fields",
+        d["effect"] == "not_rendered"
+            && d["render_frame"] == json!(10)
+            && d["frame"] == json!(1.0)
+            && d["keyed_at_render"]
+                .as_f64()
+                .is_some_and(|k| (k - std::f64::consts::FRAC_PI_2).abs() < 1e-4),
+        &d,
+    );
+    let f10_shape = keyed_pose_silhouette(&dir.join("f10.png"));
+    c.check(
+        "engine_frame10_renders_its_keys",
+        f10_shape.same(&ref10),
+        format!("{:?}", f10_shape.size),
+    );
+    let after = read(
+        &mut mcp,
+        "C.scene.frame_current, round(D.objects['Bar'].rotation_euler[2], 4)",
+    );
+    c.check(
+        "engine_other_frame_resets_edit",
+        after.contains("value 1 0.0"),
+        &after,
+    );
+
+    // The edit already matches frame 10: nothing is said about frame 1's
+    // keys replacing what is rendered.
+    bar_turn(&mut mcp, "90");
+    let ahead = render(&mut mcp, json!({"frame": 10, "output": png("ahead.png")}));
+    c.check("frame_ahead_no_claim", !claims(&ahead), &ahead.text);
+    c.check(
+        "frame_ahead_reset_text",
+        ahead
+            .text
+            .contains("rendering frame 10 uses the keys there (1.571), not this edit"),
+        &ahead.text,
+    );
+
+    // Ranges: without the current frame the edit is reset; with it, frame 1
+    // renders the keyed value.
+    bar_turn(&mut mcp, "45");
+    let later = render(
+        &mut mcp,
+        json!({"frames": [10, 11, 1], "output": png("later_")}),
+    );
+    c.check(
+        "range_later_reset_text",
+        !claims(&later)
+            && later
+                .text
+                .contains("rendering frames 10-11 uses the keys of each frame, not this edit"),
+        &later.text,
+    );
+    bar_turn(&mut mcp, "45");
+    let from1 = render(
+        &mut mcp,
+        json!({"frames": [1, 2, 1], "output": png("from1_")}),
+    );
+    c.check(
+        "range_with_current_claims",
+        from1.text.contains(
+            "Object \"Bar\": rotation_euler[2] is 0.785 here, but its keyed animation gives 0 at frame 1; the render uses the keyed value",
+        ),
+        &from1.text,
+    );
+    let from1_shape = keyed_pose_silhouette(&dir.join("from1_0001.png"));
+    c.check(
+        "engine_range_frame1_renders_keys",
+        from1_shape.same(&ref1),
+        format!("{:?}", from1_shape.size),
+    );
+
+    // Drivers win over keys; a muted NLA track adds nothing; many changes
+    // are listed eight at a time.
+    exec(
+        &mut mcp,
+        "d = D.objects['Drv']\nd.location[0] = 3.0\nd.location[1] = 7.0\nD.objects['NlaMuted'].location[2] = 9.0\nm = D.objects['Many']\nfor i in range(10):\n    m['p%d' % i] = 1.0",
+    );
+    let many = render(&mut mcp, json!({"output": png("many.png")}));
+    c.check(
+        "driver_channel_not_flagged",
+        !many.text.contains("location[0] is 3"),
+        &many.text,
+    );
+    c.check(
+        "driver_other_index_flagged",
+        many.text.contains(
+            "Object \"Drv\": location[1] is 7 here, but its keyed animation gives 0 at frame 1",
+        ),
+        &many.text,
+    );
+    c.check(
+        "muted_nla_track_compared",
+        many.text
+            .contains("Object \"NlaMuted\": location[2] is 9 here")
+            || many.data["keyed_pose"]["differs"]
+                .as_array()
+                .is_some_and(|d| d.iter().any(|d| d["id"] == "NlaMuted")),
+        &many.data["keyed_pose"],
+    );
+    c.check(
+        "many_overflow_line",
+        many.data["keyed_pose"]["differs_total"] == json!(12)
+            && many
+                .text
+                .contains("4 more unkeyed changes differ from their keys")
+            && many.text.matches("but its keyed animation gives").count() == 8,
+        &many.text,
+    );
+    let driven = read(&mut mcp, "round(D.objects['Drv'].location[0], 3)");
+    c.check(
+        "engine_driver_controls_value",
+        driven.contains("value 305.0"),
+        &driven,
+    );
+
+    // A pose bone: the unkeyed turn is not rendered, the keyed one is.
+    let rig_ref = render(
+        &mut mcp,
+        json!({"camera": "RigCam", "output": png("rig_ref.png")}),
+    );
+    c.check("rig_ref_no_claim", !claims(&rig_ref), &rig_ref.text);
+    exec(
+        &mut mcp,
+        "D.objects['Rig'].pose.bones['Bone'].rotation_euler[1] = math.radians(45)",
+    );
+    let rig = render(
+        &mut mcp,
+        json!({"camera": "RigCam", "output": png("rig_edit.png")}),
+    );
+    c.check(
+        "pose_bone_text",
+        rig.text.contains(
+            "Object \"Rig\": pose.bones[\"Bone\"].rotation_euler[1] is 0.785 here, but its keyed animation gives 0 at frame 1",
+        ),
+        &rig.text,
+    );
+    let rig_ref_shape = keyed_pose_silhouette(&dir.join("rig_ref.png"));
+    let rig_shape = keyed_pose_silhouette(&dir.join("rig_edit.png"));
+    c.check(
+        "engine_pose_bone_edit_not_rendered",
+        (rig_ref_shape.wide() || rig_ref_shape.tall()) && rig_shape.same(&rig_ref_shape),
+        format!("{:?} {:?}", rig_ref_shape.size, rig_shape.size),
+    );
+    exec(
+        &mut mcp,
+        "pb = D.objects['Rig'].pose.bones['Bone']\npb.rotation_euler[1] = math.radians(45)\npb.keyframe_insert('rotation_euler', index=1, frame=1)",
+    );
+    let rig_keyed = render(
+        &mut mcp,
+        json!({"camera": "RigCam", "output": png("rig_keyed.png")}),
+    );
+    c.check(
+        "pose_bone_keyed_not_flagged",
+        !rig_keyed.text.contains("pose.bones"),
+        &rig_keyed.text,
+    );
+    let rig_keyed_shape = keyed_pose_silhouette(&dir.join("rig_keyed.png"));
+    c.check(
+        "engine_pose_bone_keyed_renders_turned",
+        rig_keyed_shape.diagonal(),
+        format!("{:?}", rig_keyed_shape.size),
+    );
+
+    // A viewpoint detaches its camera's keys: an unkeyed camera move is not
+    // replaced there, but is in a plain render from the camera.
+    exec(&mut mcp, "D.objects['Cam'].location[2] = 7.0");
+    let plain = render(&mut mcp, json!({"output": png("cam.png")}));
+    c.check(
+        "camera_edit_flagged",
+        plain.text.contains("Object \"Cam\": location[2] is 7 here"),
+        &plain.text,
+    );
+    exec(&mut mcp, "D.objects['Cam'].location[2] = 7.0");
+    let vp = render(
+        &mut mcp,
+        json!({"viewpoints": ["Top"], "output": png("vp")}),
+    );
+    c.check(
+        "viewpoint_camera_not_flagged",
+        !vp.text.contains("Object \"Cam\"")
+            && vp.data["keyed_pose"]["viewpoint_cameras"] == json!(["Cam"])
+            && vp.data["keyed_pose"]["unchecked"]
+                .as_array()
+                .is_some_and(|u| {
+                    u.iter()
+                        .any(|u| u["id"] == "Cam" && u["code"] == "viewpoint camera")
+                }),
+        format!("{} {}", vp.text, vp.data["keyed_pose"]),
+    );
+
+    // A background job at frame 10 says the same as the blocking render.
+    exec(&mut mcp, "C.scene.frame_set(1)");
+    bar_turn(&mut mcp, "45");
+    let started = mcp.ok(
+        "render",
+        json!({"action": "start", "engine": "WORKBENCH", "resolution": [64, 64],
+               "frame": 10, "file_format": "png", "output": png("job10.png")}),
+    );
+    c.check(
+        "job_start_frame10_text",
+        started.data["warnings"]
+            .to_string()
+            .contains("rendering frame 10 uses the keys there (1.571), not this edit"),
+        &started.data,
+    );
+    let job_id = started.data["job_id"].as_str().expect("job_id").to_string();
+    let job = keyed_pose_wait_job(&mut mcp, &job_id);
+    let job_text = job["warnings"].to_string();
+    c.check(
+        "job_frame10_reset_text",
+        job_text.contains("rendering frame 10 uses the keys there (1.571), not this edit")
+            && !job_text.contains("the render uses the keyed value")
+            && !job_text.contains("reset in the scene"),
+        &job,
+    );
+    let job_shape = keyed_pose_silhouette(&dir.join("job10.png"));
+    c.check(
+        "engine_job_frame10_renders_its_keys",
+        job["state"] == "succeeded" && job_shape.same(&ref10),
+        format!("{} {:?}", job["state"], job_shape.size),
+    );
+
+    // Bounded reports: a shape key shared by 2000 objects names eight of
+    // them, and 302 differences (the job's unkeyed turn of the bar, the
+    // shape key, 300 properties) keep 200 entries with the total.
+    exec(
+        &mut mcp,
+        r#"
+import bmesh
+me = D.meshes.new('Shared')
+bm = bmesh.new()
+bmesh.ops.create_cube(bm, size=1.0)
+bm.to_mesh(me)
+bm.free()
+users = []
+for i in range(2000):
+    o = D.objects.new('S%04d' % i, me)
+    o.location = (1000.0, 0.0, 0.0)
+    C.scene.collection.objects.link(o)
+    users.append(o)
+users[0].shape_key_add(name='Basis')
+k = users[0].shape_key_add(name='K')
+k.value = 0.0
+k.keyframe_insert('value', frame=1)
+big = D.objects.new('Big', None)
+C.scene.collection.objects.link(big)
+big.location = (2000.0, 0.0, 0.0)
+for i in range(300):
+    big['q%d' % i] = 0.0
+    big.keyframe_insert('["q%d"]' % i, frame=1)
+k.value = 1.0
+for i in range(300):
+    big['q%d' % i] = 1.0
+"#,
+    );
+    let stress = render(&mut mcp, json!({"output": png("stress.png")}));
+    let kp = &stress.data["keyed_pose"];
+    let differs = kp["differs"].as_array().cloned().unwrap_or_default();
+    let shared = differs
+        .iter()
+        .find(|d| d["id_type"] == "KEY")
+        .cloned()
+        .unwrap_or(Value::Null);
+    c.check(
+        "stress_entries_capped",
+        kp["differs_total"] == json!(302) && differs.len() == 200,
+        format!("{} {}", kp["differs_total"], differs.len()),
+    );
+    c.check(
+        "stress_users_capped",
+        shared["object_count"] == json!(2000)
+            && shared["objects"].as_array().is_some_and(|o| o.len() == 8)
+            && stress
+                .text
+                .contains("\"S0007\" and 1992 more): key_blocks[\"K\"].value is 1 here"),
+        format!("{shared} {}", stress.text),
+    );
+    c.check(
+        "stress_overflow_line",
+        stress
+            .text
+            .contains("294 more unkeyed changes differ from their keys"),
+        &stress.text,
+    );
+
+    // Nothing was cleared or muted by the checks (the bone key at frame 1
+    // was replaced by the keyed control, not added).
+    let curves = exec(
+        &mut mcp,
+        &format!(
+            "{KEYED_POSE_PRELUDE_CURVES}for n in ('Bar', 'Cam', 'Drv', 'NlaMuted', 'Many', 'Rig'):\n    report(n)"
+        ),
+    );
+    c.check(
+        "animation_untouched",
+        [
+            "curves Bar 1 2 0 0 0",
+            "curves Cam 1 1 0 0 0",
+            "curves Drv 2 2 0 0 1",
+            "curves NlaMuted 1 1 0 1 0",
+            "curves Many 10 10 0 0 0",
+            "curves Rig 1 1 0 0 0",
+        ]
+        .iter()
+        .all(|l| curves.contains(l)),
+        &curves,
+    );
+    mcp.ok("session", json!({"action": "close"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    c.finish("frames");
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn render_keyed_pose_maps_time_and_reports_what_it_cannot_compare() {
+    let (mut mcp, dir) = keyed_pose_session("r3");
+    let png = |name: &str| dir.join(name).to_string_lossy().replace('\\', "/");
+    let exec = |mcp: &mut Mcp, code: &str| mcp.ok("exec", json!({"code": code})).text;
+    let mut c = KeyedPoseChecks::default();
+
+    // The bar is keyed flat at frame 1 and upright at frame 10. Off camera:
+    // an empty whose action was pushed down to an NLA strip (no active
+    // action), and a second camera object sharing the camera's data, whose
+    // lens is keyed.
+    let scene = r#"
+bar = mesh('Bar')
+bar.scale = (2.0, 0.2, 0.2)
+cam = camera('Cam', 0.0)
+sc.camera = cam
+cam.keyframe_insert('location', index=2, frame=1)
+bar.keyframe_insert('rotation_euler', index=2, frame=1)
+bar.rotation_euler[2] = math.pi / 2
+bar.keyframe_insert('rotation_euler', index=2, frame=10)
+pushed = D.objects.new('Pushed', None)
+sc.collection.objects.link(pushed)
+pushed.location = (300.0, 3.0, 0.0)
+pushed.keyframe_insert('location', index=1, frame=1)
+ad = pushed.animation_data
+ad.nla_tracks.new().strips.new('pushed', 1, ad.action)
+ad.action = None
+twin = D.objects.new('Cam2', cam.data)
+sc.collection.objects.link(twin)
+twin.location = (400.0, 0.0, 6.0)
+cam.data.keyframe_insert('lens', frame=1)
+sc.frame_set(1)
+print('scene ready', len(D.objects))
+"#;
+    let ready = exec(&mut mcp, &format!("{KEYED_POSE_PRELUDE}{scene}"));
+    c.check("scene_ready", ready.contains("scene ready 4"), &ready);
+    mcp.ok(
+        "stage",
+        json!({"viewpoint_action": "save", "viewpoint": "Top"}),
+    );
+    let render = |mcp: &mut Mcp, extra: Value| {
+        let mut args = json!({"engine": "WORKBENCH", "resolution": [64, 64],
+                              "preview_size": 0, "file_format": "png"});
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        mcp.ok("render", args)
+    };
+    let claims = |o: &Outcome| o.text.contains("the render uses the keyed value");
+    let read = |mcp: &mut Mcp, expr: &str| exec(mcp, &format!("print('value', {expr})"));
+    let unchecked = |o: &Outcome, id: &str, code: &str| {
+        o.data["keyed_pose"]["unchecked"]
+            .as_array()
+            .is_some_and(|u| u.iter().any(|u| u["id"] == id && u["code"] == code))
+    };
+
+    // A pushed-down action still animates through its NLA strip: it cannot
+    // be compared and says so; Blender renders the strip and drops the edit.
+    exec(&mut mcp, "D.objects['Pushed'].location[1] = 5.0");
+    let nla = render(&mut mcp, json!({"output": png("nla.png")}));
+    c.check(
+        "pushed_nla_unchecked",
+        unchecked(&nla, "Pushed", "NLA")
+            && nla.data["keyed_pose"]["covered"] == json!(false)
+            && nla
+                .text
+                .contains("could not be compared with their keys: 1 x NLA"),
+        format!("{} {}", nla.text, nla.data["keyed_pose"]),
+    );
+    let pushed = read(&mut mcp, "D.objects['Pushed'].location[1]");
+    c.check(
+        "engine_pushed_nla_drops_edit",
+        pushed.contains("value 3.0"),
+        &pushed,
+    );
+    c.check(
+        "visited_reported",
+        nla.data["keyed_pose"]["visited"].as_u64().is_some_and(|v| {
+            v >= nla.data["keyed_pose"]["checked"]
+                .as_u64()
+                .unwrap_or(u64::MAX)
+        }),
+        &nla.data["keyed_pose"],
+    );
+
+    // Frame mapping (old 100, new 200): scene frame 5 evaluates the keys at
+    // animation time 2.5. Rendering scene frame 5 replaces the edit with
+    // the keys; frame 10 renders keys at time 5, not given as a number.
+    exec(
+        &mut mcp,
+        "r = C.scene.render\nr.frame_map_old = 100\nr.frame_map_new = 200\nC.scene.frame_set(5)",
+    );
+    render(
+        &mut mcp,
+        json!({"frames": [5, 5, 1], "output": png("mapref_")}),
+    );
+    exec(
+        &mut mcp,
+        "D.objects['Bar'].rotation_euler[2] = math.radians(45)",
+    );
+    let mapped = render(
+        &mut mcp,
+        json!({"frames": [5, 5, 1], "output": png("mapped_")}),
+    );
+    c.check(
+        "mapped_range_claims",
+        claims(&mapped)
+            && mapped.text.contains(
+                "Object \"Bar\": rotation_euler[2] is 0.785 here, but its keyed animation gives",
+            )
+            && mapped.text.contains("at frame 5 (animation time 2.5)"),
+        &mapped.text,
+    );
+    // The keyed value reported is the one Blender wrote back while
+    // rendering: the keys at animation time 2.5, not at frame 5.
+    let written = read(&mut mcp, "D.objects['Bar'].rotation_euler[2]");
+    let reported = mapped.data["keyed_pose"]["differs"]
+        .as_array()
+        .and_then(|d| d.iter().find(|d| d["id"] == "Bar"))
+        .and_then(|d| d["keyed"].as_f64());
+    let written_value = written
+        .split_whitespace()
+        .skip_while(|w| *w != "value")
+        .nth(1)
+        .and_then(|v| v.parse::<f64>().ok());
+    c.check(
+        "engine_mapped_keyed_value_matches_render",
+        matches!((reported, written_value), (Some(r), Some(w)) if (r - w).abs() < 1e-4 && w < 0.5),
+        format!("reported {reported:?}, written {written}"),
+    );
+    let mapref = keyed_pose_silhouette(&dir.join("mapref_0005.png"));
+    let mapped_shape = keyed_pose_silhouette(&dir.join("mapped_0005.png"));
+    c.check(
+        "engine_mapped_frame_renders_keys",
+        mapped_shape.same(&mapref) && !mapped_shape.diagonal(),
+        format!("{:?} {:?}", mapref.size, mapped_shape.size),
+    );
+    exec(
+        &mut mcp,
+        "D.objects['Bar'].rotation_euler[2] = math.radians(45)",
+    );
+    let later = render(
+        &mut mcp,
+        json!({"frame": 10, "output": png("mapped10.png")}),
+    );
+    let d = later.data["keyed_pose"]["differs"]
+        .as_array()
+        .and_then(|d| d.iter().find(|d| d["id"] == "Bar").cloned())
+        .unwrap_or(Value::Null);
+    c.check(
+        "mapped_other_frame_no_number",
+        !claims(&later)
+            && later
+                .text
+                .contains("rendering frame 10 uses its keys there, not this edit")
+            && d["keyed_at_render"].is_null()
+            && d["frame"] == json!(5.0)
+            && d["time"] == json!(2.5),
+        format!("{} {d}", later.text),
+    );
+    exec(
+        &mut mcp,
+        "r = C.scene.render\nr.frame_map_old = 100\nr.frame_map_new = 100\nC.scene.frame_set(1)",
+    );
+
+    // A subframe is not the whole frame a render sets.
+    exec(
+        &mut mcp,
+        "C.scene.frame_set(1, subframe=0.5)\nD.objects['Bar'].rotation_euler[2] = math.radians(45)",
+    );
+    let sub = render(&mut mcp, json!({"frame": 1, "output": png("sub.png")}));
+    c.check(
+        "subframe_not_rendered_frame",
+        !claims(&sub)
+            && sub
+                .text
+                .contains("Object \"Bar\": rotation_euler[2] is 0.785 at frame 1.5 without a key"),
+        &sub.text,
+    );
+    exec(&mut mcp, "C.scene.frame_set(1)");
+
+    // Viewpoints: their camera (object and data, even when another object
+    // shares the data) is not compared, at the current frame or another.
+    exec(
+        &mut mcp,
+        "D.objects['Cam'].data.lens = 80.0\nD.objects['Cam'].location[2] = 7.0",
+    );
+    let vp = render(
+        &mut mcp,
+        json!({"viewpoints": ["Top"], "output": png("vp")}),
+    );
+    c.check(
+        "viewpoint_shared_data_not_claimed",
+        !vp.text.contains("Camera \"Cam\"")
+            && !vp.text.contains("Object \"Cam\"")
+            && unchecked(&vp, "Cam", "viewpoint camera")
+            && vp.data["keyed_pose"]["unchecked"]
+                .as_array()
+                .is_some_and(|u| {
+                    u.iter()
+                        .any(|u| u["id_type"] == "CAMERA" && u["code"] == "viewpoint camera")
+                }),
+        format!("{} {}", vp.text, vp.data["keyed_pose"]),
+    );
+    exec(
+        &mut mcp,
+        "D.objects['Cam'].data.lens = 80.0\nD.objects['Cam'].location[2] = 7.0",
+    );
+    let vp10 = render(
+        &mut mcp,
+        json!({"viewpoints": ["Top"], "frame": 10, "output": png("vp10")}),
+    );
+    c.check(
+        "viewpoint_other_frame_uncertain",
+        !vp10.text.contains("\"Cam\"") && unchecked(&vp10, "Cam", "viewpoint camera"),
+        format!("{} {}", vp10.text, vp10.data["keyed_pose"]),
+    );
+
+    // Reasons are grouped by kind: 300 actions blended over empty NLA tracks
+    // at 300 influences give one bucket, 200 entries and the total.
+    exec(
+        &mut mcp,
+        r#"
+for i in range(300):
+    o = D.objects.new('Blend%03d' % i, None)
+    C.scene.collection.objects.link(o)
+    o.location = (500.0, 0.0, 0.0)
+    o.keyframe_insert('location', index=0, frame=1)
+    ad = o.animation_data
+    ad.nla_tracks.new()
+    ad.action_influence = 0.5 + i * 0.001
+"#,
+    );
+    let many = render(&mut mcp, json!({"output": png("blends.png")}));
+    let summary = many
+        .text
+        .split("; ")
+        .find(|l| l.contains("could not be compared with their keys"))
+        .map(|l| l.rsplit("Warnings: ").next().unwrap_or(l))
+        .unwrap_or("")
+        .to_string();
+    c.check(
+        "reasons_bucketed",
+        summary.contains("300 x action blended over NLA")
+            && summary.len() < 300
+            && many.data["keyed_pose"]["unchecked_total"] == json!(301)
+            && many.data["keyed_pose"]["unchecked"]
+                .as_array()
+                .is_some_and(|u| u.len() == 200),
+        format!("{summary} {}", many.data["keyed_pose"]["unchecked_total"]),
+    );
+
+    // A background job: the start reply already carries the warning, and it
+    // does not claim the editing scene is reset.
+    exec(
+        &mut mcp,
+        "D.objects['Bar'].rotation_euler[2] = math.radians(45)",
+    );
+    let started = mcp.ok(
+        "render",
+        json!({"action": "start", "engine": "WORKBENCH", "resolution": [64, 64],
+               "frame": 10, "file_format": "png", "output": png("job.png")}),
+    );
+    let start_text = started.data["warnings"].to_string();
+    c.check(
+        "job_start_warning",
+        start_text.contains("rendering frame 10 uses the keys there (1.571), not this edit")
+            && !start_text.contains("reset in the scene"),
+        &started.data,
+    );
+    let job_id = started.data["job_id"].as_str().expect("job_id").to_string();
+    let job = keyed_pose_wait_job(&mut mcp, &job_id);
+    c.check("engine_job_succeeded", job["state"] == "succeeded", &job);
+    let kept = read(&mut mcp, "round(D.objects['Bar'].rotation_euler[2], 4)");
+    c.check(
+        "engine_job_keeps_editing_scene",
+        kept.contains("value 0.7854"),
+        &kept,
+    );
+
+    // Nothing was cleared, muted or re-assigned by the checks.
+    let state = exec(
+        &mut mcp,
+        "p = D.objects['Pushed'].animation_data\nc = D.objects['Cam'].data.animation_data\nprint('state', p.action, len(p.nla_tracks), len(p.nla_tracks[0].strips), c.action is not None, D.objects['Cam'].animation_data.action is not None)",
+    );
+    c.check(
+        "animation_untouched",
+        state.contains("state None 1 1 True True"),
+        &state,
+    );
+    mcp.ok("session", json!({"action": "close"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    c.finish("r3");
+}
