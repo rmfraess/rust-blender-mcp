@@ -15757,3 +15757,504 @@ fn check_objects_accept_names_and_globs() {
     assert!(checks.iter().all(|c| c.1), "{report}");
     mcp.ok("session", json!({"action": "close"}));
 }
+
+/// Decimate compares the shape before and after the reduction: per loose
+/// part, how far the old surface lies from the new one, plus silhouettes and
+/// stray vertices. One ratio collapses small closed boxes on one mesh and
+/// leaves a finely divided block intact on another, so the warning must come
+/// from the geometry, not from the triangle ratio. Part volumes, measured
+/// separately with bmesh, confirm which reduction lost shape. A clean result
+/// never promises the shape was kept: it says no loss was detected above the
+/// check thresholds, and that small welded details can still be lost.
+#[test]
+#[ignore = "needs Blender installed"]
+fn decimate_warns_about_shape_loss_but_not_on_a_benign_reduction() {
+    const FIXTURES: &str = r#"
+import bpy, bmesh, math
+import numpy as np
+from mathutils import Matrix
+def make(name, build, loc=(0, 0, 0)):
+    bm = bmesh.new()
+    build(bm)
+    me = bpy.data.meshes.new(name)
+    bm.to_mesh(me)
+    bm.free()
+    o = bpy.data.objects.new(name, me)
+    o.location = loc
+    bpy.context.scene.collection.objects.link(o)
+    return o
+def cube(bm, size, at):
+    bmesh.ops.create_cube(bm, size=size, matrix=Matrix.Translation(at))
+def bolts(bm):
+    cube(bm, 1.0, (0, 0, 0))
+    bmesh.ops.bevel(bm, geom=list(bm.edges), offset=0.02, segments=2, affect='EDGES')
+    for sx in (-1, 1):
+        for sy in (-1, 1):
+            for sz in (-1, 1):
+                cube(bm, 0.04, (0.51 * sx, 0.3 * sy, 0.3 * sz))
+def brackets(bm):
+    cube(bm, 1.0, (0, 0, 0))
+    bmesh.ops.subdivide_edges(bm, edges=list(bm.edges), cuts=7, use_grid_fill=True)
+    for i in range(6):
+        a = i * math.pi / 3
+        cube(bm, 0.08, (0.62 * math.cos(a), 0.62 * math.sin(a), 0.3))
+def ball(bm):
+    bmesh.ops.create_uvsphere(bm, u_segments=32, v_segments=16, radius=1.0)
+def block(bm):
+    cube(bm, 1.0, (0, 0, 0))
+    bmesh.ops.subdivide_edges(bm, edges=list(bm.edges), cuts=3, use_grid_fill=True)
+def nan_ball(bm):
+    ball(bm)
+    bm.verts.ensure_lookup_table()
+    bm.verts[3].co.x = float('nan')
+def flat(bm):
+    vs = [bm.verts.new((0, 0, 0)) for _ in range(30)]
+    for i in range(0, 30, 3):
+        bm.faces.new(vs[i:i + 3])
+make('E2E_Bolts', bolts)
+make('E2E_Brackets', brackets, (4, 0, 0))
+o = make('E2E_Ball', ball, (40, -25, 7))
+o.rotation_euler = (0.5, 0.8, 0.2)
+o.scale = (2.0, 1.0, 0.5)
+make('E2E_LoneBox', lambda bm: cube(bm, 0.1, (0, 0, 0)), (0, 4, 0))
+make('E2E_Block', block, (0, 8, 0))
+make('E2E_TargetBall', ball, (0, 12, 0))
+make('E2E_NanBall', nan_ball, (0, 16, 0))
+make('E2E_Flat', flat, (0, 20, 0))
+bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 24, 0))
+o = bpy.context.object
+o.name = 'E2E_Block2'
+m = o.modifiers.new('s', 'SUBSURF')
+m.levels = 2
+m.subdivision_type = 'SIMPLE'
+with bpy.context.temp_override(object=o, active_object=o):
+    bpy.ops.object.modifier_apply(modifier='s')
+def sparse(bm):
+    import random
+    rnd = random.Random(1)
+    for _ in range(40):
+        at = (rnd.uniform(-50, 50), rnd.uniform(-50, 50), rnd.uniform(-50, 50))
+        bmesh.ops.create_uvsphere(bm, u_segments=16, v_segments=8, radius=0.05,
+                                  matrix=Matrix.Translation(at))
+make('E2E_Sparse', sparse, (0, 28, 0))
+# The lone box again, a million metres out on every axis.
+make('E2E_FarBox', lambda bm: cube(bm, 0.1, (0, 0, 0)), (1e6, 1e6, 1e6))
+# A thin disc: a low ratio facets its rim, a loss only the silhouette sees.
+bpy.ops.mesh.primitive_cylinder_add(vertices=64, radius=1.0, depth=0.02, location=(0, 32, 0))
+bpy.context.object.name = 'E2E_Disc'
+# Over 60000 surface points: sampled, so never reported as fully checked.
+make('E2E_Dense', lambda bm: bmesh.ops.create_uvsphere(bm, u_segments=256, v_segments=128, radius=1.0), (0, 36, 0))
+def soup(bm):
+    for i in range(400):
+        x, y = i % 20, i // 20
+        vs = [bm.verts.new((x + dx, y + dy, 0)) for dx, dy in ((0, 0), (0.8, 0), (0, 0.8))]
+        bm.faces.new(vs)
+make('E2E_Soup', soup, (0, 40, 0))
+o = make('E2E_Smooth', ball, (0, 64, 0))
+for p in o.data.polygons:
+    p.use_smooth = True
+o.data.normals_split_custom_set([(0, 0, 1)] * len(o.data.loops))
+make('E2E_Multi1', ball, (0, 68, 0))
+make('E2E_Multi2', ball, (0, 72, 0))
+# Many thin rods: a long silhouette outline that pixel noise could trip.
+def rods(bm):
+    for i in range(24):
+        bmesh.ops.create_cone(bm, cap_ends=True, segments=16, radius1=0.03, radius2=0.03,
+                              depth=1.5, matrix=Matrix.Translation((i / 12 - 1, 0, 0)))
+make('E2E_Rods', rods, (0, 76, 0))
+# Four small bolts welded onto a cube: one loose part, below the thresholds.
+bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 80, 0))
+o = bpy.context.object
+o.name = 'E2E_Welded'
+for sx in (-1, 1):
+    for sy in (-1, 1):
+        bpy.ops.mesh.primitive_cube_add(size=0.06, location=(0.52 * sx, 80 + 0.3 * sy, 0.3))
+        b = bpy.context.object
+        m = o.modifiers.new('u', 'BOOLEAN')
+        m.object = b
+        m.operation = 'UNION'
+        with bpy.context.temp_override(object=o, active_object=o):
+            bpy.ops.object.modifier_apply(modifier='u')
+        bpy.data.objects.remove(b, do_unlink=True)
+# One triangle and six million loose vertices: over the vertex budget.
+me = bpy.data.meshes.new('E2E_Loose')
+me.vertices.add(6000003)
+me.vertices.foreach_set('co', np.random.default_rng(1).uniform(-1, 1, 6000003 * 3).astype(np.float32))
+me.loops.add(3)
+me.loops.foreach_set('vertex_index', np.array([0, 1, 2], np.int32))
+me.polygons.add(1)
+me.polygons.foreach_set('loop_start', np.array([0], np.int32))
+me.update()
+bpy.context.scene.collection.objects.link(bpy.data.objects.new('E2E_Loose', me))
+import numpy as np
+n = 1002
+x, y = np.meshgrid(np.linspace(0, 1, n), np.linspace(0, 1, n))
+co = np.stack([x.ravel(), y.ravel(), np.zeros(n * n)], 1)
+i = (np.arange(n - 1)[:, None] * n + np.arange(n - 1)[None, :]).ravel()
+quads = np.stack([i, i + 1, i + n + 1, i + n], 1)
+me = bpy.data.meshes.new('E2E_Huge')
+me.vertices.add(n * n)
+me.vertices.foreach_set('co', co.ravel())
+me.loops.add(quads.size)
+me.loops.foreach_set('vertex_index', quads.ravel().astype(np.int32))
+me.polygons.add(len(quads))
+me.polygons.foreach_set('loop_start', np.arange(0, quads.size, 4, dtype=np.int32))
+me.update()
+bpy.context.scene.collection.objects.link(bpy.data.objects.new('E2E_Huge', me))
+"#;
+    // Enclosed volume of each loose part, smallest first.
+    const VOLUMES: &str = r#"
+import bmesh, json
+def part_volumes(name):
+    o = D.objects[name]
+    bm = bmesh.new(); bm.from_mesh(o.data); bm.transform(o.matrix_world)
+    seen, out = set(), []
+    for f in bm.faces:
+        if f in seen: continue
+        stack, vol = [f], 0.0
+        seen.add(f)
+        while stack:
+            g = stack.pop()
+            vs = [v.co for v in g.verts]
+            for i in range(1, len(vs) - 1):
+                vol += vs[0].dot(vs[i].cross(vs[i + 1])) / 6.0
+            for e in g.edges:
+                for h in e.link_faces:
+                    if h not in seen:
+                        seen.add(h); stack.append(h)
+        out.append(abs(vol))
+    bm.free()
+    return sorted(out)
+print('VOL', json.dumps(part_volumes(NAME)))
+"#;
+    fn volumes(mcp: &mut Mcp, name: &str) -> Vec<f64> {
+        let code = format!("NAME = {}\n{VOLUMES}", json!(name));
+        let out = mcp
+            .ok("exec", json!({"code": code, "read_only": true}))
+            .text;
+        let line = out
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("VOL "))
+            .unwrap_or_else(|| panic!("no volumes in {out}"));
+        serde_json::from_str(line).unwrap()
+    }
+    fn decimate(mcp: &mut Mcp, name: &str, args: Value) -> (Outcome, Value) {
+        let mut a = json!({"objects": [name], "op": "decimate"});
+        a.as_object_mut()
+            .unwrap()
+            .extend(args.as_object().unwrap().clone());
+        let out = mcp.ok("mesh_edit", a);
+        let shape = out.data["objects"][0]["shape"].clone();
+        (out, shape)
+    }
+    fn silhouettes(shape: &Value) -> Vec<f64> {
+        shape["silhouette_change"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no silhouettes in {shape}"))
+            .iter()
+            .map(|v| v.as_f64().unwrap_or_else(|| panic!("{shape}")))
+            .collect()
+    }
+    let counts =
+        json!({"code": "print('COUNTS', len(D.objects), len(D.meshes))", "read_only": true});
+
+    let mut mcp = Mcp::start();
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    mcp.ok("exec", json!({"code": FIXTURES}));
+    let scene = mcp.ok("exec", counts.clone()).text;
+
+    // Damaged: the eight small bolt boxes collapse at ratio 0.3.
+    let before = volumes(&mut mcp, "E2E_Bolts");
+    let (out, shape) = decimate(&mut mcp, "E2E_Bolts", json!({"ratio": 0.3}));
+    let after = volumes(&mut mcp, "E2E_Bolts");
+    assert_eq!((before.len(), after.len()), (9, 9), "{before:?} {after:?}");
+    assert!(after[0] < 0.5 * before[0], "{before:?} {after:?}");
+    assert_eq!(shape["checked"], true, "{shape}");
+    assert_eq!(shape["lost"], true, "{shape}");
+    assert_eq!(shape["complete"], true, "{shape}");
+    assert_eq!(shape["parts"], 9, "{shape}");
+    // Which bolts collapse is the decimator's choice: most of them do.
+    let damaged = shape["damaged_parts"].as_u64().unwrap();
+    assert!((6..=9).contains(&damaged), "{shape}");
+    assert!(
+        shape["max_part_deviation"].as_f64().unwrap() > 0.2,
+        "{shape}"
+    );
+    assert!(
+        out.text.contains("WARNING: shape lost")
+            && out
+                .text
+                .contains(&format!("{damaged} loose parts of 9 moved")),
+        "{}",
+        out.text
+    );
+    // The warning's advice holds: undo brings the parts back.
+    mcp.ok("undo", json!({}));
+    let undone = volumes(&mut mcp, "E2E_Bolts");
+    assert_eq!(undone.len(), 9, "{undone:?}");
+    for (b, u) in before.iter().zip(&undone) {
+        assert!((u - b).abs() < 1e-9, "{before:?} {undone:?}");
+    }
+
+    // Benign at the same ratio: the brackets keep their volume and the reply
+    // says the shape was kept.
+    let before = volumes(&mut mcp, "E2E_Brackets");
+    let (out, shape) = decimate(&mut mcp, "E2E_Brackets", json!({"ratio": 0.3}));
+    let after = volumes(&mut mcp, "E2E_Brackets");
+    assert!(
+        out.data["objects"][0]["after"]["tris"].as_u64().unwrap()
+            < out.data["objects"][0]["before"]["tris"].as_u64().unwrap() / 2,
+        "{}",
+        out.text
+    );
+    assert_eq!(before.len(), 7);
+    for (b, a) in before.iter().zip(&after) {
+        assert!((a - b).abs() < 0.01 * b, "{before:?} {after:?}");
+    }
+    assert_eq!(shape["checked"], true, "{shape}");
+    assert_eq!(shape["lost"], false, "{shape}");
+    assert_eq!(shape["complete"], true, "{shape}");
+    assert_eq!(shape["gaps"], json!([]), "{shape}");
+    assert_eq!(shape["parts"], 7, "{shape}");
+    assert_eq!(shape["damaged_parts"], 0, "{shape}");
+    assert!(silhouettes(&shape).iter().all(|s| *s <= 0.02), "{shape}");
+    // Clean, complete, and still no promise that the shape was kept.
+    let clean = "no shape loss detected above the check thresholds";
+    let caveat = "small welded details can still be lost";
+    assert!(
+        out.text.contains(clean) && out.text.contains(caveat),
+        "{}",
+        out.text
+    );
+    assert!(!out.text.contains("shape kept"), "{}", out.text);
+    assert!(!out.text.contains("WARNING"), "{}", out.text);
+
+    // Benign on a rotated, non-uniformly scaled object far from the origin.
+    let (out, shape) = decimate(&mut mcp, "E2E_Ball", json!({"ratio": 0.5}));
+    assert_eq!(shape["lost"], false, "{}", out.text);
+    assert!(
+        shape["max_part_deviation"].as_f64().unwrap() < 0.02,
+        "{shape}"
+    );
+
+    // A lone small box: its silhouette changes.
+    let (out, shape) = decimate(&mut mcp, "E2E_LoneBox", json!({"ratio": 0.5}));
+    assert_eq!(shape["lost"], true, "{}", out.text);
+    assert!(silhouettes(&shape).iter().any(|s| *s > 0.02), "{shape}");
+    assert!(out.text.contains("silhouette"), "{}", out.text);
+    // The same box a million metres out gets the same measurements.
+    let (out, far) = decimate(&mut mcp, "E2E_FarBox", json!({"ratio": 0.5}));
+    assert_eq!(far["lost"], true, "{}", out.text);
+    let near = |k: &str, tol: f64| {
+        assert!(
+            (far[k].as_f64().unwrap() - shape[k].as_f64().unwrap()).abs() <= tol,
+            "{k}: {far} vs {shape}"
+        )
+    };
+    near("max_part_deviation", 1e-3);
+    near("spike", 1e-3);
+    for (f, s) in silhouettes(&far).iter().zip(silhouettes(&shape)) {
+        assert!((f - s).abs() <= 0.01, "{far} vs {shape}");
+    }
+
+    // A silhouette-only loss: the rim of a thin disc is faceted while every
+    // point stays within the part limit.
+    let (out, shape) = decimate(&mut mcp, "E2E_Disc", json!({"ratio": 0.15}));
+    assert_eq!(shape["lost"], true, "{}", out.text);
+    assert_eq!(shape["damaged_parts"], 0, "{shape}");
+    assert!(shape["spike"].as_f64().unwrap() <= 0.05, "{shape}");
+    assert!(silhouettes(&shape).iter().any(|s| *s > 0.02), "{shape}");
+    assert!(out.text.contains("the silhouette along"), "{}", out.text);
+
+    // Loose triangles that collapse away are counted as disappeared parts.
+    let (out, shape) = decimate(&mut mcp, "E2E_Soup", json!({"ratio": 0.5}));
+    assert_eq!(shape["lost"], true, "{}", out.text);
+    assert_eq!(shape["parts"], 400, "{shape}");
+    assert!(shape["parts_after"].as_u64().unwrap() < 400, "{shape}");
+    assert!(out.text.contains("of 400 disappeared"), "{}", out.text);
+
+    // A benign reduction too large to read in full is reported as partial,
+    // never as "shape kept".
+    let (out, shape) = decimate(&mut mcp, "E2E_Dense", json!({"ratio": 0.5}));
+    assert_eq!(shape["lost"], false, "{}", out.text);
+    assert_eq!(shape["complete"], false, "{shape}");
+    assert!(
+        shape["sampled_points"].as_u64().unwrap() < shape["points"].as_u64().unwrap(),
+        "{shape}"
+    );
+    assert!(
+        out.text.contains("no shape loss found in what was checked")
+            && out.text.contains("old surface points sampled")
+            && !out.text.contains("shape kept"),
+        "{}",
+        out.text
+    );
+
+    // The planar (angle) and target_tris routes are checked too.
+    let (out, shape) = decimate(&mut mcp, "E2E_Block", json!({"angle": 5.0}));
+    assert_eq!(
+        (shape["checked"].clone(), shape["lost"].clone()),
+        (json!(true), json!(false)),
+        "{}",
+        out.text
+    );
+    assert!(out.text.contains("-> "), "{}", out.text);
+    let (out, shape) = decimate(&mut mcp, "E2E_TargetBall", json!({"target_tris": 400}));
+    assert_eq!(shape["lost"], false, "{}", out.text);
+    // Ratio 1 leaves the mesh as it is, and says so.
+    let (out, shape) = decimate(&mut mcp, "E2E_TargetBall", json!({"ratio": 1.0}));
+    assert_eq!(shape["unchanged"], true, "{}", out.text);
+    assert!(out.text.contains("shape unchanged"), "{}", out.text);
+
+    // With preserve_normals the check sees the object, not the temporary copy.
+    let (out, shape) = decimate(
+        &mut mcp,
+        "E2E_Smooth",
+        json!({"ratio": 0.5, "preserve_normals": true}),
+    );
+    assert_eq!(
+        out.data["objects"][0]["custom_normals_preserved"], true,
+        "{}",
+        out.text
+    );
+    assert_eq!(
+        (shape["lost"].clone(), shape["complete"].clone()),
+        (json!(false), json!(true)),
+        "{}",
+        out.text
+    );
+
+    // Every object of one call gets its own report.
+    let multi = mcp.ok(
+        "mesh_edit",
+        json!({"objects": ["E2E_Multi1", "E2E_Multi2"], "op": "decimate", "ratio": 0.5}),
+    );
+    for row in multi.data["objects"].as_array().unwrap() {
+        assert_eq!(row["shape"]["checked"], true, "{}", multi.text);
+        assert_eq!(row["shape"]["lost"], false, "{}", multi.text);
+    }
+    assert_eq!(multi.data["objects"].as_array().unwrap().len(), 2);
+
+    // Inputs it cannot judge are reported as not checked, not as kept.
+    let (out, shape) = decimate(&mut mcp, "E2E_NanBall", json!({"ratio": 0.5}));
+    assert_eq!(shape["checked"], false, "{}", out.text);
+    assert!(
+        shape["reason"]
+            .as_str()
+            .unwrap()
+            .ends_with("vertex position(s) are not finite"),
+        "{shape}"
+    );
+    assert!(out.text.contains("shape not checked"), "{}", out.text);
+    let (out, shape) = decimate(&mut mcp, "E2E_Flat", json!({"ratio": 0.5}));
+    assert_eq!(shape["checked"], false, "{}", out.text);
+    assert!(
+        shape["reason"].as_str().unwrap().contains("no extent"),
+        "{shape}"
+    );
+
+    // A shape-preserving reduction of a flat-sided block: rays that graze its
+    // edges must not read as a changed silhouette.
+    let (out, shape) = decimate(&mut mcp, "E2E_Block2", json!({"ratio": 0.1}));
+    assert_eq!(shape["lost"], false, "{}", out.text);
+    assert!(silhouettes(&shape).iter().all(|s| *s <= 0.02), "{shape}");
+
+    // The welded bolts lose most of their 3 cm, yet every measurement stays
+    // under its threshold: the reply must not claim the shape was kept, and
+    // the data names the silhouette limit among what goes undetected.
+    let reach = json!({"code": "print('REACH', max(abs(v.co.x) for v in D.objects['E2E_Welded'].data.vertices))", "read_only": true});
+    let reach_of = |t: String| -> f64 {
+        t.lines()
+            .find_map(|l| l.trim().strip_prefix("REACH "))
+            .unwrap_or_else(|| panic!("{t}"))
+            .parse()
+            .unwrap()
+    };
+    let before = reach_of(mcp.ok("exec", reach.clone()).text);
+    let (out, shape) = decimate(&mut mcp, "E2E_Welded", json!({"ratio": 0.3}));
+    let after = reach_of(mcp.ok("exec", reach.clone()).text);
+    assert!(before > 0.545 && after < 0.53, "{before} -> {after}");
+    assert_eq!(
+        (
+            shape["lost"].clone(),
+            shape["complete"].clone(),
+            shape["parts"].clone()
+        ),
+        (json!(false), json!(true), json!(1)),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains(clean) && out.text.contains(caveat),
+        "{}",
+        out.text
+    );
+    assert!(!out.text.contains("shape kept"), "{}", out.text);
+    let blind = shape["not_detected"].as_str().unwrap();
+    assert!(
+        blind.contains("welded") && blind.contains("below the 2.0% silhouette limit"),
+        "{blind}"
+    );
+
+    // Loose vertices count against the budget too: six million of them are
+    // not read, even with a single triangle.
+    let (out, shape) = decimate(&mut mcp, "E2E_Loose", json!({"ratio": 0.5}));
+    assert_eq!(
+        shape,
+        json!({"checked": false, "reason": "6000003 vertices is over the 6000000 the check reads"}),
+        "{}",
+        out.text
+    );
+
+    // Faceting 24 thin rods moves their outlines by a fraction of a pixel:
+    // not a loss.
+    let (out, shape) = decimate(&mut mcp, "E2E_Rods", json!({"ratio": 0.6}));
+    assert_eq!(shape["lost"], false, "{}", out.text);
+    assert_eq!(shape["complete"], true, "{shape}");
+
+    // Parts far below one silhouette pixel leave the views unjudged instead
+    // of reading pixel noise as a change.
+    let (out, shape) = decimate(&mut mcp, "E2E_Sparse", json!({"ratio": 0.5}));
+    assert_eq!(shape["lost"], false, "{}", out.text);
+    assert_eq!(shape["complete"], false, "{shape}");
+    assert_eq!(shape["parts"], 40, "{shape}");
+    assert_eq!(
+        shape["silhouette_change"],
+        json!([null, null, null]),
+        "{shape}"
+    );
+    assert!(
+        out.text.contains("silhouette along X, Y, Z not judged")
+            && !out.text.contains("shape kept"),
+        "{}",
+        out.text
+    );
+
+    // The check leaves nothing behind, and other ops carry no shape report.
+    assert_eq!(mcp.ok("exec", counts.clone()).text, scene);
+    let tri = mcp.ok(
+        "mesh_edit",
+        json!({"objects": ["E2E_Block"], "op": "triangulate"}),
+    );
+    assert!(tri.data["objects"][0]["shape"].is_null(), "{}", tri.text);
+    assert!(!tri.text.contains("shape"), "{}", tri.text);
+
+    // Over the triangle budget the mesh is not read at all (ratio 1 leaves
+    // the mesh as it is, so this costs no reduction).
+    let (out, shape) = decimate(&mut mcp, "E2E_Huge", json!({"ratio": 1.0}));
+    assert_eq!(
+        shape,
+        json!({"checked": false, "reason": "2004002 triangles is over the 2000000 the check reads"}),
+        "{}",
+        out.text
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "delete", "objects": ["E2E_Huge", "E2E_Loose"]}),
+    );
+
+    mcp.ok("session", json!({"action": "close"}));
+}
