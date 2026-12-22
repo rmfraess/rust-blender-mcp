@@ -1167,11 +1167,19 @@ pub fn file(py: Python<'_>, a: &FileArgs) -> OpResult {
         }
         FileAction::New => {
             guard_unsaved("start a new file")?;
-            call_op(py, "wm.read_homefile", &PyDict::new(py))?;
+            let kw = PyDict::new(py);
+            if a.empty {
+                kw.set_item("use_empty", true)?;
+            }
+            call_op(py, "wm.read_homefile", &kw)?;
             crate::runtime::set_dirty(false);
             crate::runtime::bump_revision();
             ctx::reset_baseline();
-            Ok(Reply::text("Started a new file from the startup scene."))
+            Ok(Reply::text(if a.empty {
+                "Started a new file with no objects."
+            } else {
+                "Started a new file from the startup scene."
+            }))
         }
         FileAction::Save => {
             if current.is_empty() {

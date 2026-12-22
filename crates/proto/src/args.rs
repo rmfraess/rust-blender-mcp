@@ -926,7 +926,7 @@ pub enum FileAction {
     SaveAs,
     /// Write a copy without changing the current file path (a checkpoint).
     SaveCopy,
-    /// Start from the default scene.
+    /// Start from the startup scene, or with empty from no objects at all.
     New,
     /// Write objects to glTF/GLB, FBX, OBJ, STL, PLY, USD or Alembic (path).
     /// Presets set axes, scale and options for a destination.
@@ -986,6 +986,10 @@ pub struct FileArgs {
     /// For open and new: proceed even if the current file has unsaved changes.
     #[serde(default)]
     pub discard_changes: bool,
+    /// For new: start without any objects or their data, instead of from the
+    /// startup scene (Blender's default has a cube, a camera and a light).
+    #[serde(default)]
+    pub empty: bool,
     /// For save, save_as and save_copy: write a compressed .blend file.
     #[serde(default)]
     pub compress: Option<bool>,
@@ -2596,7 +2600,7 @@ mod tests {
         assert!(s.viewpoint_action.is_none() && s.viewpoint.is_none());
         let f: FileArgs = serde_json::from_str(r#"{"action": "validate"}"#).unwrap();
         assert_eq!(f.action, FileAction::Validate);
-        assert!(!f.atomic && !f.cold_reopen);
+        assert!(!f.atomic && !f.cold_reopen && !f.empty);
     }
 
     #[test]
