@@ -11465,3 +11465,1233 @@ fn render_outputs_report_decoded_pixel_hashes() {
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(failed.is_empty(), "failed checks: {failed:#?}");
 }
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn import_puts_other_formats_into_the_requested_collection() {
+    let dir = std::env::temp_dir().join(format!("bmcp_e2e_impcoll_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_string_lossy().replace('\\', "/");
+    // Full exec: the stand-in importer below registers an operator.
+    let mut mcp = Mcp::start_with(&["--exec", "full"]);
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    // Every check is recorded, so a run on the old code lists all failures.
+    let mut passed: Vec<String> = Vec::new();
+    let mut failed: Vec<Value> = Vec::new();
+    let mut check = |name: &str, ok: bool, detail: String| {
+        if ok {
+            passed.push(name.into());
+        } else {
+            failed.push(json!({"check": name, "detail": detail}));
+        }
+    };
+    let exec = |mcp: &mut Mcp, code: &str| mcp.ok("exec", json!({"code": code})).text;
+    // Objects (collections, parent), collections (children | objects) and the
+    // scene's top-level collections, as one JSON line.
+    let state = |mcp: &mut Mcp| -> Value {
+        let out = exec(
+            mcp,
+            "import json\n\
+             def names(xs): return sorted(x.name for x in xs)\n\
+             print('STATE', json.dumps({\
+             'objects': {o.name: [names(o.users_collection), o.parent.name if o.parent else None] for o in D.objects},\
+             'collections': {c.name: [names(c.children), names(c.objects)] for c in D.collections},\
+             'scene': [names(C.scene.collection.children), names(C.scene.collection.objects)]}))",
+        );
+        let line = out
+            .lines()
+            .find_map(|l| l.split_once("STATE "))
+            .map(|(_, j)| j);
+        serde_json::from_str(line.unwrap_or("null")).unwrap_or(Value::Null)
+    };
+    let users = |st: &Value, obj: &str| st["objects"][obj][0].clone();
+    let parent = |st: &Value, obj: &str| st["objects"][obj][1].clone();
+
+    // Fixture: a parent empty with a child mesh, and a library .blend with a
+    // collection that is later linked (not editable).
+    exec(
+        &mut mcp,
+        "for o in list(D.objects): D.objects.remove(o)\n\
+         root = D.objects.new('Imp_Root', None)\n\
+         C.scene.collection.objects.link(root)\n\
+         m = D.meshes.new('Imp_Mesh')\n\
+         m.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])\n\
+         child = D.objects.new('Imp_Child', m)\n\
+         C.scene.collection.objects.link(child)\n\
+         child.parent = root\n\
+         shelf = D.collections.new('Shelf')\n\
+         C.scene.collection.children.link(shelf)",
+    );
+    mcp.ok(
+        "file",
+        json!({"action": "save_as", "path": path("lib.blend")}),
+    );
+    for ext in ["glb", "fbx", "obj", "usda"] {
+        mcp.ok(
+            "file",
+            json!({"action": "export", "path": path(&format!("fx.{ext}")), "objects": ["Imp_*"]}),
+        );
+    }
+    std::fs::write(
+        dir.join("fx.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\">\
+         <rect x=\"1\" y=\"1\" width=\"3\" height=\"3\"/><circle cx=\"7\" cy=\"7\" r=\"2\"/></svg>",
+    )
+    .unwrap();
+    std::fs::write(dir.join("bad.glb"), b"not a gltf file").unwrap();
+    std::fs::write(dir.join("fx.xyz"), b"unknown").unwrap();
+
+    // A fresh scene with an object in an existing collection and an existing
+    // destination that already holds an object.
+    mcp.ok("file", json!({"action": "new", "discard_changes": true}));
+    exec(
+        &mut mcp,
+        "for o in list(D.objects): D.objects.remove(o)\n\
+         for c in list(D.collections): D.collections.remove(c)\n\
+         ex = D.collections.new('Existing')\n\
+         C.scene.collection.children.link(ex)\n\
+         ex.objects.link(D.objects.new('Keep', None))\n\
+         props = D.collections.new('Props')\n\
+         C.scene.collection.children.link(props)\n\
+         props.objects.link(D.objects.new('Old_Prop', None))",
+    );
+
+    // Engine behaviour this change builds on: the SVG importer always makes a
+    // collection of its own, and an import without `collection` keeps the
+    // importer's placement and reply.
+    let svg_default = mcp.call("file", json!({"action": "import", "path": path("fx.svg")}));
+    let st = state(&mut mcp);
+    let svg_coll = st["collections"]["fx.svg"].clone();
+    check(
+        "engine_svg_import_makes_its_own_collection",
+        !svg_default.error
+            && st["scene"][0]
+                .as_array()
+                .is_some_and(|s| s.contains(&json!("fx.svg")))
+            && svg_coll[1].as_array().is_some_and(|o| o.len() == 2),
+        format!("{} {st}", svg_default.text),
+    );
+    check(
+        "default_import_reply_unchanged",
+        // The server appends a list of scene changes after the bridge's line.
+        svg_default.text.lines().next() == Some(format!("Imported {}.", path("fx.svg")).as_str()),
+        svg_default.text.clone(),
+    );
+    exec(
+        &mut mcp,
+        "c = D.collections['fx.svg']\n\
+         for o in list(c.objects): D.objects.remove(o)\n\
+         D.collections.remove(c)",
+    );
+
+    // glTF into a new collection: both objects there only, hierarchy kept,
+    // existing objects untouched.
+    let glb = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.glb"), "collection": "Imported"}),
+    );
+    let st = state(&mut mcp);
+    check(
+        "glb_into_new_collection",
+        !glb.error
+            && users(&st, "Imp_Root") == json!(["Imported"])
+            && users(&st, "Imp_Child") == json!(["Imported"]),
+        format!("{} {st}", glb.text),
+    );
+    check(
+        "glb_new_collection_linked_in_scene",
+        st["scene"][0]
+            .as_array()
+            .is_some_and(|s| s.contains(&json!("Imported"))),
+        st["scene"].to_string(),
+    );
+    check(
+        "glb_hierarchy_kept",
+        parent(&st, "Imp_Child") == json!("Imp_Root") && parent(&st, "Imp_Root").is_null(),
+        st["objects"].to_string(),
+    );
+    check(
+        "glb_existing_objects_untouched",
+        users(&st, "Keep") == json!(["Existing"]) && users(&st, "Old_Prop") == json!(["Props"]),
+        st["objects"].to_string(),
+    );
+    check(
+        "glb_reply_names_objects_and_collection",
+        glb.data["collection"] == json!("Imported")
+            && glb.data["created"] == json!(true)
+            && glb.data["objects"] == json!(["Imp_Child", "Imp_Root"])
+            && glb.text.contains("Imported 2 object(s)"),
+        format!("{} {}", glb.text, glb.data),
+    );
+
+    // FBX into an existing collection: added next to what it holds, no
+    // second collection of that name.
+    let fbx = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.fbx"), "collection": "Props"}),
+    );
+    let st = state(&mut mcp);
+    let fbx_new: Vec<String> = st["objects"]
+        .as_object()
+        .map(|m| {
+            m.keys()
+                .filter(|k| k.starts_with("Imp_") && k.contains('.'))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    check(
+        "fbx_into_existing_collection",
+        !fbx.error
+            && fbx_new.len() == 2
+            && fbx_new.iter().all(|o| users(&st, o) == json!(["Props"]))
+            && st["collections"]["Props"][1]
+                .as_array()
+                .is_some_and(|o| o.contains(&json!("Old_Prop")) && o.len() == 3),
+        format!("{} {fbx_new:?} {st}", fbx.text),
+    );
+    check(
+        "fbx_reply_lists_the_new_objects",
+        fbx.data["objects"].as_array().is_some_and(|o| {
+            let mut got: Vec<String> = o
+                .iter()
+                .filter_map(|n| n.as_str().map(String::from))
+                .collect();
+            got.sort();
+            let mut want = fbx_new.clone();
+            want.sort();
+            got == want
+        }),
+        format!("{} {fbx_new:?}", fbx.data),
+    );
+    check(
+        "fbx_hierarchy_kept",
+        fbx_new.len() == 2
+            && fbx_new.iter().any(|o| {
+                let p = parent(&st, o);
+                p.as_str().is_some_and(|p| fbx_new.contains(&p.to_string()))
+            }),
+        st["objects"].to_string(),
+    );
+    check(
+        "fbx_no_duplicate_collection",
+        st["collections"]
+            .as_object()
+            .is_some_and(|m| m.keys().filter(|k| k.starts_with("Props")).count() == 1)
+            && fbx.data["created"] == json!(false),
+        format!("{} {}", fbx.data, st["collections"]),
+    );
+    check(
+        "earlier_import_untouched",
+        users(&st, "Imp_Root") == json!(["Imported"])
+            && users(&st, "Imp_Child") == json!(["Imported"]),
+        st["objects"].to_string(),
+    );
+
+    // SVG: the importer's own collection moves under the requested one, with
+    // its curves inside it.
+    let svg = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.svg"), "collection": "Vectors"}),
+    );
+    let st = state(&mut mcp);
+    let vectors = st["collections"]["Vectors"].clone();
+    let inner = vectors[0][0].as_str().unwrap_or("").to_string();
+    check(
+        "svg_collection_nested_in_requested",
+        !svg.error
+            && vectors[0].as_array().is_some_and(|c| c.len() == 1)
+            && vectors[1].as_array().is_some_and(|o| o.is_empty())
+            && inner.starts_with("fx.svg")
+            && st["collections"][&inner][1]
+                .as_array()
+                .is_some_and(|o| o.len() == 2)
+            && !st["scene"][0]
+                .as_array()
+                .is_some_and(|s| s.contains(&json!(inner))),
+        format!("{} {st}", svg.text),
+    );
+    check(
+        "svg_reply_counts_nested_objects",
+        svg.data["objects"].as_array().is_some_and(|o| o.len() == 2)
+            && svg.data["collections"] == json!([inner]),
+        svg.data.to_string(),
+    );
+
+    // USD with the importer's own collection option: that collection moves
+    // under the requested one, object parents kept.
+    let usd = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.usda"), "collection": "Stage",
+               "options": {"create_collection": true}}),
+    );
+    let st = state(&mut mcp);
+    let stage = st["collections"]["Stage"].clone();
+    let inner = stage[0][0].as_str().unwrap_or("").to_string();
+    let usd_objs: Vec<String> = usd.data["objects"]
+        .as_array()
+        .map(|o| {
+            o.iter()
+                .filter_map(|n| n.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    check(
+        "usd_option_collection_nested_in_requested",
+        !usd.error
+            && stage[0].as_array().is_some_and(|c| c.len() == 1)
+            && stage[1].as_array().is_some_and(|o| o.is_empty())
+            && !inner.is_empty()
+            && !st["scene"][0]
+                .as_array()
+                .is_some_and(|s| s.contains(&json!(inner)))
+            && usd_objs.len() == 2
+            && usd_objs.iter().all(|o| users(&st, o) == json!([inner])),
+        format!("{} {} {st}", usd.text, usd.data),
+    );
+    check(
+        "usd_hierarchy_kept",
+        usd_objs.iter().any(|o| {
+            parent(&st, o)
+                .as_str()
+                .is_some_and(|p| usd_objs.contains(&p.to_string()))
+        }),
+        st["objects"].to_string(),
+    );
+
+    // A stand-in importer reaches the shapes no 5.3 importer makes: a new
+    // collection nested in another (and also linked in the scene), an object
+    // in a new collection and the scene, a new collection linked nowhere, and
+    // an object in no collection. It replaces the SVG operator for this session.
+    exec(
+        &mut mcp,
+        "class StandIn(bpy.types.Operator):\n\
+         \x20   bl_idname = 'import_curve.svg'\n\
+         \x20   bl_label = 'Stand-in importer'\n\
+         \x20   filepath: bpy.props.StringProperty()\n\
+         \x20   def execute(self, context):\n\
+         \x20       sc = context.scene.collection\n\
+         \x20       outer = D.collections.new('Nest_Outer'); sc.children.link(outer)\n\
+         \x20       inner = D.collections.new('Nest_Inner'); outer.children.link(inner); sc.children.link(inner)\n\
+         \x20       a = D.objects.new('Nest_A', None); inner.objects.link(a); sc.objects.link(a)\n\
+         \x20       loose = D.collections.new('Nest_Loose'); loose.objects.link(D.objects.new('Nest_InLoose', None))\n\
+         \x20       D.objects.new('Nest_Orphan', None)\n\
+         \x20       return {'FINISHED'}\n\
+         bpy.utils.register_class(StandIn)",
+    );
+    let nest = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.svg"), "collection": "Nest_Dest"}),
+    );
+    let st = state(&mut mcp);
+    check(
+        "nested_collections_keep_their_nesting",
+        !nest.error
+            && st["collections"]["Nest_Dest"] == json!([["Nest_Outer"], []])
+            && st["collections"]["Nest_Outer"] == json!([["Nest_Inner"], []])
+            && !st["scene"][0].as_array().is_some_and(|s| {
+                s.contains(&json!("Nest_Outer")) || s.contains(&json!("Nest_Inner"))
+            }),
+        format!("{} {st}", nest.text),
+    );
+    check(
+        "object_in_new_and_old_collection_stays_in_new_only",
+        users(&st, "Nest_A") == json!(["Nest_Inner"]),
+        st["objects"].to_string(),
+    );
+    check(
+        "unlinked_collection_and_orphan_left_alone",
+        users(&st, "Nest_Orphan") == json!([])
+            && users(&st, "Nest_InLoose") == json!(["Nest_Loose"])
+            && st["collections"]["Nest_Dest"][0] == json!(["Nest_Outer"]),
+        st["objects"].to_string(),
+    );
+    check(
+        "nested_reply_lists_placed_and_left_out",
+        nest.data["objects"] == json!(["Nest_A"])
+            && nest.data["collections"] == json!(["Nest_Outer"])
+            && nest.data["left_out"] == json!(["Nest_InLoose", "Nest_Orphan"]),
+        nest.data.to_string(),
+    );
+
+    // OBJ into the scene's own collection.
+    let obj = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.obj"), "collection": "Scene Collection"}),
+    );
+    let st = state(&mut mcp);
+    check(
+        "obj_into_scene_collection",
+        !obj.error
+            && obj.data["created"] == json!(false)
+            && obj.data["objects"].as_array().is_some_and(|o| {
+                o.len() == 1
+                    && o.iter().all(|n| {
+                        users(&st, n.as_str().unwrap_or("")) == json!(["Scene Collection"])
+                    })
+            }),
+        format!("{} {} {st}", obj.text, obj.data),
+    );
+
+    // Link the library collection, then refusals: each leaves the scene as it was.
+    mcp.ok(
+        "file",
+        json!({"action": "import", "path": path("lib.blend"), "link": true, "collections": ["Shelf"]}),
+    );
+    let long = "c".repeat(256);
+    for (name, args, why) in [
+        ("refuse_link_for_fbx", json!({"link": true}), ".blend"),
+        (
+            "refuse_objects_for_fbx",
+            json!({"objects": ["Imp_Root"]}),
+            ".blend",
+        ),
+        (
+            "refuse_collections_for_fbx",
+            json!({"collections": ["Shelf"]}),
+            ".blend",
+        ),
+        (
+            "refuse_blank_collection",
+            json!({"collection": "  "}),
+            "must name",
+        ),
+        ("refuse_long_collection", json!({"collection": long}), "255"),
+        (
+            "refuse_linked_collection",
+            json!({"collection": "Shelf"}),
+            "linked from a library",
+        ),
+        (
+            "refuse_unknown_option",
+            json!({"collection": "NoOpt", "options": {"bogus": 1}}),
+            "bogus",
+        ),
+    ] {
+        let mut a = json!({"action": "import", "path": path("fx.fbx")});
+        a.as_object_mut()
+            .unwrap()
+            .extend(args.as_object().unwrap().clone());
+        let before = state(&mut mcp);
+        let out = mcp.call("file", a);
+        let after = state(&mut mcp);
+        check(
+            name,
+            out.error && out.text.contains(why) && after == before && !after.is_null(),
+            format!("{} | changed: {}", out.text, after != before),
+        );
+    }
+    let before = state(&mut mcp);
+    let bad = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("bad.glb"), "collection": "ShouldNotExist"}),
+    );
+    let after = state(&mut mcp);
+    check(
+        "failed_import_creates_no_collection",
+        bad.error && after["collections"].get("ShouldNotExist").is_none() && after == before,
+        format!("{} {}", bad.text, after["collections"]),
+    );
+    let ext = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.xyz"), "collection": "Nope"}),
+    );
+    check(
+        "unknown_file_refused",
+        ext.error && state(&mut mcp) == before,
+        ext.text.clone(),
+    );
+
+    let report = json!({"total": passed.len() + failed.len(), "passed": passed, "failed": failed});
+    println!("IMPORT_CHECKS {report}");
+    mcp.ok("session", json!({"action": "close"}));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        report["failed"].as_array().is_some_and(|f| f.is_empty()),
+        "{report}"
+    );
+}
+
+/// Destinations, memberships and failures a non-.blend import with
+/// `collection` must handle. A stand-in importer, registered over the SVG
+/// operator, runs the Python in its file to reach shapes no importer of this
+/// Blender makes.
+#[test]
+#[ignore = "needs Blender installed"]
+fn import_collection_refusals_and_memberships() {
+    let dir = std::env::temp_dir().join(format!("bmcp_e2e_impcoll2_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_string_lossy().replace('\\', "/");
+    // Full exec: the stand-in importer registers an operator.
+    let mut mcp = Mcp::start_with(&["--exec", "full"]);
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    let mut passed: Vec<String> = Vec::new();
+    let mut failed: Vec<Value> = Vec::new();
+    let mut check = |name: &str, ok: bool, detail: String| {
+        if ok {
+            passed.push(name.into());
+        } else {
+            failed.push(json!({"check": name, "detail": detail}));
+        }
+    };
+    let exec = |mcp: &mut Mcp, code: &str| mcp.ok("exec", json!({"code": code})).text;
+    // Membership by identity: `in_scene` is reachability from the active
+    // scene's collection, not a users_collection name.
+    let state = |mcp: &mut Mcp| -> Value {
+        let out = exec(
+            mcp,
+            r##"import json
+sc = C.scene
+vl = C.view_layer
+objs_in = {o.as_pointer() for o in sc.collection.all_objects}
+colls_in = {c.as_pointer() for c in sc.collection.children_recursive}
+def names(xs): return sorted(x.name for x in xs)
+print('STATE', json.dumps({
+    'scene': sc.name,
+    'objects': {o.name: [names(o.users_collection), o.parent.name if o.parent else None,
+                         o.as_pointer() in objs_in] for o in D.objects},
+    'collections': {c.name: [names(c.children), names(c.objects), c.as_pointer() in colls_in]
+                    for c in D.collections},
+    'root': [names(sc.collection.children), names(sc.collection.objects)],
+    'selected': sorted(o.name for o in vl.objects if o.select_get()),
+    'active': vl.objects.active.name if vl.objects.active else None,
+    'active_coll': vl.active_layer_collection.name,
+}))"##,
+        );
+        let line = out
+            .lines()
+            .find_map(|l| l.split_once("STATE "))
+            .map(|(_, j)| j);
+        serde_json::from_str(line.unwrap_or("null")).unwrap_or(Value::Null)
+    };
+    let reset = |mcp: &mut Mcp| {
+        mcp.ok("file", json!({"action": "new", "discard_changes": true}));
+        exec(
+            mcp,
+            "for o in list(D.objects): D.objects.remove(o)\n\
+             for c in list(D.collections): D.collections.remove(c)",
+        );
+    };
+    let users = |st: &Value, o: &str| st["objects"][o][0].clone();
+    let in_scene = |st: &Value, o: &str| st["objects"][o][2] == json!(true);
+    let coll = |st: &Value, c: &str| st["collections"][c].clone();
+    let added = |before: &Value, after: &Value| -> Vec<String> {
+        let mut v: Vec<String> = after["objects"]
+            .as_object()
+            .map(|m| {
+                m.keys()
+                    .filter(|k| before["objects"].get(k.as_str()).is_none())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    };
+    // The importer's own selection: what it selects, and whether the active
+    // object is one it made, as a plain import shows it.
+    let selection = |after: &Value, new: &[String]| -> (bool, bool) {
+        let sel = after["selected"].as_array().cloned().unwrap_or_default();
+        let sel: Vec<String> = sel
+            .iter()
+            .filter_map(|s| s.as_str().map(String::from))
+            .collect();
+        let active_new = after["active"]
+            .as_str()
+            .is_some_and(|a| new.iter().any(|n| n == a));
+        (sel == new, active_new)
+    };
+
+    // Fixtures: a parent empty with a child mesh as glb and obj, a library
+    // with a collection, and the stand-in scripts.
+    reset(&mut mcp);
+    exec(
+        &mut mcp,
+        "root = D.objects.new('Imp_Root', None)\n\
+         C.scene.collection.objects.link(root)\n\
+         m = D.meshes.new('Imp_Mesh')\n\
+         m.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])\n\
+         child = D.objects.new('Imp_Child', m)\n\
+         C.scene.collection.objects.link(child)\n\
+         child.parent = root\n\
+         shelf = D.collections.new('Shelf')\n\
+         C.scene.collection.children.link(shelf)",
+    );
+    mcp.ok(
+        "file",
+        json!({"action": "save_as", "path": path("lib.blend")}),
+    );
+    for ext in ["glb", "obj"] {
+        mcp.ok(
+            "file",
+            json!({"action": "export", "path": path(&format!("fx.{ext}")), "objects": ["Imp_*"]}),
+        );
+    }
+    std::fs::write(dir.join("bad.glb"), b"not a gltf file").unwrap();
+    std::fs::write(
+        dir.join("fx.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\">\
+         <rect x=\"1\" y=\"1\" width=\"3\" height=\"3\"/><circle cx=\"7\" cy=\"7\" r=\"2\"/></svg>",
+    )
+    .unwrap();
+    // An object and a collection the importer links both into the scene and
+    // into a new collection that is linked nowhere.
+    std::fs::write(
+        dir.join("dual.svg"),
+        "loose = D.collections.new('Dual_Loose')\n\
+         a = D.objects.new('Dual_A', None)\n\
+         loose.objects.link(a)\n\
+         sc.objects.link(a)\n\
+         sub = D.collections.new('Dual_Sub')\n\
+         loose.children.link(sub)\n\
+         sc.children.link(sub)\n\
+         b = D.objects.new('Dual_B', None)\n\
+         sub.objects.link(b)\n\
+         b.parent = a\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("many.svg"),
+        "for i in range(300):\n    c = D.collections.new(f'New_{i}')\n    sc.children.link(c)\n    \
+         c.objects.link(D.objects.new(f'NewObj_{i}', None))\n",
+    )
+    .unwrap();
+    // Three levels of new collections, the deepest also linked in the scene;
+    // a new object also linked into another scene's collection; an old
+    // collection of this scene linked under a new one, holding a new
+    // collection whose only link is that old one, and a new collection linked
+    // both there and at the scene root.
+    std::fs::write(
+        dir.join("deep.svg"),
+        "outer = D.collections.new('Deep_Outer')\n\
+         sc.children.link(outer)\n\
+         mid = D.collections.new('Deep_Mid')\n\
+         outer.children.link(mid)\n\
+         leaf = D.collections.new('Deep_Leaf')\n\
+         mid.children.link(leaf)\n\
+         sc.children.link(leaf)\n\
+         far = D.objects.new('Deep_Far', None)\n\
+         D.collections['Far_Coll'].objects.link(far)\n\
+         sc.objects.link(far)\n\
+         shared = D.collections['Shared_Old']\n\
+         outer.children.link(shared)\n\
+         y = D.objects.new('Deep_Shared', None)\n\
+         shared.objects.link(y)\n\
+         sc.objects.link(y)\n\
+         grand = D.collections.new('Deep_Grand')\n\
+         shared.children.link(grand)\n\
+         grand.objects.link(D.objects.new('Deep_GrandObj', None))\n\
+         grand2 = D.collections.new('Deep_Grand2')\n\
+         shared.children.link(grand2)\n\
+         sc.children.link(grand2)\n\
+         grand2.objects.link(D.objects.new('Deep_Grand2Obj', None))\n",
+    )
+    .unwrap();
+    // Imports that fail after adding data: by raising, and by cancelling.
+    std::fs::write(
+        dir.join("partial_raise.svg"),
+        "c = D.collections.new('Partial_Coll')\n\
+         sc.children.link(c)\n\
+         c.objects.link(D.objects.new('Partial_Obj', None))\n\
+         sc.objects.link(D.objects.new('Partial_Loose', None))\n\
+         raise RuntimeError('stand-in importer failed halfway')\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("partial_cancel.svg"),
+        "c = D.collections.new('Partial_Coll')\n\
+         sc.children.link(c)\n\
+         c.objects.link(D.objects.new('Partial_Obj', None))\n\
+         result = 'CANCELLED'\n",
+    )
+    .unwrap();
+
+    // Plain imports set the reference for selection and active object.
+    reset(&mut mcp);
+    let before = state(&mut mcp);
+    mcp.ok("file", json!({"action": "import", "path": path("fx.glb")}));
+    let after = state(&mut mcp);
+    let glb_ref = selection(&after, &added(&before, &after));
+    reset(&mut mcp);
+    let before = state(&mut mcp);
+    mcp.ok("file", json!({"action": "import", "path": path("fx.obj")}));
+    let after = state(&mut mcp);
+    let obj_ref = selection(&after, &added(&before, &after));
+    check(
+        "engine_glb_import_selects_its_objects",
+        glb_ref == (true, true),
+        format!("{glb_ref:?}"),
+    );
+    check(
+        "engine_obj_import_selects_its_objects",
+        obj_ref.0,
+        format!("{obj_ref:?}"),
+    );
+
+    // Destinations outside the active scene, physics collections and NUL
+    // names are refused before anything changes.
+    let refusals: [(&str, &str, &str, &[&str]); 6] = [
+        (
+            "refuse_orphan_destination",
+            "o = D.collections.new('Orphan_Dest')\n\
+             o.objects.link(D.objects.new('Orphan_Old', None))",
+            "Orphan_Dest",
+            &["scene"],
+        ),
+        (
+            "refuse_other_scene_destination",
+            "s = D.scenes.new('Elsewhere')\n\
+             c = D.collections.new('Other_Props')\n\
+             s.collection.children.link(c)\n\
+             c.objects.link(D.objects.new('Other_Obj', None))",
+            "Other_Props",
+            &["'Elsewhere'"],
+        ),
+        (
+            "refuse_other_scene_nested_destination",
+            "s = D.scenes.new('Elsewhere')\n\
+             p = D.collections.new('Other_Parent')\n\
+             s.collection.children.link(p)\n\
+             c = D.collections.new('Other_Child')\n\
+             p.children.link(c)",
+            "Other_Child",
+            &["'Elsewhere'"],
+        ),
+        (
+            "refuse_rigid_body_collection",
+            "bpy.ops.rigidbody.world_add()\n\
+             c = D.collections.new('RBW_Coll')\n\
+             C.scene.collection.children.link(c)\n\
+             c.objects.link(D.objects.new('RBW_Obj', None))\n\
+             C.scene.rigidbody_world.collection = c",
+            "RBW_Coll",
+            &["rigid body", "physics"],
+        ),
+        (
+            "refuse_rigid_body_constraints_collection",
+            "bpy.ops.rigidbody.world_add()\n\
+             c = D.collections.new('RBW_Cons')\n\
+             C.scene.collection.children.link(c)\n\
+             C.scene.rigidbody_world.constraints = c",
+            "RBW_Cons",
+            &["rigid body", "physics"],
+        ),
+        ("refuse_nul_in_name", "pass", "Nul\u{0}Dest", &["NUL"]),
+    ];
+    for (name, setup, dest, why) in refusals {
+        reset(&mut mcp);
+        let set = mcp.call("exec", json!({"code": setup}));
+        if set.error {
+            check(name, false, format!("fixture failed: {}", set.text));
+            continue;
+        }
+        let before = state(&mut mcp);
+        let out = mcp.call(
+            "file",
+            json!({"action": "import", "path": path("fx.glb"), "collection": dest}),
+        );
+        let after = state(&mut mcp);
+        check(
+            name,
+            out.error
+                && why.iter().any(|w| out.text.contains(w))
+                && !out.text.contains("Error:")
+                && after == before
+                && !after.is_null(),
+            format!("{} | unchanged: {}", out.text, after == before),
+        );
+    }
+
+    // An existing nested destination stays where it is.
+    reset(&mut mcp);
+    exec(
+        &mut mcp,
+        "p = D.collections.new('Nest_Parent')\n\
+         C.scene.collection.children.link(p)\n\
+         c = D.collections.new('Nest_Child')\n\
+         p.children.link(c)",
+    );
+    let before = state(&mut mcp);
+    let out = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.glb"), "collection": "Nest_Child"}),
+    );
+    let after = state(&mut mcp);
+    let new = added(&before, &after);
+    check(
+        "nested_destination_keeps_its_parent",
+        !out.error
+            && new.len() == 2
+            && new
+                .iter()
+                .all(|o| users(&after, o) == json!(["Nest_Child"]) && in_scene(&after, o))
+            && coll(&after, "Nest_Parent")[0] == json!(["Nest_Child"])
+            && after["root"] == json!([["Nest_Parent"], []])
+            && out.data["created"] == json!(false)
+            && after["active_coll"] == before["active_coll"],
+        format!("{} {after}", out.text),
+    );
+    check(
+        "nested_destination_selection_as_plain_import",
+        selection(&after, &new) == glb_ref,
+        format!("{:?} vs {glb_ref:?} {after}", selection(&after, &new)),
+    );
+
+    // The active collection, nested, as destination: no unlink/relink, so the
+    // importer's selection and active object survive.
+    reset(&mut mcp);
+    exec(
+        &mut mcp,
+        "p = D.collections.new('Act_Parent')\n\
+         C.scene.collection.children.link(p)\n\
+         c = D.collections.new('Act_Dest')\n\
+         p.children.link(c)\n\
+         c.objects.link(D.objects.new('Act_Old', None))\n\
+         C.view_layer.active_layer_collection = \
+         C.view_layer.layer_collection.children['Act_Parent'].children['Act_Dest']",
+    );
+    let before = state(&mut mcp);
+    let out = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.glb"), "collection": "Act_Dest"}),
+    );
+    let after = state(&mut mcp);
+    let new = added(&before, &after);
+    check(
+        "active_nested_destination_membership",
+        !out.error
+            && new.len() == 2
+            && new
+                .iter()
+                .all(|o| users(&after, o) == json!(["Act_Dest"]) && in_scene(&after, o))
+            && coll(&after, "Act_Parent")[0] == json!(["Act_Dest"])
+            && after["root"] == json!([["Act_Parent"], []])
+            && users(&after, "Act_Old") == json!(["Act_Dest"])
+            && after["active_coll"] == json!("Act_Dest"),
+        format!("{} {after}", out.text),
+    );
+    check(
+        "active_destination_selection_as_plain_import",
+        selection(&after, &new) == glb_ref,
+        format!("{:?} vs {glb_ref:?} {after}", selection(&after, &new)),
+    );
+
+    // The scene collection while it is active, with obj.
+    reset(&mut mcp);
+    let before = state(&mut mcp);
+    let out = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.obj"), "collection": "Scene Collection"}),
+    );
+    let after = state(&mut mcp);
+    let new = added(&before, &after);
+    check(
+        "scene_collection_selection_as_plain_import",
+        !out.error && !new.is_empty() && selection(&after, &new) == obj_ref,
+        format!(
+            "{} {:?} vs {obj_ref:?} {after}",
+            out.text,
+            selection(&after, &new)
+        ),
+    );
+
+    // A new destination other than the active collection: linked before the
+    // old link goes, so the objects never leave the view layer.
+    for (name, file, reference) in [
+        (
+            "new_destination_selection_as_plain_import_glb",
+            "fx.glb",
+            glb_ref,
+        ),
+        (
+            "new_destination_selection_as_plain_import_obj",
+            "fx.obj",
+            obj_ref,
+        ),
+    ] {
+        reset(&mut mcp);
+        let before = state(&mut mcp);
+        let out = mcp.call(
+            "file",
+            json!({"action": "import", "path": path(file), "collection": "Sel_Dest"}),
+        );
+        let after = state(&mut mcp);
+        let new = added(&before, &after);
+        check(
+            name,
+            !out.error
+                && !new.is_empty()
+                && new.iter().all(|o| users(&after, o) == json!(["Sel_Dest"]))
+                && selection(&after, &new) == reference
+                && after["active_coll"] == before["active_coll"],
+            format!(
+                "{} {:?} vs {reference:?} {after}",
+                out.text,
+                selection(&after, &new)
+            ),
+        );
+    }
+
+    // An excluded active collection does not stop an import into a valid
+    // destination.
+    reset(&mut mcp);
+    exec(
+        &mut mcp,
+        "x = D.collections.new('Excl')\n\
+         C.scene.collection.children.link(x)\n\
+         lc = C.view_layer.layer_collection.children['Excl']\n\
+         C.view_layer.active_layer_collection = lc\n\
+         lc.exclude = True",
+    );
+    let before = state(&mut mcp);
+    let out = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.glb"), "collection": "Excl_Good"}),
+    );
+    let after = state(&mut mcp);
+    let new = added(&before, &after);
+    check(
+        "excluded_active_collection_still_imports",
+        !out.error
+            && new.len() == 2
+            && new
+                .iter()
+                .all(|o| users(&after, o) == json!(["Excl_Good"]) && in_scene(&after, o))
+            && coll(&after, "Excl")[1] == json!([])
+            && after["active_coll"] == before["active_coll"],
+        format!("{} {after}", out.text),
+    );
+
+    // A library-linked active collection does not stop it either.
+    reset(&mut mcp);
+    mcp.ok(
+        "file",
+        json!({"action": "import", "path": path("lib.blend"), "link": true, "collections": ["Shelf"]}),
+    );
+    let set = mcp.call(
+        "exec",
+        json!({"code": "C.view_layer.active_layer_collection = C.view_layer.layer_collection.children['Shelf']"}),
+    );
+    let before = state(&mut mcp);
+    let out = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.glb"), "collection": "Lib_Good"}),
+    );
+    let after = state(&mut mcp);
+    let new = added(&before, &after);
+    check(
+        "linked_active_collection_still_imports",
+        !set.error
+            && before["active_coll"] == json!("Shelf")
+            && !out.error
+            && new.len() == 2
+            && new
+                .iter()
+                .all(|o| users(&after, o) == json!(["Lib_Good"]) && in_scene(&after, o))
+            && after["active_coll"] == json!("Shelf"),
+        format!("{} | {} {after}", set.text, out.text),
+    );
+
+    // An excluded destination: the importer cannot use it as the active
+    // collection, nor the linked one, so it imports into the scene collection.
+    exec(
+        &mut mcp,
+        "x = D.collections.new('Excl_Dest')\n\
+         C.scene.collection.children.link(x)\n\
+         C.view_layer.layer_collection.children['Excl_Dest'].exclude = True\n\
+         C.view_layer.active_layer_collection = C.view_layer.layer_collection.children['Shelf']",
+    );
+    let before = state(&mut mcp);
+    let out = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.glb"), "collection": "Excl_Dest"}),
+    );
+    let after = state(&mut mcp);
+    let new = added(&before, &after);
+    check(
+        "excluded_destination_with_linked_active_collection",
+        before["active_coll"] == json!("Shelf")
+            && !out.error
+            && new.len() == 2
+            && new.iter().all(|o| users(&after, o) == json!(["Excl_Dest"]))
+            && after["root"][1] == json!([])
+            && after["active_coll"] == json!("Shelf"),
+        format!("{} {after}", out.text),
+    );
+
+    let before = state(&mut mcp);
+    let out = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("bad.glb"), "collection": "Lib_Bad"}),
+    );
+    let after = state(&mut mcp);
+    check(
+        "linked_active_collection_restored_after_failed_import",
+        out.error && after == before && after["active_coll"] == json!("Shelf"),
+        format!("{} | {after}", out.text),
+    );
+
+    // SVG: the requested name is the importer's own collection name.
+    for (name, existing) in [
+        ("svg_name_collision_new", false),
+        ("svg_name_collision_existing", true),
+    ] {
+        reset(&mut mcp);
+        if existing {
+            mcp.ok("file", json!({"action": "import", "path": path("fx.svg")}));
+        }
+        let before = state(&mut mcp);
+        let out = mcp.call(
+            "file",
+            json!({"action": "import", "path": path("fx.svg"), "collection": "fx.svg"}),
+        );
+        let after = state(&mut mcp);
+        let new = added(&before, &after);
+        let inner = out.data["collections"][0]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let old_kept =
+            !existing || before["collections"]["fx.svg"][1] == after["collections"]["fx.svg"][1];
+        check(
+            name,
+            !out.error
+                && out.data["collection"] == json!("fx.svg")
+                && out.data["created"] == json!(!existing)
+                && inner.starts_with("fx.svg.")
+                && coll(&after, "fx.svg")[0] == json!([inner])
+                && after["root"][0] == json!(["fx.svg"])
+                && new.len() == 2
+                && new.iter().all(|o| users(&after, o) == json!([inner]))
+                && old_kept,
+            format!("{} {} {after}", out.text, out.data),
+        );
+    }
+
+    // The stand-in importer replaces the SVG operator from here on.
+    exec(
+        &mut mcp,
+        r##"class StandIn(bpy.types.Operator):
+    bl_idname = 'import_curve.svg'
+    bl_label = 'Stand-in importer'
+    filepath: bpy.props.StringProperty()
+    def execute(self, context):
+        g = {'bpy': bpy, 'D': bpy.data, 'C': context, 'sc': context.scene.collection}
+        exec(open(self.filepath, encoding='utf-8').read(), g)
+        return {g.get('result', 'FINISHED')}
+bpy.utils.register_class(StandIn)"##,
+    );
+
+    // Loose memberships: what the importer linked into the scene moves into
+    // the destination and stays reachable; links to the loose collection stay.
+    reset(&mut mcp);
+    let before = state(&mut mcp);
+    let out = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("dual.svg"), "collection": "Dual_Dest"}),
+    );
+    let after = state(&mut mcp);
+    check(
+        "dual_linked_object_stays_in_scene_via_destination",
+        !out.error
+            && users(&after, "Dual_A") == json!(["Dual_Dest", "Dual_Loose"])
+            && in_scene(&after, "Dual_A"),
+        format!("{} {after}", out.text),
+    );
+    check(
+        "dual_linked_subcollection_stays_in_scene_via_destination",
+        coll(&after, "Dual_Dest")[0] == json!(["Dual_Sub"])
+            && coll(&after, "Dual_Loose")[0] == json!(["Dual_Sub"])
+            && coll(&after, "Dual_Sub")[2] == json!(true)
+            && users(&after, "Dual_B") == json!(["Dual_Sub"])
+            && in_scene(&after, "Dual_B"),
+        after["collections"].to_string(),
+    );
+    check(
+        "dual_linked_hierarchy_and_scene_identity_kept",
+        after["objects"]["Dual_B"][1] == json!("Dual_A")
+            && after["scene"] == before["scene"]
+            && coll(&after, "Dual_Loose")[2] == json!(false)
+            && coll(&after, "Dual_Loose")[1] == json!(["Dual_A"])
+            && after["root"] == json!([["Dual_Dest"], []]),
+        after.to_string(),
+    );
+    check(
+        "dual_linked_reply_places_both",
+        out.data["objects"] == json!(["Dual_A", "Dual_B"])
+            && out.data["left_out"] == json!([])
+            && out.data["collections"] == json!(["Dual_Sub"]),
+        out.data.to_string(),
+    );
+
+    // Many new top-level collections next to many old ones: every new one
+    // moves, no old one does (correctness of the one-pass index).
+    reset(&mut mcp);
+    exec(
+        &mut mcp,
+        "for i in range(300):\n    c = D.collections.new(f'Old_{i}')\n    C.scene.collection.children.link(c)\n    \
+         c.objects.link(D.objects.new(f'OldObj_{i}', None))",
+    );
+    let out = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("many.svg"), "collection": "Many_Dest"}),
+    );
+    // The full state is too large for one exec reply here; count instead.
+    let summary = exec(
+        &mut mcp,
+        "import json\n\
+         root = [c.name for c in C.scene.collection.children]\n\
+         dest = D.collections.get('Many_Dest') or C.scene.collection\n\
+         bad_old = [i for i in range(300) if [c.name for c in D.objects[f'OldObj_{i}'].users_collection] != [f'Old_{i}']]\n\
+         bad_new = [i for i in range(300) if [c.name for c in D.objects[f'NewObj_{i}'].users_collection] != [f'New_{i}']]\n\
+         print('MANY', json.dumps({'root': len(root), 'root_ok': all(n == 'Many_Dest' or n.startswith('Old_') for n in root),\n\
+         'dest_children': len(dest.children), 'dest_all': len(dest.all_objects), 'bad_old': bad_old, 'bad_new': bad_new}))",
+    );
+    let many: Value = summary
+        .lines()
+        .find_map(|l| l.split_once("MANY "))
+        .and_then(|(_, j)| serde_json::from_str(j).ok())
+        .unwrap_or(Value::Null);
+    check(
+        "many_new_collections_all_placed_old_ones_kept",
+        !out.error
+            && out.data["collections"]
+                .as_array()
+                .is_some_and(|c| c.len() == 300)
+            && out.data["objects"]
+                .as_array()
+                .is_some_and(|o| o.len() == 300)
+            && many
+                == json!({"root": 301, "root_ok": true, "dest_children": 300, "dest_all": 300,
+                              "bad_old": [], "bad_new": []}),
+        format!(
+            "{} {many}",
+            out.text
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(200)
+                .collect::<String>()
+        ),
+    );
+
+    reset(&mut mcp);
+    exec(
+        &mut mcp,
+        "s = D.scenes.new('Elsewhere')\n\
+         far = D.collections.new('Far_Coll')\n\
+         s.collection.children.link(far)\n\
+         far.objects.link(D.objects.new('Far_Old', None))\n\
+         shared = D.collections.new('Shared_Old')\n\
+         C.scene.collection.children.link(shared)",
+    );
+    let out = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("deep.svg"), "collection": "Deep_Dest"}),
+    );
+    let after = state(&mut mcp);
+    check(
+        "deep_nesting_kept_below_the_top_collection",
+        !out.error
+            && coll(&after, "Deep_Dest")[0] == json!(["Deep_Outer"])
+            && coll(&after, "Deep_Outer")[0] == json!(["Deep_Mid", "Shared_Old"])
+            && coll(&after, "Deep_Mid")[0] == json!(["Deep_Leaf"])
+            && coll(&after, "Deep_Leaf")[2] == json!(true)
+            && after["root"][0] == json!(["Deep_Dest", "Shared_Old"]),
+        format!("{} {}", out.text, after["collections"]),
+    );
+    check(
+        "other_scene_links_of_new_objects_kept",
+        users(&after, "Deep_Far") == json!(["Deep_Dest", "Far_Coll"])
+            && in_scene(&after, "Deep_Far")
+            && coll(&after, "Far_Coll")[1] == json!(["Deep_Far", "Far_Old"])
+            && coll(&after, "Far_Coll")[2] == json!(false),
+        after["objects"].to_string(),
+    );
+    check(
+        "old_collection_inside_a_placed_one_keeps_its_objects",
+        users(&after, "Deep_Shared") == json!(["Shared_Old"])
+            && in_scene(&after, "Deep_Shared")
+            && after["root"][1] == json!([]),
+        after["objects"].to_string(),
+    );
+    check(
+        "new_collection_linked_only_under_an_old_one_inside_a_placed_one_kept",
+        coll(&after, "Shared_Old")[0] == json!(["Deep_Grand", "Deep_Grand2"])
+            && coll(&after, "Deep_Grand")[2] == json!(true)
+            && users(&after, "Deep_GrandObj") == json!(["Deep_Grand"])
+            && in_scene(&after, "Deep_GrandObj"),
+        format!("{} {}", after["collections"], after["objects"]),
+    );
+    check(
+        "new_collection_under_an_old_one_inside_a_placed_one_loses_its_root_link",
+        coll(&after, "Deep_Grand2")[2] == json!(true)
+            && users(&after, "Deep_Grand2Obj") == json!(["Deep_Grand2"])
+            && in_scene(&after, "Deep_Grand2Obj")
+            && after["root"][0] == json!(["Deep_Dest", "Shared_Old"]),
+        format!("{} {}", after["root"], after["collections"]),
+    );
+    check(
+        "deep_reply_places_everything",
+        out.data["objects"]
+            == json!(["Deep_Far", "Deep_Grand2Obj", "Deep_GrandObj", "Deep_Shared"])
+            && out.data["collections"] == json!(["Deep_Outer"])
+            && out.data["left_out"] == json!([]),
+        out.data.to_string(),
+    );
+
+    // Partial imports that fail leave nothing behind, new or existing
+    // destination.
+    for (name, file, dest, setup) in [
+        (
+            "partial_raise_new_destination_rolled_back",
+            "partial_raise.svg",
+            "Partial_Dest",
+            "pass",
+        ),
+        (
+            "partial_raise_existing_destination_rolled_back",
+            "partial_raise.svg",
+            "Partial_Keep",
+            "k = D.collections.new('Partial_Keep')\n\
+             C.scene.collection.children.link(k)\n\
+             k.objects.link(D.objects.new('Partial_Old', None))",
+        ),
+        (
+            "partial_cancel_new_destination_rolled_back",
+            "partial_cancel.svg",
+            "Partial_Dest",
+            "pass",
+        ),
+    ] {
+        reset(&mut mcp);
+        exec(&mut mcp, setup);
+        let before = state(&mut mcp);
+        let out = mcp.call(
+            "file",
+            json!({"action": "import", "path": path(file), "collection": dest}),
+        );
+        let after = state(&mut mcp);
+        check(
+            name,
+            out.error && after == before && !after.is_null(),
+            format!("{} | {after}", out.text),
+        );
+    }
+
+    let report = json!({"total": passed.len() + failed.len(), "passed": passed, "failed": failed});
+    println!("IMPORT_R2_CHECKS {report}");
+    mcp.ok("session", json!({"action": "close"}));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        report["failed"].as_array().is_some_and(|f| f.is_empty()),
+        "{report}"
+    );
+}
