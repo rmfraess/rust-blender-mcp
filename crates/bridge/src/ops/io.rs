@@ -434,6 +434,227 @@ fn geometry_json(v: &Obj<'_>) -> PyResult<Value> {
     Ok(json!({"objects": objects, "triangles": triangles, "materials": materials}))
 }
 
+/// Reads the vertex colors back from a USD file Blender just wrote. pxr is
+/// USD's own Python module and ships with Blender.
+const USD_COLORS: &CStr = cr##"
+import json
+import os
+import re
+
+import bpy
+
+NAMES = "userProperties:blender:"
+SHOWN = 8           # meshes named in a line of text
+LINE = 4000         # UTF-8 bytes they may take, separators and all
+LISTED = 100        # meshes in the data
+DATA = 150000       # characters they may take
+NESTED = 16         # colors named per mesh
+TEXT_FILE = 128     # MiB; text is parsed whole, binary files are not
+
+def authored(prim, name):
+    a = prim.GetAttribute(name)
+    return a.Get() if a and a.HasAuthoredValue() else None
+
+def read(path):
+    """One row per mesh prim, with the color primvars that hold values."""
+    from pxr import Sdf, Usd, UsdGeom
+    with open(path, "rb") as f:
+        text = f.read(5) == b"#usda"
+    if text and os.path.getsize(path) > TEXT_FILE << 20:
+        raise RuntimeError(f"this text USD file is over the {TEXT_FILE} MiB that are read back; export .usdc to have it checked")
+    # An anonymous layer is always read fresh from the disk, and does not
+    # stay registered under the path, which would block the next export.
+    layer = Sdf.Layer.OpenAsAnonymous(os.path.abspath(path))
+    if layer is None:
+        raise RuntimeError("USD could not open the file")
+    stage = Usd.Stage.Open(layer)
+    rows = []
+    for prim in Usd.PrimRange.Stage(stage, Usd.TraverseInstanceProxies()):
+        if not prim.IsA(UsdGeom.Mesh):
+            continue
+        held = [v for v in UsdGeom.PrimvarsAPI(prim).GetPrimvars() if v.HasAuthoredValue()]
+        colors = [
+            {"primvar": str(v.GetPrimvarName()), "type": str(v.GetTypeName()), "interpolation": str(v.GetInterpolation())}
+            for v in held if v.GetTypeName().role == "Color"
+        ]
+        rows.append({
+            "prim": str(prim.GetPath()),
+            "object": authored(prim, NAMES + "object_name") or authored(prim.GetParent(), NAMES + "object_name"),
+            "mesh": authored(prim, NAMES + "data_name"),
+            "colors": colors,
+            "display_color": any(c["primvar"] == "displayColor" for c in colors),
+            "display_opacity": any(v.GetPrimvarName() == "displayOpacity" for v in held),
+            "dropped": None,
+            "unmatched": None,
+        })
+    return rows
+
+def compare(rows):
+    """Fills in the color attributes a mesh has in Blender and not in the
+    file. Rows stay None where the scene cannot tell: modifiers can give
+    the exporter another mesh than the one at hand."""
+    objects = {}
+    for o in bpy.data.objects:
+        objects.setdefault(o.name, []).append(o)
+    for r in rows:
+        found = objects.get(r["object"], [])
+        if len(found) != 1 or found[0].type != "MESH" or found[0].modifiers:
+            continue
+        written = {c["primvar"] for c in r["colors"]}
+        # Names that start with a dot are Blender's internal ones.
+        absent = [
+            a.name for a in found[0].data.attributes
+            if a.data_type in ("FLOAT_COLOR", "BYTE_COLOR") and not a.name.startswith(".") and a.name not in written
+        ]
+        # USD keeps plain identifiers. Another name may have been changed,
+        # and be in the file as something else.
+        plain = [bool(re.fullmatch("[A-Za-z_][A-Za-z0-9_]*", n)) for n in absent]
+        r["dropped"] = [n for n, p in zip(absent, plain) if p]
+        r["unmatched"] = [n for n, p in zip(absent, plain) if not p]
+
+def cut(names):
+    more = [f"{len(names) - NESTED} more"] if len(names) > NESTED else []
+    return ", ".join(names[:NESTED] + more)
+
+def listing(entries, sep):
+    """The entries without repeats (instances), the long rest as a count."""
+    entries = list(dict.fromkeys(entries))
+    for n in range(min(SHOWN, len(entries)), -1, -1):
+        more = [f"{len(entries) - n} more"] if len(entries) > n else []
+        line = sep.join(entries[:n] + more)
+        if len(line.encode()) <= LINE:
+            break
+    return line
+
+def label(row):
+    return row["object"] or row["prim"]
+
+def bounded(rows):
+    """The rows that fit, with long lists cut and counted."""
+    out, size = [], 0
+    for r in rows[:LISTED]:
+        r = dict(r)
+        for key, count in (("colors", "color_count"), ("dropped", "dropped_count"), ("unmatched", "unmatched_count")):
+            r[count] = None if r[key] is None else len(r[key])
+            r[key] = None if r[key] is None else r[key][:NESTED]
+        size += len(json.dumps(r))
+        if size > DATA:
+            break
+        out.append(r)
+    return out
+
+def report(path, comparable):
+    rows = read(path)
+    if comparable:
+        compare(rows)
+    colored = [r for r in rows if r["colors"]]
+    missing = [r for r in colored if not r["display_color"]]
+    lossy = [r for r in rows if r["dropped"]]
+    unknown = sum(r["dropped"] is None for r in rows)
+    notes, warnings = [], []
+    if colored:
+        notes.append("Vertex colors in the file: " + listing([
+            f"{label(r)}: " + cut([f"{c['primvar']} ({c['type']}, {c['interpolation']})" for c in r["colors"]])
+            for r in colored
+        ], "; ") + ".")
+        if unknown:
+            notes.append(
+                f"{unknown} mesh(es) could not be compared with the scene (modifiers or frame handlers, for example), "
+                "so colors the exporter left out of them are not named."
+            )
+    if missing:
+        warnings.append(
+            f"{len(missing)} mesh(es) have vertex colors but no displayColor: "
+            + listing([f"{label(r)} ({cut([c['primvar'] for c in r['colors']])})" for r in missing], ", ")
+            + ". Readers that take vertex colors only from displayColor, such as Unreal's USD importer, "
+            "ignore the others. Blender writes displayColor from a color attribute of that name (RGB only; "
+            "alpha goes in a float attribute named displayOpacity)."
+        )
+    if lossy:
+        warnings.append(
+            f"{len(lossy)} mesh(es) have color attributes that are not in the file: "
+            + listing([f"{label(r)} ({cut(r['dropped'])})" for r in lossy], ", ")
+            + ". Blender's exporter left them out: give them other names, and store edge colors on points or corners."
+        )
+    listed = [r for r in rows if r["colors"] or r["dropped"] or r["unmatched"]]
+    # Those with a warning first, so that the cut takes the clean ones.
+    listed.sort(key=lambda r: not (r["dropped"] or r["colors"] and not r["display_color"]))
+    shown = bounded(listed)
+    return json.dumps([notes, warnings, {
+        "source": "file",
+        "mesh_count": len(rows),
+        "with_colors": len(colored),
+        "without_display_color": len(missing),
+        "with_dropped": len(lossy),
+        "not_compared": unknown,
+        "meshes": shown,
+        "meshes_listed": len(shown),
+        "meshes_to_list": len(listed),
+    }])
+"##;
+
+/// Whether the meshes at hand can tell what a USD export leaves out. Asked
+/// before the export: a frame handler can unregister itself during it.
+fn usd_colors_comparable(py: Python<'_>, a: &ExportArgs) -> bool {
+    // Told to leave the colors out, the exporter drops none by itself.
+    if a.options.get("export_mesh_colors") == Some(&json!(false)) {
+        return false;
+    }
+    // Frame handlers can swap or edit meshes on the frames of an animation.
+    let animated = !matches!(
+        a.options.get("export_animation"),
+        None | Some(Value::Bool(false))
+    );
+    let handled = || -> PyResult<bool> {
+        let handlers = bpy(py)?.path("app.handlers")?;
+        Ok(handlers.g("frame_change_pre")?.len()? + handlers.g("frame_change_post")?.len()? > 0)
+    };
+    !animated || !handled().unwrap_or(true)
+}
+
+/// Adds the vertex colors a USD export wrote to its reply. The file is
+/// already there, so a failure to check it does not fail the export.
+fn report_usd_colors(
+    py: Python<'_>,
+    a: &ExportArgs,
+    comparable: bool,
+    text: &mut String,
+    data: &mut Value,
+) {
+    let checked = (|| -> PyResult<(Vec<String>, Vec<String>, Value)> {
+        let helpers = PyDict::new(py);
+        py.run(USD_COLORS, Some(&helpers), None)?;
+        let report: String = helpers
+            .as_any()
+            .get_item("report")?
+            .call1((&a.path, comparable))?
+            .extract()?;
+        serde_json::from_str(&report)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+    })();
+    match checked {
+        Ok((notes, warnings, colors)) => {
+            for note in notes {
+                text.push_str(&format!("\n{note}"));
+            }
+            for warning in &warnings {
+                text.push_str(&format!("\nWarning: {warning}"));
+            }
+            data["usd_colors"] = colors;
+            if !warnings.is_empty() {
+                let mut all = data["warnings"].as_array().cloned().unwrap_or_default();
+                all.extend(warnings.into_iter().map(Value::from));
+                data["warnings"] = json!(all);
+            }
+        }
+        Err(e) => {
+            let why: String = describe(py, &e).chars().take(500).collect();
+            text.push_str(&format!("\nVertex colors were not checked: {why}"));
+            data["usd_colors"] = json!({"source": "unchecked", "reason": why});
+        }
+    }
+}
+
 pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
     let bpy = bpy(py)?;
     let scene = bpy.path("context.scene")?;
@@ -536,6 +757,8 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
     } else {
         None
     };
+    // Asked before the export: a frame handler can unregister itself in it.
+    let comparable = usd_colors_comparable(py, a);
     let ov = ctx::enter(py)?;
     let result = (|| {
         let kw = op_kwargs(py, &op, &base, &a.options)?;
@@ -590,6 +813,9 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
         "size_bytes": size,
         "sha256": sha,
     });
+    if ext.starts_with("usd") {
+        report_usd_colors(py, a, comparable, &mut text, &mut data);
+    }
     if let Some((helpers, mut expected)) = verify {
         // STL and PLY files hold one merged mesh, without materials.
         let merged = matches!(ext.as_str(), "stl" | "ply");
