@@ -13202,3 +13202,958 @@ fn atomic_saves_keep_the_previous_file_as_the_backup() {
     mcp.ok("session", json!({"action": "close"}));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The color primvars a .usda file declares, per mesh prim path in file
+/// order, read from its text.
+fn usda_meshes(path: &std::path::Path) -> Vec<(String, Vec<String>)> {
+    let mut found: Vec<(String, Vec<String>)> = Vec::new();
+    let mut parents: Vec<(usize, String)> = Vec::new();
+    let mut in_mesh = false;
+    for line in std::fs::read_to_string(path).unwrap().lines() {
+        let indent = line.len() - line.trim_start().len();
+        let line = line.trim();
+        if let Some(def) = line.strip_prefix("def ") {
+            parents.retain(|(at, _)| *at < indent);
+            parents.push((indent, def.split('"').nth(1).unwrap().to_string()));
+            in_mesh = def.starts_with("Mesh ");
+            if in_mesh {
+                let path = parents.iter().map(|(_, name)| format!("/{name}"));
+                found.push((path.collect(), Vec::new()));
+            }
+        } else if in_mesh
+            && line.starts_with("color")
+            && let Some((_, rest)) = line.split_once(" primvars:")
+        {
+            let name = rest.split(" =").next().unwrap();
+            let name = name.trim_end_matches(".timeSamples").to_string();
+            let names = &mut found.last_mut().unwrap().1;
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    found
+}
+
+fn usda_colors(path: &std::path::Path) -> std::collections::BTreeMap<String, Vec<String>> {
+    let meshes = usda_meshes(path);
+    let count = meshes.len();
+    let found: std::collections::BTreeMap<_, _> = meshes.into_iter().collect();
+    assert_eq!(found.len(), count, "prim paths are unique");
+    found
+}
+
+fn usda_prims(path: &std::path::Path) -> Vec<String> {
+    usda_meshes(path)
+        .into_iter()
+        .map(|(prim, _)| prim)
+        .collect()
+}
+
+/// The report's row of one object.
+fn usd_row(out: &Outcome, object: &str) -> Value {
+    let rows = out.data["usd_colors"]["meshes"].as_array().unwrap();
+    let row = rows.iter().find(|m| m["object"] == object);
+    row.unwrap_or_else(|| panic!("no {object}: {rows:?}"))
+        .clone()
+}
+
+/// The same table from an export reply: prim path to its color primvars.
+fn reported_colors(out: &Outcome) -> std::collections::BTreeMap<String, Vec<String>> {
+    let rows = out.data["usd_colors"]["meshes"].as_array();
+    rows.unwrap_or_else(|| panic!("no usd_colors.meshes: {}", out.data))
+        .iter()
+        .map(|m| {
+            let prim = m["prim"].as_str().unwrap();
+            let names = m["colors"].as_array().unwrap().iter();
+            let names = names.map(|c| c["primvar"].as_str().unwrap().to_string());
+            (prim.to_string(), names.collect())
+        })
+        .collect()
+}
+
+/// Starts Blender with an empty scene and mesh(name, [(attribute, type,
+/// domain)]) for the exec calls that follow.
+fn usd_color_session(tag: &str) -> (Mcp, std::path::PathBuf) {
+    usd_color_session_env(tag, &[])
+}
+
+fn usd_color_session_env(tag: &str, env: &[(&str, &str)]) -> (Mcp, std::path::PathBuf) {
+    let mut mcp = Mcp::start_env(&["--exec", "full"], env);
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+import builtins
+def wipe():
+    for o in list(D.objects):
+        D.objects.remove(o)
+    for me in list(D.meshes):
+        D.meshes.remove(me)
+def mesh(name, attrs):
+    me = D.meshes.new(name)
+    me.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [], [(0, 1, 2, 3)])
+    for n, kind, domain in attrs:
+        a = me.attributes.new(n, kind, domain)
+        if kind.endswith("COLOR"):
+            for v in a.data:
+                v.color = (1.0, 0.0, 0.5, 1.0)
+    o = D.objects.new(name, me)
+    C.scene.collection.objects.link(o)
+    return o
+builtins.wipe, builtins.mesh = wipe, mesh
+wipe()
+"#}),
+    );
+    let dir = std::env::temp_dir().join(format!("bmcp_usd_{tag}_{}", std::process::id()));
+    (mcp, dir)
+}
+
+fn usd_warnings(out: &Outcome) -> Vec<String> {
+    let list = out.data["warnings"].as_array().cloned().unwrap_or_default();
+    let list: Vec<String> = list
+        .iter()
+        .map(|w| w.as_str().unwrap().to_string())
+        .collect();
+    // Every warning is in the text too, and no other one is.
+    for w in &list {
+        assert!(out.text.contains(&format!("Warning: {w}")), "{}", out.text);
+    }
+    assert_eq!(
+        out.text.matches("Warning: ").count(),
+        list.len(),
+        "{}",
+        out.text
+    );
+    list
+}
+
+/// Blender writes a color attribute under its own name; only one called
+/// displayColor becomes the displayColor primvar, active or not.
+#[test]
+#[ignore = "needs Blender installed"]
+fn usd_export_reports_written_colors_and_warns_without_display_color() {
+    let (mut mcp, dir) = usd_color_session("written");
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+two = mesh("Two", [("Tint", "BYTE_COLOR", "CORNER"), ("Mask", "FLOAT_COLOR", "POINT")])
+two.data.color_attributes.active_color_name = "Tint"
+two.data.color_attributes.render_color_index = two.data.color_attributes.find("Mask")
+both = mesh("Both", [("displayColor", "FLOAT_COLOR", "POINT"), ("Tint", "FLOAT_COLOR", "POINT")])
+both.data.color_attributes.active_color_name = "Tint"
+mesh("Case", [("DisplayColor", "FLOAT_COLOR", "POINT")])
+mesh("Good", [("displayColor", "BYTE_COLOR", "CORNER"), ("displayOpacity", "FLOAT", "CORNER")])
+mesh("Plain", [("weight", "FLOAT", "POINT"), ("flow", "FLOAT_VECTOR", "POINT")])
+words = D.curves.new("Words", "FONT")
+words.body = "x"
+C.scene.collection.objects.link(D.objects.new("Words", words))
+hidden = mesh("Hidden", [("Tint", "FLOAT_COLOR", "POINT")])
+hidden.hide_render = True
+"#}),
+    );
+    let export = |mcp: &mut Mcp, name: &str, extra: Value| {
+        let path = dir.join(name);
+        let mut args = json!({"action": "export", "path": path});
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        (mcp.ok("file", args), path)
+    };
+
+    // The whole scene: what the reply lists is what the file declares.
+    let (out, path) = export(&mut mcp, "all.usda", json!({}));
+    let mut file = usda_colors(&path);
+    assert_eq!(
+        serde_json::to_value(&file).unwrap(),
+        json!({"/root/Two/Two": ["Mask", "Tint"], "/root/Both/Both": ["displayColor", "Tint"],
+               "/root/Case/Case": ["DisplayColor"], "/root/Good/Good": ["displayColor"],
+               "/root/Plain/Plain": [], "/root/Words/Words": []}),
+        "the exporter's own naming"
+    );
+    let colors = &out.data["usd_colors"];
+    assert_eq!(colors["source"], "file", "{colors}");
+    assert_eq!(colors["mesh_count"], 6, "{colors}");
+    assert_eq!(colors["with_colors"], 4, "{colors}");
+    assert_eq!(colors["without_display_color"], 2, "{colors}");
+    file.retain(|_, names| !names.is_empty());
+    assert_eq!(reported_colors(&out), file);
+    let row = |object: &str| usd_row(&out, object);
+    assert_eq!(
+        row("Two"),
+        json!({"prim": "/root/Two/Two", "object": "Two", "mesh": "Two",
+               "colors": [{"primvar": "Mask", "type": "color4f[]", "interpolation": "vertex"},
+                          {"primvar": "Tint", "type": "color4f[]", "interpolation": "faceVarying"}],
+               "color_count": 2, "display_color": false, "display_opacity": false,
+               "dropped": [], "dropped_count": 0, "unmatched": [], "unmatched_count": 0})
+    );
+    assert_eq!(row("Good")["display_color"], true);
+    assert_eq!(row("Good")["display_opacity"], true);
+    assert_eq!(row("Good")["colors"][0]["type"], "color3f[]");
+    assert_eq!(row("Both")["display_color"], true);
+    let warnings = usd_warnings(&out);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let w = &warnings[0];
+    assert!(
+        w.contains("2 mesh(es) have vertex colors but no displayColor")
+            && w.contains("Two (Mask, Tint)")
+            && w.contains("Case (DisplayColor)"),
+        "{w}"
+    );
+    for quiet in ["Both", "Good", "Plain", "Hidden"] {
+        assert!(!w.contains(quiet), "{quiet}: {w}");
+    }
+    assert!(
+        out.text
+            .contains("Good: displayColor (color3f[], faceVarying)"),
+        "{}",
+        out.text
+    );
+
+    // Only the exported objects count.
+    let (out, path) = export(&mut mcp, "good.usda", json!({"objects": ["Good", "Both"]}));
+    assert_eq!(reported_colors(&out), usda_colors(&path));
+    assert_eq!(reported_colors(&out).len(), 2);
+    assert!(usd_warnings(&out).is_empty());
+    mcp.ok(
+        "exec",
+        json!({"code": "for o in D.objects:\n    o.select_set(o.name == 'Case')"}),
+    );
+    let (out, path) = export(&mut mcp, "selected.usda", json!({"selected": true}));
+    assert_eq!(reported_colors(&out), usda_colors(&path));
+    assert!(usd_warnings(&out)[0].contains("1 mesh(es)"), "{}", out.text);
+
+    // No colors, or no meshes at all: nothing to say.
+    let (out, _) = export(&mut mcp, "plain.usda", json!({"objects": ["Plain"]}));
+    assert!(usd_warnings(&out).is_empty());
+    assert!(!out.text.contains("ertex color"), "{}", out.text);
+    assert_eq!(out.data["usd_colors"]["mesh_count"], 1);
+    assert_eq!(out.data["usd_colors"]["meshes"], json!([]));
+    let (out, _) = export(
+        &mut mcp,
+        "none.usda",
+        json!({"options": {"export_meshes": false}}),
+    );
+    assert!(usd_warnings(&out).is_empty());
+    assert_eq!(out.data["usd_colors"]["mesh_count"], 0);
+
+    // The report follows the file, whatever export_mesh_colors did to it.
+    let (out, path) = export(
+        &mut mcp,
+        "off.usda",
+        json!({"objects": ["Two", "Good"], "options": {"export_mesh_colors": false}}),
+    );
+    let mut file = usda_colors(&path);
+    file.retain(|_, names| !names.is_empty());
+    let mut reported = reported_colors(&out);
+    reported.retain(|_, names| !names.is_empty());
+    assert_eq!(reported, file);
+
+    // The option asks for the colors to go: none of them counts as dropped.
+    assert_eq!(out.data["usd_colors"]["not_compared"], 2);
+
+    // Other formats have no such report.
+    let (out, _) = export(&mut mcp, "two.glb", json!({"objects": ["Two"]}));
+    assert!(out.data.get("usd_colors").is_none(), "{}", out.data);
+    assert!(usd_warnings(&out).is_empty());
+
+    mcp.ok("session", json!({"action": "close"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Color attributes the exporter leaves out are named. What cannot be told
+/// for sure is not: names USD may change, meshes with modifiers, meshes the
+/// scene has no single match for.
+#[test]
+#[ignore = "needs Blender installed"]
+fn usd_export_names_the_colors_blender_leaves_out() {
+    let (mut mcp, dir) = usd_color_session("dropped");
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+import builtins
+C1, TINT = ("displayColor", "FLOAT_COLOR", "POINT"), ("Tint", "FLOAT_COLOR", "POINT")
+def tree(name):
+    g = D.node_groups.new(name, "GeometryNodeTree")
+    for way in ("INPUT", "OUTPUT"):
+        g.interface.new_socket("Geometry", in_out=way, socket_type="NodeSocketGeometry")
+    return g, g.nodes.new("NodeGroupInput"), g.nodes.new("NodeGroupOutput")
+def remover(o):
+    g, i, e = tree("Remove")
+    r = g.nodes.new("GeometryNodeRemoveAttribute")
+    r.inputs["Name"].default_value = "Tint"
+    g.links.new(i.outputs[0], r.inputs[0])
+    g.links.new(r.outputs[0], e.inputs[0])
+    m = o.modifiers.new("Remove", "NODES")
+    m.node_group = g
+    return m
+builtins.C1, builtins.TINT, builtins.tree, builtins.remover = C1, TINT, tree, remover
+mesh("Speed", [C1, ("velocity", "FLOAT_COLOR", "POINT")])
+mesh("Rim", [("Edges", "FLOAT_COLOR", "EDGE")])
+mesh("Opacity", [C1, ("displayOpacity", "FLOAT_COLOR", "POINT")])
+mesh("Unseen", [C1, ("velocity", "BYTE_COLOR", "POINT")]).hide_viewport = True
+mesh("Under", [C1, TINT, ("_Tint", "FLOAT_COLOR", "EDGE")])
+mesh("Colon", [C1, ("a:b", "FLOAT_COLOR", "POINT"), ("a_b", "FLOAT_COLOR", "EDGE")])
+mesh("Vector", [("displayColor", "FLOAT_VECTOR", "POINT"), ("_displayColor", "FLOAT_COLOR", "EDGE")])
+mesh("Clash", [C1, ("a b", "FLOAT_COLOR", "POINT"), ("a_b", "FLOAT_COLOR", "CORNER")])
+mesh("Internal", [C1, (".inner", "FLOAT_COLOR", "POINT")])
+mesh("Renamed", [C1, ("My Tint.001", "FLOAT_COLOR", "POINT"), ("1st", "FLOAT_COLOR", "POINT"), ("Gr\u00fcn", "FLOAT_COLOR", "FACE")])
+mesh("Unsure", [("\u9752", "FLOAT_COLOR", "EDGE")])
+remover(mesh("Removed", [C1, TINT]))
+"#}),
+    );
+    let path = dir.join("dropped.usda");
+    let out = mcp.ok("file", json!({"action": "export", "path": path}));
+    let file = usda_colors(&path);
+    // The exporter's own behavior the report describes.
+    for (mesh, colors) in [
+        ("Speed", json!(["displayColor"])),
+        ("Rim", json!([])),
+        ("Opacity", json!(["displayColor"])),
+        ("Unseen", json!(["displayColor"])),
+        ("Under", json!(["Tint", "displayColor"])),
+        ("Colon", json!(["a:b", "displayColor"])),
+        ("Vector", json!(["displayColor"])),
+        ("Clash", json!(["a_b", "displayColor"])),
+        ("Internal", json!(["displayColor"])),
+        ("Unsure", json!([])),
+        ("Removed", json!(["displayColor"])),
+    ] {
+        let mut names = file[&format!("/root/{mesh}/{mesh}")].clone();
+        names.sort();
+        let mut colors: Vec<String> = serde_json::from_value(colors).unwrap();
+        colors.sort();
+        assert_eq!(names, colors, "{mesh}");
+    }
+    assert_eq!(file["/root/Renamed/Renamed"].len(), 4, "{file:?}");
+
+    for (object, dropped, unmatched) in [
+        ("Speed", json!(["velocity"]), json!([])),
+        ("Rim", json!(["Edges"]), json!([])),
+        ("Opacity", json!(["displayOpacity"]), json!([])),
+        ("Unseen", json!(["velocity"]), json!([])),
+        ("Under", json!(["_Tint"]), json!([])),
+        ("Colon", json!(["a_b"]), json!([])),
+        ("Vector", json!(["_displayColor"]), json!([])),
+        ("Clash", json!([]), json!(["a b"])),
+        ("Internal", json!([]), json!([])),
+        ("Renamed", json!([]), json!(["My Tint.001", "1st"])),
+        ("Unsure", json!([]), json!(["\u{9752}"])),
+        ("Removed", Value::Null, Value::Null),
+    ] {
+        let row = usd_row(&out, object);
+        assert_eq!(row["dropped"], dropped, "{row}");
+        assert_eq!(row["unmatched"], unmatched, "{row}");
+        let count = |v: &Value| v.as_array().map(|l| json!(l.len())).unwrap_or_default();
+        assert_eq!(row["dropped_count"], count(&dropped), "{row}");
+        assert_eq!(row["unmatched_count"], count(&unmatched), "{row}");
+    }
+    let colors = &out.data["usd_colors"];
+    assert_eq!(
+        (&colors["with_dropped"], &colors["not_compared"]),
+        (&json!(7), &json!(1))
+    );
+    let warnings = usd_warnings(&out);
+    let w = warnings
+        .iter()
+        .find(|w| w.contains("not in the file"))
+        .unwrap();
+    assert!(w.starts_with("7 mesh(es) have color attributes that are not in the file: "));
+    for part in [
+        "Speed (velocity)",
+        "Rim (Edges)",
+        "Opacity (displayOpacity)",
+        "Unseen (velocity)",
+        "Under (_Tint)",
+        "Colon (a_b)",
+        "Vector (_displayColor)",
+    ] {
+        assert!(w.contains(part), "{part}: {w}");
+    }
+    for quiet in ["Clash", "Internal", "Renamed", "Unsure", "Removed"] {
+        assert!(!w.contains(quiet), "{quiet}: {w}");
+    }
+    assert!(
+        out.text.contains("1 mesh(es) could not be compared"),
+        "{}",
+        out.text
+    );
+
+    // The meshes at hand are not always the exported ones: a modifier may
+    // depend on the frame, or on another object that differs in renders.
+    let library = dir.join("library.blend");
+    mcp.ok(
+        "exec",
+        json!({"code": format!("path = {:?}\n{}", library.to_str().unwrap(), r#"
+wipe()
+D.libraries.write(path, {mesh("Twin", [C1, ("velocity", "FLOAT_COLOR", "POINT")])})
+wipe()
+mesh("Twin", [C1])
+with D.libraries.load(path, link=True) as (have, get):
+    get.objects = ["Twin"]
+C.scene.collection.objects.link(get.objects[0])
+leaf = mesh("Leaf", [C1, TINT])
+remover(leaf).show_viewport = False
+g, i, e = tree("Copy")
+info = g.nodes.new("GeometryNodeObjectInfo")
+info.inputs["Object"].default_value = leaf
+g.links.new(info.outputs["Geometry"], e.inputs[0])
+mesh("Copy", []).modifiers.new("Copy", "NODES").node_group = g
+
+keyed = mesh("Keyed", [C1, TINT])
+m = remover(keyed)
+for frame, on in ((1, True), (3, True), (4, False)):
+    for k in ("show_viewport", "show_render"):
+        setattr(m, k, on)
+        keyed.keyframe_insert(f'modifiers["Remove"].{k}', frame=frame)
+
+g, i, e = tree("Pulse")
+store = g.nodes.new("GeometryNodeStoreNamedAttribute")
+store.data_type = "FLOAT_COLOR"
+store.inputs["Name"].default_value = "Pulse"
+part = g.nodes.new("ShaderNodeMath")
+part.operation = "DIVIDE"
+part.inputs[1].default_value = 10
+color = g.nodes.new("FunctionNodeCombineColor")
+g.links.new(g.nodes.new("GeometryNodeInputSceneTime").outputs["Frame"], part.inputs[0])
+g.links.new(part.outputs[0], color.inputs[0])
+g.links.new(color.outputs[0], next(s for s in store.inputs if s.name == "Value" and s.enabled))
+g.links.new(i.outputs[0], store.inputs[0])
+g.links.new(store.outputs[0], e.inputs[0])
+mesh("Pulsing", []).modifiers.new("Pulse", "NODES").node_group = g
+
+mesh("Still", [C1, ("velocity", "FLOAT_COLOR", "POINT")])
+C.scene.frame_start, C.scene.frame_end = 1, 3
+C.scene.frame_set(10)
+"#)}),
+    );
+    let path = dir.join("animated.usda");
+    let out = mcp.ok(
+        "file",
+        json!({"action": "export", "path": path, "options": {"export_animation": true}}),
+    );
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("primvars:Pulse.timeSamples")
+    );
+    let file = usda_colors(&path);
+    assert_eq!(reported_colors(&out), file);
+    assert_eq!(file["/root/Pulsing/Pulsing"], ["Pulse"]);
+    for object in ["Copy", "Keyed"] {
+        let row = usd_row(&out, object);
+        assert_eq!(
+            file[row["prim"].as_str().unwrap()],
+            ["displayColor"],
+            "{row}"
+        );
+        assert_eq!(row["dropped"], Value::Null, "{row}");
+    }
+    let rows = out.data["usd_colors"]["meshes"].as_array().unwrap();
+    let twins: Vec<_> = rows.iter().filter(|m| m["object"] == "Twin").collect();
+    assert_eq!(twins.len(), 2, "{rows:?}");
+    assert!(twins.iter().all(|m| m["dropped"].is_null()), "{twins:?}");
+    assert_eq!(out.data["usd_colors"]["not_compared"], 6);
+    let warnings = usd_warnings(&out);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains(": Pulsing (Pulse). "), "{warnings:?}");
+    assert!(
+        warnings[1].starts_with(
+            "1 mesh(es) have color attributes that are not in the file: Still (velocity). "
+        ),
+        "{warnings:?}"
+    );
+
+    // Blender's names may be missing from the file, or sit on the mesh
+    // prim itself.
+    for (option, object, dropped) in [
+        (
+            json!({"author_blender_name": false}),
+            Value::Null,
+            Value::Null,
+        ),
+        (
+            json!({"export_custom_properties": false}),
+            Value::Null,
+            Value::Null,
+        ),
+        (
+            json!({"merge_parent_xform": true}),
+            json!("Still"),
+            json!(["velocity"]),
+        ),
+    ] {
+        let out = mcp.ok(
+            "file",
+            json!({"action": "export", "path": dir.join("names.usda"), "objects": ["Still"],
+                   "options": option}),
+        );
+        let row = &out.data["usd_colors"]["meshes"][0];
+        assert_eq!(
+            (&row["object"], &row["dropped"]),
+            (&object, &dropped),
+            "{option}: {row}"
+        );
+        assert_eq!(
+            usd_warnings(&out).len(),
+            usize::from(!dropped.is_null()),
+            "{option}: {}",
+            out.text
+        );
+    }
+
+    // Instances: each prim is counted, the object is named once.
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+wipe()
+src = mesh("Leaf", [TINT, ("velocity", "FLOAT_COLOR", "POINT")])
+lib = D.collections.new("Lib")
+C.scene.collection.objects.unlink(src)
+lib.objects.link(src)
+for n in ("TreeA", "TreeB"):
+    e = D.objects.new(n, None)
+    e.instance_type, e.instance_collection = "COLLECTION", lib
+    C.scene.collection.objects.link(e)
+"#}),
+    );
+    let out = mcp.ok(
+        "file",
+        json!({"action": "export", "path": dir.join("instances.usdc"),
+               "options": {"use_instancing": true}}),
+    );
+    assert_eq!(out.data["usd_colors"]["mesh_count"], 2, "{}", out.data);
+    let warnings = usd_warnings(&out);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].starts_with("2 mesh(es)"), "{warnings:?}");
+    assert_eq!(warnings[0].matches("Leaf (Tint)").count(), 1);
+    assert_eq!(warnings[1].matches("Leaf (velocity)").count(), 1);
+
+    mcp.ok("session", json!({"action": "close"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The report on binary files agrees with a re-import, leaves the file and
+/// the scene alone, and makes no claim when the file could not be read back.
+#[test]
+#[ignore = "needs Blender installed"]
+fn usd_export_color_report_reads_binary_files_and_does_not_guess() {
+    let (mut mcp, dir) = usd_color_session("binary");
+    let exec = |mcp: &mut Mcp, code: &str| {
+        let out = mcp.ok("exec", json!({"code": code}));
+        out.text.trim().to_string()
+    };
+    let build = r#"
+wipe()
+mesh("Two", [("Tint", "BYTE_COLOR", "CORNER"), ("Mask", "FLOAT_COLOR", "POINT")])
+mesh("Good", [("displayColor", "FLOAT_COLOR", "POINT")])
+mesh("Plain", [])
+D.objects["Good"].select_set(True)
+C.view_layer.objects.active = D.objects["Two"]
+"#;
+    let state = "print([(o.name, o.select_get(), o.data.name, [a.name for a in o.data.attributes]) for o in D.objects], C.view_layer.objects.active.name, len(D.meshes), len(D.collections), C.scene.frame_current)";
+    let mut expected = std::collections::BTreeMap::new();
+    expected.insert(
+        "/root/Good/Good".to_string(),
+        vec!["displayColor".to_string()],
+    );
+    expected.insert(
+        "/root/Two/Two".to_string(),
+        vec!["Mask".into(), "Tint".into()],
+    );
+    for ext in ["usdc", "usd", "usdz"] {
+        exec(&mut mcp, build);
+        let before = exec(&mut mcp, state);
+        let path = dir.join(format!("scene.{ext}"));
+        let out = mcp.ok(
+            "file",
+            json!({"action": "export", "path": path, "verify_reimport": true}),
+        );
+        assert_eq!(out.data["usd_colors"]["source"], "file", "{}", out.data);
+        assert_eq!(reported_colors(&out), expected, "{ext}");
+        assert_eq!(usd_warnings(&out).len(), 1, "{ext}: {}", out.text);
+        assert_eq!(out.data["verify"]["parity"], true, "{}", out.text);
+        assert_eq!(exec(&mut mcp, state), before, "{ext}: the scene changed");
+        let sha = exec(
+            &mut mcp,
+            &format!(
+                "import hashlib\nprint(hashlib.sha256(open({:?}, 'rb').read()).hexdigest())",
+                path.to_str().unwrap()
+            ),
+        );
+        assert!(
+            sha.contains(out.data["sha256"].as_str().unwrap()),
+            "{ext}: the file changed"
+        );
+        // Blender's own importer finds the same attributes.
+        exec(&mut mcp, "wipe()");
+        mcp.ok("file", json!({"action": "import", "path": path}));
+        let back = exec(
+            &mut mcp,
+            "print(sorted((o.name.split('.')[0], sorted(a.name for a in o.data.color_attributes)) for o in D.objects if o.type == 'MESH'))",
+        );
+        assert!(
+            back.contains("[('Good', ['displayColor']), ('Plain', []), ('Two', ['Mask', 'Tint'])]"),
+            "{ext}: {back}"
+        );
+    }
+
+    // A second export to the same path is read again, not remembered.
+    exec(
+        &mut mcp,
+        "wipe()\nmesh('Next', [('Other', 'FLOAT_COLOR', 'POINT')])",
+    );
+    let path = dir.join("scene.usdc");
+    let out = mcp.ok("file", json!({"action": "export", "path": path}));
+    assert_eq!(
+        json!(reported_colors(&out)),
+        json!({"/root/Next/Next": ["Other"]})
+    );
+
+    // Long lists are cut, and say so.
+    exec(
+        &mut mcp,
+        "wipe()\nfor i in range(103):\n    mesh(f'M{i:03}', [('Tint', 'FLOAT_COLOR', 'POINT')])",
+    );
+    let out = mcp.ok("file", json!({"action": "export", "path": path}));
+    let colors = &out.data["usd_colors"];
+    assert_eq!(colors["meshes"].as_array().unwrap().len(), 100);
+    assert_eq!(
+        (
+            &colors["with_colors"],
+            &colors["meshes_listed"],
+            &colors["meshes_to_list"]
+        ),
+        (&json!(103), &json!(100), &json!(103))
+    );
+    let warning = &usd_warnings(&out)[0];
+    assert!(warning.starts_with("103 mesh(es)"), "{warning}");
+    assert_eq!(warning.matches("(Tint)").count(), 8, "{warning}");
+    assert!(warning.contains(", 95 more."), "{warning}");
+
+    // Without USD's Python module the export still works, and the scene's
+    // colors are not passed off as the file's.
+    exec(&mut mcp, build);
+    exec(&mut mcp, "import sys\nsys.modules['pxr'] = None");
+    std::fs::remove_file(&path).unwrap();
+    let out = mcp.ok("file", json!({"action": "export", "path": path}));
+    assert!(path.is_file());
+    let colors = out.data["usd_colors"].as_object().unwrap();
+    assert_eq!(colors["source"], "unchecked", "{colors:?}");
+    assert_eq!(colors.len(), 2, "a source and a reason: {colors:?}");
+    let reason = colors["reason"].as_str().unwrap();
+    assert!(reason.contains("pxr"), "{reason}");
+    assert!(
+        out.text
+            .contains(&format!("Vertex colors were not checked: {reason}")),
+        "{}",
+        out.text
+    );
+    assert!(usd_warnings(&out).is_empty());
+    assert!(!out.text.contains("Two") && !out.text.contains("Tint"));
+
+    mcp.ok("session", json!({"action": "close"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Many colors, long names and many meshes: the reply stays small, says how
+/// much it left out, and lists the meshes with problems first.
+#[test]
+#[ignore = "needs Blender installed"]
+fn usd_export_color_report_is_bounded_and_lists_problems_first() {
+    let (mut mcp, dir) = usd_color_session("bounds");
+    let path = dir.join("bounds.usda");
+    let export = |mcp: &mut Mcp, build: &str| {
+        mcp.ok("exec", json!({"code": format!("wipe()\n{build}")}));
+        let out = mcp.ok("file", json!({"action": "export", "path": path}));
+        let colors = &out.data["usd_colors"];
+        assert!(colors.to_string().len() <= 160_000, "{colors}");
+        assert!(out.text.len() <= 16_000, "{} bytes of text", out.text.len());
+        assert_eq!(
+            colors["meshes_listed"],
+            colors["meshes"].as_array().unwrap().len()
+        );
+        out
+    };
+    let many = |domain: &str| {
+        format!(
+            "mesh('Many', [(f'Color_{{i:03}}', 'FLOAT_COLOR', '{domain}') for i in range(502)])"
+        )
+    };
+    for (domain, listed, count) in [
+        ("POINT", "colors", "color_count"),
+        ("EDGE", "dropped", "dropped_count"),
+    ] {
+        let out = export(&mut mcp, &many(domain));
+        let row = usd_row(&out, "Many");
+        assert_eq!(row[listed].as_array().unwrap().len(), 16, "{row}");
+        assert_eq!(row[count], 502, "{row}");
+        let warning = &usd_warnings(&out)[0];
+        assert_eq!(warning.matches("Color_").count(), 16, "{warning}");
+        assert!(warning.contains(", 486 more)"), "{warning}");
+    }
+    let out = export(
+        &mut mcp,
+        "mesh('Many', [(f'Color {i:03}', 'FLOAT_COLOR', 'EDGE') for i in range(502)])",
+    );
+    let row = usd_row(&out, "Many");
+    assert_eq!(row["unmatched"].as_array().unwrap().len(), 16, "{row}");
+    assert_eq!(row["unmatched_count"], 502, "{row}");
+
+    // Long names use up the room before the number of meshes does.
+    let out = export(
+        &mut mcp,
+        "for k in range(60):\n    mesh(f'L{k:02}', [(c * 1500, 'FLOAT_COLOR', 'POINT') for c in 'abc'])",
+    );
+    let colors = &out.data["usd_colors"];
+    assert_eq!(
+        (&colors["with_colors"], &colors["meshes_to_list"]),
+        (&json!(60), &json!(60))
+    );
+    let listed = colors["meshes_listed"].as_u64().unwrap();
+    assert!((10..60).contains(&listed), "{listed} listed");
+    assert!(usd_warnings(&out)[0].contains("60 more"), "{}", out.text);
+
+    // Each list of names takes 4,000 bytes at most, with its separators and
+    // the count of what was left out; and it names as many meshes as fit.
+    let lists = |out: &Outcome| {
+        let between = |from: &str, to: &str| {
+            let (_, rest) = out.text.split_once(from).unwrap();
+            rest.split_once(to).unwrap().0.to_string()
+        };
+        [
+            between("Vertex colors in the file: ", ".\nWarning: "),
+            between("but no displayColor: ", ". Readers that take"),
+        ]
+    };
+    for (letter, repeat, meshes, named) in [
+        // "M0 (aaa...)" is 500 bytes: eight are 4,000, plus separators.
+        ("a", 495, 8, 7),
+        ("a", 495, 9, 7),
+        // Eight of 498 and seven separators are 3,998.
+        ("a", 493, 8, 8),
+        // The ninth mesh's ", 1 more" no longer fits next to them.
+        ("a", 493, 9, 7),
+        ("\u{e9}", 470, 8, 4),
+        ("\u{8272}", 470, 8, 2),
+        ("\u{8272}", 3600, 1, 0),
+        ("\u{8272}", 3, 8, 8),
+    ] {
+        let out = export(
+            &mut mcp,
+            &format!(
+                "for i in range({meshes}):\n    mesh(f'M{{i}}', [('{letter}' * {repeat}, 'FLOAT_COLOR', 'POINT')])"
+            ),
+        );
+        let [note, missing] = lists(&out);
+        let case = format!("{letter} x {repeat}, {meshes} meshes");
+        for list in [&note, &missing] {
+            assert!(list.len() <= 4000, "{case}: {} bytes", list.len());
+        }
+        assert_eq!(missing.matches('M').count(), named, "{case}");
+        let left_out = format!("{} more", meshes - named);
+        assert_eq!(missing.ends_with(&left_out), named < meshes, "{case}");
+    }
+
+    // Clean meshes do not push the others out of the list.
+    let out = export(
+        &mut mcp,
+        r#"
+for i in range(300):
+    mesh(f"A{i:03}", [("displayColor", "FLOAT_COLOR", "POINT")])
+    if i % 30 == 15:
+        mesh(f"Missing{i:03}", [("Tint", "FLOAT_COLOR", "POINT")])
+        mesh(f"Dropped{i:03}", [("displayColor", "FLOAT_COLOR", "POINT"), ("velocity", "FLOAT_COLOR", "POINT")])
+"#,
+    );
+    let late = usda_prims(&path)
+        .iter()
+        .skip(100)
+        .filter(|p| p.contains("Missing") || p.contains("Dropped"))
+        .count();
+    assert!(late > 0, "the file already has the problems first");
+    let colors = &out.data["usd_colors"];
+    assert_eq!(
+        (&colors["meshes_listed"], &colors["meshes_to_list"]),
+        (&json!(100), &json!(320))
+    );
+    let rows = colors["meshes"].as_array().unwrap();
+    let problem = |m: &Value| m["display_color"] == false || m["dropped"] != json!([]);
+    assert!(rows[..20].iter().all(problem), "{:?}", &rows[..20]);
+    assert!(!rows[20..].iter().any(problem));
+    assert_eq!(usd_warnings(&out).len(), 2);
+
+    mcp.ok("session", json!({"action": "close"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Text USD is slow to read back, so large files are left unread, whatever
+/// their extension; binary files of any size are read.
+#[test]
+#[ignore = "needs Blender installed"]
+fn usd_export_leaves_large_text_files_unread() {
+    // USD's own switch: .usd files are written as text.
+    let (mut mcp, dir) = usd_color_session_env("large", &[("USD_DEFAULT_FILE_FORMAT", "usda")]);
+    let export = |mcp: &mut Mcp, name: &str| {
+        let path = dir.join(name);
+        let out = mcp.ok("file", json!({"action": "export", "path": path}));
+        let mut head = [0; 5];
+        std::io::Read::read_exact(&mut std::fs::File::open(&path).unwrap(), &mut head).unwrap();
+        (out, &head == b"#usda")
+    };
+    mcp.ok(
+        "exec",
+        json!({"code": "mesh('Small', [('Tint', 'FLOAT_COLOR', 'POINT')])"}),
+    );
+    let (out, text) = export(&mut mcp, "small.usd");
+    assert!(text, "a text .usd");
+    assert_eq!(out.data["usd_colors"]["source"], "file", "{}", out.data);
+    assert_eq!(usd_warnings(&out).len(), 1);
+
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+wipe()
+bpy.ops.mesh.primitive_grid_add(x_subdivisions=1000, y_subdivisions=1000)
+for n, v in (("Tint", 0.25), ("Mask", 0.5)):
+    a = C.object.data.attributes.new(n, "FLOAT_COLOR", "CORNER")
+    a.data.foreach_set("color", [v] * (4 * len(a.data)))
+"#}),
+    );
+    let (out, text) = export(&mut mcp, "large.usd");
+    assert!(text, "a text .usd");
+    assert!(out.data["size_bytes"].as_u64().unwrap() > 128 << 20);
+    let colors = &out.data["usd_colors"];
+    assert_eq!(colors["source"], "unchecked", "{colors}");
+    let reason = colors["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("text USD") && reason.contains("128 MiB") && reason.contains(".usdc"),
+        "{reason}"
+    );
+    assert!(out.text.contains(reason), "{}", out.text);
+    assert!(usd_warnings(&out).is_empty());
+
+    let (out, text) = export(&mut mcp, "large.usdc");
+    assert!(!text, "a binary .usdc");
+    assert!(out.data["size_bytes"].as_u64().unwrap() > 128 << 20);
+    assert_eq!(out.data["usd_colors"]["source"], "file", "{}", out.data);
+    assert_eq!(usd_warnings(&out).len(), 1);
+
+    mcp.ok("session", json!({"action": "close"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Frame handlers can swap or edit a mesh during an animated export, so the
+/// mesh at hand afterwards says nothing about what was dropped.
+#[test]
+#[ignore = "needs Blender installed"]
+fn usd_export_makes_no_drop_claims_when_frame_handlers_ran() {
+    let (mut mcp, dir) = usd_color_session("handlers");
+    let export = |mcp: &mut Mcp, name: &str, animated: bool| {
+        let path = dir.join(format!("{name}.usda"));
+        let out = mcp.ok(
+            "file",
+            json!({"action": "export", "path": path, "options": {"export_animation": animated}}),
+        );
+        let file = usda_colors(&path);
+        assert_eq!(reported_colors(&out), file, "{name}");
+        (out, file)
+    };
+    let scene = r#"
+import builtins
+for h in (bpy.app.handlers.frame_change_pre, bpy.app.handlers.frame_change_post):
+    h.clear()
+wipe()
+C.scene.frame_start, C.scene.frame_end = 1, 3
+C.scene.frame_set(10)
+moving = mesh("Moving", [("displayColor", "FLOAT_COLOR", "POINT"), ("Out", "FLOAT_COLOR", "POINT")])
+mesh("Still", [("displayColor", "FLOAT_COLOR", "POINT"), ("velocity", "FLOAT_COLOR", "POINT")])
+"#;
+    let swap = r#"
+other = moving.data.copy()
+other.name = "Inside"
+other.attributes.remove(other.attributes["Out"])
+other.use_fake_user = moving.data.use_fake_user = True
+def apply(inside):
+    D.objects["Moving"].data = D.meshes["Inside" if inside else "Moving"]
+"#;
+    let edit = r#"
+def apply(inside):
+    a = D.objects["Moving"].data.attributes
+    if inside and "Out" in a:
+        a.remove(a["Out"])
+    if not inside and "Out" not in a:
+        a.new("Out", "FLOAT_COLOR", "POINT")
+"#;
+    // The last one is gone from the list by the time the export returns.
+    for (name, change, hook, once) in [
+        ("swap_pre", swap, "frame_change_pre", "False"),
+        ("edit_post", edit, "frame_change_post", "False"),
+        ("once", edit, "frame_change_pre", "True"),
+    ] {
+        let handler = format!(
+            r#"
+hook = bpy.app.handlers.{hook}
+seen = []
+builtins.seen = seen
+def on_frame(scene, *_):
+    seen.append(scene.frame_current)
+    apply(scene.frame_current <= 3)
+    if {once} and scene.frame_current > 3:
+        hook.remove(on_frame)
+hook.append(on_frame)
+"#
+        );
+        mcp.ok("exec", json!({"code": format!("{scene}{change}{handler}")}));
+        let (out, file) = export(&mut mcp, name, true);
+        let prim = usd_row(&out, "Moving")["prim"].clone();
+        assert_eq!(file[prim.as_str().unwrap()], ["displayColor"], "{name}");
+        let after = mcp.ok(
+            "exec",
+            json!({"code": format!("print(seen, 'Out' in D.objects['Moving'].data.attributes, len(bpy.app.handlers.{hook}))")}),
+        );
+        let left = if once == "True" { 0 } else { 1 };
+        assert!(
+            after.text.contains(&format!("[1, 2, 3, 10] True {left}")),
+            "{name}: {}",
+            after.text
+        );
+        for object in ["Moving", "Still"] {
+            let row = usd_row(&out, object);
+            assert_eq!(row["dropped"], Value::Null, "{name}: {row}");
+            assert_eq!(row["unmatched"], Value::Null, "{name}: {row}");
+        }
+        assert_eq!(out.data["usd_colors"]["not_compared"], 2, "{name}");
+        assert!(usd_warnings(&out).is_empty(), "{name}: {}", out.text);
+        assert!(
+            out.text.contains("2 mesh(es) could not be compared"),
+            "{name}: {}",
+            out.text
+        );
+    }
+
+    // One frame is exported as it stands, handlers or not; and without
+    // handlers an animated export is compared like any other.
+    mcp.ok(
+        "exec",
+        json!({"code": format!("{scene}{edit}\nbpy.app.handlers.frame_change_pre.append(lambda s, *_: apply(s.frame_current <= 3))")}),
+    );
+    let (still, file) = export(&mut mcp, "still", false);
+    assert_eq!(file["/root/Moving/Moving"].len(), 2, "{file:?}");
+    mcp.ok("exec", json!({"code": scene}));
+    let (animated, _) = export(&mut mcp, "no_handlers", true);
+    for out in [still, animated] {
+        assert_eq!(usd_row(&out, "Moving")["dropped"], json!([]));
+        assert_eq!(usd_row(&out, "Still")["dropped"], json!(["velocity"]));
+        assert_eq!(out.data["usd_colors"]["not_compared"], 0);
+        let warnings = usd_warnings(&out);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains(": Still (velocity). "), "{warnings:?}");
+    }
+
+    mcp.ok("session", json!({"action": "close"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
