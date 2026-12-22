@@ -1506,11 +1506,69 @@ fn typed_options(
     Ok(out)
 }
 
-/// Helpers for verify_reimport: what an export should contain, and a
-/// scratch import that removes every datablock it brought in.
-const VERIFY: &CStr = cr#"
+/// The FBX exporter's own choice of objects, shared by the geometry an
+/// export should hold and the shape key and bone check.
+const FBX_CHOICE: &CStr = cr#"
 import bpy
 
+def exported(kw, targets):
+    """The objects the FBX exporter takes, by its filters in its order: a
+    collection's objects, in the view layer or not, else the context's."""
+    context = bpy.context
+    coll = None
+    if kw.get("use_active_collection"):
+        coll = context.view_layer.active_layer_collection.collection
+    elif kw.get("collection"):
+        coll = bpy.data.collections.get((kw["collection"], None))
+    if coll:
+        objs = coll.all_objects
+        if kw.get("use_selection"):
+            # The bridge selected the named objects for the export only.
+            objs = [o for o in objs if (o in targets if targets else o.select_get())]
+    elif kw.get("use_selection"):
+        objs = targets or context.selected_objects
+    else:
+        objs = context.view_layer.objects
+    if kw.get("use_visible"):
+        objs = [o for o in objs if o.visible_get()]
+    return sorted(objs, key=lambda o: o.name)
+
+def taken(kw):
+    """The object types the exporter takes: its default only when the option
+    is absent, so an empty list takes nothing."""
+    from io_scene_fbx.fbx_utils import BLENDER_OTHER_OBJECT_TYPES
+    types = kw.get("object_types")
+    types = set(("EMPTY", "CAMERA", "LIGHT", "ARMATURE", "MESH", "OTHER") if types is None else types)
+    if "OTHER" in types:
+        types |= BLENDER_OTHER_OBJECT_TYPES
+    return types
+
+def instanced(objs, types):
+    """(object, instancer's name) for each instance the exporter writes on
+    top of the objects themselves. It never writes instances of armatures."""
+    instancers = {o for o in objs if o.type in types and o.is_instancer}
+    if not instancers:
+        return
+    for i in bpy.context.evaluated_depsgraph_get().object_instances:
+        if i.is_instance and i.parent and i.parent.original in instancers:
+            o = i.instance_object.original
+            if o.type in types and o.type != "ARMATURE":
+                yield o, i.parent.name
+
+def label(o):
+    return f"{o.name} ({o.library.name})" if o.library else o.name
+"#;
+
+/// Helpers for verify_reimport: what an export should contain, and a
+/// scratch import that removes every datablock it brought in. Run after
+/// FBX_CHOICE.
+const VERIFY: &CStr = cr#"
+import json
+
+import bpy
+
+SHOWN = 8       # objects named in the line of text
+LISTED = 100    # objects in the data
 SKIP = {"window_managers", "screens", "workspaces"}
 
 def ids():
@@ -1528,27 +1586,150 @@ def ids():
                 out[i.as_pointer()] = i
     return out
 
-def geometry(objs, evaluated):
-    """Mesh objects, triangles and materials used by faces."""
+def geometry(objs, evaluated, fbx=False):
+    """Mesh objects, triangles and materials used by faces. For FBX, objs
+    holds an object once per record, and those of other types count as the
+    meshes the exporter converts them to."""
     dg = bpy.context.evaluated_depsgraph_get() if evaluated else None
     count = tris = 0
     mats = set()
+    seen = {}
     for o in objs:
-        if o.type != "MESH":
+        if o.type != "MESH" and not fbx:
             continue
-        src = o.evaluated_get(dg) if dg else o
-        me = src.to_mesh() if dg else o.data
+        if o not in seen:
+            seen[o] = measured(o, dg, fbx)
         count += 1
-        tris += len(me.loops) - 2 * len(me.polygons)
-        idx = [0] * len(me.polygons)
-        me.polygons.foreach_get("material_index", idx)
-        slots = src.material_slots
-        for i in set(idx):
-            if i < len(slots) and slots[i].material is not None:
-                mats.add(slots[i].material.name)
-        if dg:
-            src.to_mesh_clear()
+        tris += seen[o][0]
+        mats |= seen[o][1]
     return count, tris, len(mats)
+
+def measured(o, dg, fbx):
+    """(triangles, materials) of one object's mesh. FBX tells materials apart
+    by datablock, since a linked and a local one can share a name."""
+    src = o.evaluated_get(dg) if dg else o
+    if fbx and dg and (o.type != "MESH" or not o.visible_get()):
+        # As the exporter evaluates it: what the view layer does not show can
+        # have an evaluated copy whose modifiers have not run yet.
+        me = src.to_mesh(preserve_all_data_layers=True, depsgraph=dg)
+    elif dg or o.type != "MESH":
+        me = src.to_mesh()
+    else:
+        me = o.data
+    if me is None:
+        return 0, set()
+    tris = len(me.loops) - 2 * len(me.polygons)
+    idx = [0] * len(me.polygons)
+    me.polygons.foreach_get("material_index", idx)
+    slots = src.material_slots
+    mats = {slots[i].material for i in set(idx) if i < len(slots) and slots[i].material is not None}
+    mats = {m.original if fbx else m.name for m in mats}
+    if dg or o.type != "MESH":
+        src.to_mesh_clear()
+    return tris, mats
+
+def fbx_geometry(kw, targets, evaluated):
+    """What the FBX file should hold, by the exporter's own choice."""
+    from io_scene_fbx.fbx_utils import BLENDER_OBJECT_TYPES_MESHLIKE
+    kw = json.loads(kw)
+    objs = exported(kw, targets)
+    types = taken(kw)
+    records = objs + [o for o, _ in instanced(objs, types)]
+    meshlike = types & BLENDER_OBJECT_TYPES_MESHLIKE
+    return geometry([o for o in records if o.type in meshlike], evaluated, True)
+
+def gltf_taken(kw, targets):
+    """The scene objects the glTF exporter takes, by the filters of its
+    tree (io_scene_gltf2, filter_tag)."""
+    context = bpy.context
+    members = None
+    if kw.get("collection"):
+        coll = bpy.data.collections.get((kw["collection"], None))
+        members = set(coll.all_objects) if coll else set()
+    elif kw.get("use_active_collection"):
+        coll = context.collection
+        nested = kw.get("use_active_collection_with_nested", True)
+        members = set(coll.all_objects if nested else coll.objects)
+    left_out = bpy.data.collections.get("glTF_not_exported")
+
+    def takes(o):
+        if members is not None and o not in members:
+            return False
+        if left_out and o.name in left_out.objects:
+            return False
+        if kw.get("use_selection") and not (o in targets if targets else o.select_get()):
+            return False
+        if kw.get("use_visible") and (
+            not o.visible_get() or o.hide_viewport or all(c.hide_viewport for c in o.users_collection)
+        ):
+            return False
+        if kw.get("use_renderable") and (
+            o.hide_render or all(c.hide_render for c in o.users_collection)
+        ):
+            return False
+        return True
+
+    return sorted((o for o in context.scene.objects if takes(o)), key=lambda o: o.name)
+
+def modifiers_lost(fmt, kw, targets):
+    """[the line for the reply, the findings], or [None, None], as JSON: the
+    objects the FBX or glTF exporter writes without their modifiers, since
+    the view layer does not evaluate them and it gets their own data."""
+    kw = json.loads(kw)
+    if fmt == "fbx":
+        types = taken(kw)
+        objs = [o for o in exported(kw, targets) if o.type in types]
+        # Left to the armature that is written with the mesh.
+        no_armature = "ARMATURE" in types
+    else:
+        objs = gltf_taken(kw, targets)
+        no_armature = kw.get("export_skins", True)
+    dg = bpy.context.evaluated_depsgraph_get()
+    lost = []
+    for o in objs:
+        if o.type not in {"MESH", "CURVE", "SURFACE", "FONT"} or o.evaluated_get(dg).is_evaluated:
+            continue
+        # Both exporters evaluate for the viewport.
+        mods = [m for m in o.modifiers if m.show_viewport]
+        if fmt == "fbx" and o.type == "MESH" and kw.get("use_subsurf"):
+            # The last subdivision is written as a setting, never applied.
+            smooth = [
+                m for m in o.modifiers
+                if (m.show_render or m.show_viewport) and m.type == "SUBSURF" and m.subdivision_type == "CATMULL_CLARK"
+            ]
+            mods = [m for m in mods if m not in smooth[-1:]]
+        names = [
+            m.name for m in mods
+            if not (
+                m.type == "COLLISION"
+                or m.type == "SUBSURF" and m.levels == 0
+                or m.type == "ARMATURE" and (not m.object or no_armature and o.type == "MESH")
+                # These leave a mesh as it is. width also holds the percent.
+                or m.type == "BEVEL" and m.width == 0
+                or m.type == "DECIMATE" and m.decimate_type == "COLLAPSE" and m.ratio == 1
+                or m.type == "BOOLEAN" and (
+                    m.object is None if m.operand_type == "OBJECT"
+                    # The exact solver merges a mesh even with no operand.
+                    else m.collection is None and m.solver != "EXACT"
+                )
+                or m.type == "NODES" and m.node_group is None
+                or m.type == "ARRAY" and m.fit_type == "FIXED_COUNT" and m.count == 1
+                and m.start_cap is None and m.end_cap is None
+            )
+        ]
+        if names:
+            lost.append({"object": label(o), "modifiers": names})
+    if not lost:
+        return json.dumps([None, None])
+    shown = ", ".join(r["object"] for r in lost[:SHOWN])
+    if len(lost) > SHOWN:
+        shown += f"; {len(lost) - SHOWN} more"
+    line = (
+        f"Modifiers not applied: {shown}. Blender does not evaluate an object that is switched off, "
+        "so the file holds these meshes without their modifiers. Switch them on (enable their "
+        "collection in the view layer and clear Disable in Viewports) and export again."
+    )
+    return json.dumps([line, {"count": len(lost), "objects": lost[:LISTED]}])
 
 def begin(name):
     vl = bpy.context.view_layer
@@ -1645,6 +1826,7 @@ fn geometry_json(v: &Obj<'_>) -> PyResult<Value> {
 /// Compares the shape keys and bones an FBX export should hold with the
 /// records of the written file. Re-imported datablocks cannot be paired by
 /// name: Blender renames those the scene already has, and cuts long names.
+/// Run after FBX_CHOICE.
 const RIG: &CStr = cr#"
 import json
 from collections import Counter
@@ -1661,45 +1843,10 @@ def written(o):
     """The name the exporter writes for an object."""
     return f"{o.name}_L_{o.library.name}" if o.library else o.name
 
-def label(o):
-    return f"{o.name} ({o.library.name})" if o.library else o.name
-
 def shapes(o):
     """The names of a mesh's shape keys, without the reference key."""
     k = o.data.shape_keys
     return [b.name for b in k.key_blocks if b != k.reference_key] if k else []
-
-def exported(kw, targets):
-    """The objects the FBX exporter takes, by its filters in its order: a
-    collection's objects, in the view layer or not, else the context's."""
-    context = bpy.context
-    coll = None
-    if kw.get("use_active_collection"):
-        coll = context.view_layer.active_layer_collection.collection
-    elif kw.get("collection"):
-        coll = bpy.data.collections.get((kw["collection"], None))
-    if coll:
-        objs = coll.all_objects
-        if kw.get("use_selection"):
-            # The bridge selected the named objects for the export only.
-            objs = [o for o in objs if (o in targets if targets else o.select_get())]
-    elif kw.get("use_selection"):
-        objs = targets or context.selected_objects
-    else:
-        objs = context.view_layer.objects
-    if kw.get("use_visible"):
-        objs = [o for o in objs if o.visible_get()]
-    return sorted(objs, key=lambda o: o.name)
-
-def taken(kw):
-    """The object types the exporter takes: its default only when the option
-    is absent, so an empty list takes nothing."""
-    from io_scene_fbx.fbx_utils import BLENDER_OTHER_OBJECT_TYPES
-    types = kw.get("object_types")
-    types = set(("EMPTY", "CAMERA", "LIGHT", "ARMATURE", "MESH", "OTHER") if types is None else types)
-    if "OTHER" in types:
-        types |= BLENDER_OTHER_OBJECT_TYPES
-    return types
 
 def expect(objs, kw):
     """(mesh, shape names), (armature, (bone, parent)) and what cannot be
@@ -1725,18 +1872,10 @@ def expect(objs, kw):
             armatures.append((o, [
                 (b.name, b.parent.name if b.parent else None) for b in o.data.bones if b.name in kept
             ]))
-    instancers = {o for o in objs if o.type in types and o.is_instancer}
-    if instancers:
-        direct = set(objs)
-        for i in bpy.context.evaluated_depsgraph_get().object_instances:
-            if not (i.is_instance and i.parent and i.parent.original in instancers):
-                continue
-            o = i.instance_object.original
-            # The exporter never writes instances of armatures.
-            if o in direct or o.type not in types:
-                continue
-            if o.type == "MESH" and shapes(o):
-                unsure.setdefault(label(o), f"instanced by '{i.parent.name}', and instances are not compared")
+    direct = set(objs)
+    for o, instancer in instanced(objs, types):
+        if o not in direct and o.type == "MESH" and shapes(o):
+            unsure.setdefault(label(o), f"instanced by '{instancer}', and instances are not compared")
     return meshes, armatures, list(unsure.items())
 
 def read(path):
@@ -1914,6 +2053,7 @@ fn check_rig(
 ) -> (Option<String>, Option<Value>) {
     let checked = (|| -> PyResult<(Option<String>, Option<Value>)> {
         let helpers = PyDict::new(py);
+        py.run(FBX_CHOICE, Some(&helpers), None)?;
         py.run(RIG, Some(&helpers), None)?;
         let report: String = helpers
             .as_any()
@@ -2231,30 +2371,69 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
         .iter()
         .filter_map(|k| a.options.get(*k).or_else(|| base.get(*k)))
         .all(|v| v.as_bool() != Some(false));
+    // The options as the exporter gets them: the caller's win.
+    let given = || {
+        let mut kw = base.clone();
+        kw.extend(a.options.clone());
+        kw
+    };
     let verify = if a.verify_reimport {
         let helpers = PyDict::new(py);
+        py.run(FBX_CHOICE, Some(&helpers), None)?;
         py.run(VERIFY, Some(&helpers), None)?;
-        let exported: Vec<Obj<'_>> = if !targets.is_empty() {
-            targets.clone()
-        } else if a.selected {
-            all.iter()
-                .filter(|o| {
-                    o.call_method0("select_get")
-                        .and_then(|s| s.is_truthy())
-                        .unwrap_or(false)
-                })
-                .cloned()
-                .collect()
-        } else {
-            all.clone()
+        let helper = |name: &str| -> Result<Obj<'_>, OpErr> {
+            helpers
+                .get_item(name)?
+                .ok_or_else(|| invalid("the verify helper is missing"))
         };
+        let failed = |e: PyErr| invalid(format!("verify_reimport failed: {}", describe(py, &e)));
         update(py);
-        let expected = helpers
-            .get_item("geometry")?
-            .ok_or_else(|| invalid("the verify helper is missing"))?
-            .call1((exported, applied))
-            .map_err(|e| invalid(format!("verify_reimport failed: {}", describe(py, &e))))?;
-        Some((helpers, geometry_json(&expected)?))
+        let expected = if ext == "fbx" {
+            let geometry = helper("fbx_geometry")?;
+            // In the exporter's context, which its object filters read.
+            let ov = ctx::enter(py)?;
+            let counted =
+                geometry.call1((Value::Object(given()).to_string(), targets.clone(), applied));
+            ov.exit();
+            counted.map_err(failed)?
+        } else {
+            let exported: Vec<Obj<'_>> = if !targets.is_empty() {
+                targets.clone()
+            } else if a.selected {
+                all.iter()
+                    .filter(|o| {
+                        o.call_method0("select_get")
+                            .and_then(|s| s.is_truthy())
+                            .unwrap_or(false)
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                all.clone()
+            };
+            helper("geometry")?
+                .call1((exported, applied))
+                .map_err(failed)?
+        };
+        // FBX and glTF write an object the view layer does not evaluate from
+        // its own data. The other exporters evaluate it or leave it out.
+        let lost: (Option<String>, Option<Value>) =
+            if applied && matches!(ext.as_str(), "fbx" | "glb" | "gltf") {
+                let check = helper("modifiers_lost")?;
+                let ov = ctx::enter(py)?;
+                let found = check.call1((
+                    ext.as_str(),
+                    Value::Object(given()).to_string(),
+                    targets.clone(),
+                ));
+                ov.exit();
+                let report: String = found.map_err(failed)?.extract()?;
+                serde_json::from_str(&report)
+                    .map_err(|e| invalid(format!("verify_reimport failed: {e}")))?
+            } else {
+                (None, None)
+            };
+        Some((helpers, geometry_json(&expected)?, lost))
     } else {
         None
     };
@@ -2317,20 +2496,17 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
     if ext.starts_with("usd") {
         report_usd_colors(py, a, comparable, &mut text, &mut data);
     }
-    if let Some((helpers, mut expected)) = verify {
+    if let Some((helpers, mut expected, (lost_line, lost))) = verify {
         // STL and PLY files hold one merged mesh, without materials.
         let merged = matches!(ext.as_str(), "stl" | "ply");
         let no_materials = merged || ext == "abc";
         if merged && expected["objects"].as_u64().unwrap_or(0) > 1 {
             expected["objects"] = json!(1);
         }
-        // The options as the exporter got them: the caller's win.
         let (rig_line, rig) = if ext == "fbx" {
-            let mut kw = base.clone();
-            kw.extend(a.options.clone());
             // In the exporter's context, which its object filters read.
             let ov = ctx::enter(py)?;
-            let found = check_rig(py, &a.path, kw, &targets);
+            let found = check_rig(py, &a.path, given(), &targets);
             ov.exit();
             found
         } else {
@@ -2362,18 +2538,23 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
             "\nRe-import check: {} (expected {}): {}. {}",
             show(&imported),
             show(&expected),
-            if geometry { "match" } else { "MISMATCH" },
+            if geometry && lost.is_none() {
+                "match"
+            } else {
+                "MISMATCH"
+            },
             if left == 0 {
                 "The scratch import was removed; the scene is unchanged.".to_string()
             } else {
                 format!("{left} datablock(s) from the scratch import could not be removed.")
             }
         ));
-        if let Some(line) = rig_line {
+        for line in lost_line.into_iter().chain(rig_line) {
             text.push('\n');
             text.push_str(&line);
         }
-        let parity = geometry && rig.as_ref().is_none_or(|r| r["status"] == "match");
+        let parity =
+            geometry && lost.is_none() && rig.as_ref().is_none_or(|r| r["status"] == "match");
         data["verify"] = json!({
             "expected": expected,
             "imported": imported,
@@ -2381,6 +2562,9 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
             "parity": parity,
             "leftovers": left,
         });
+        if let Some(lost) = lost {
+            data["verify"]["lost_modifiers"] = lost;
+        }
         if let Some(rig) = rig {
             data["verify"]["rig"] = rig;
         }

@@ -884,6 +884,8 @@ pub struct ExportArgs {
     /// objects, triangles and materials with what was exported, then remove
     /// everything it brought in. The scene is left as it was. FBX also
     /// checks shape key and bone names in the file, not animation clips.
+    /// FBX and glTF fail it when a switched-off object is written without
+    /// its modifiers.
     #[serde(default)]
     pub verify_reimport: bool,
     /// Extra keyword arguments for the export operator, overriding the preset
@@ -1049,7 +1051,9 @@ pub struct FileArgs {
     /// For export: import the written file into a scratch collection, compare
     /// its mesh objects, triangles and materials with what was exported, then
     /// remove everything it brought in. The scene is left as it was. FBX also
-    /// checks shape key and bone names in the file, not animation clips.
+    /// checks shape key and bone names in the file, not animation clips. FBX
+    /// and glTF fail it when a switched-off object is written without its
+    /// modifiers.
     #[serde(default)]
     pub verify_reimport: bool,
     /// For import of a .blend: link datablocks instead of appending copies.

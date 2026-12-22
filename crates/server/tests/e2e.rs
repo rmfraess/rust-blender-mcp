@@ -18137,3 +18137,548 @@ fn fbx_verify_passes_ordinary_hierarchies() {
     std::fs::remove_dir_all(&dir).unwrap();
     mcp.ok("session", json!({"action": "close"}));
 }
+
+/// A session of rig_session with cubes and collections that can be switched
+/// off: cube() is 12 triangles, mirrored it is 24.
+fn choice_session(tag: &str) -> (Mcp, std::path::PathBuf) {
+    let (mut mcp, dir) = rig_session(tag);
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+import builtins, bmesh
+def clear():
+    wipe()
+    for coll in (D.collections, D.curves, D.metaballs, D.materials, D.node_groups):
+        D.batch_remove(list(coll))
+def coll(name='Out'):
+    c = D.collections.new(name)
+    C.scene.collection.children.link(c)
+    return c
+def layer(name='Out'):
+    return C.view_layer.layer_collection.children[name]
+def off(name='Out'):
+    layer(name).exclude = True
+def cube(name, c=None, mirror=False):
+    me = D.meshes.new(name)
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1)
+    if mirror:
+        bmesh.ops.translate(bm, verts=bm.verts, vec=(1, 0, 0))
+    bm.to_mesh(me)
+    bm.free()
+    o = D.objects.new(name, me)
+    (c or C.scene.collection).objects.link(o)
+    if mirror:
+        o.modifiers.new('Mirror', 'MIRROR')
+    return o
+def curve(name, c=None):
+    cu = D.curves.new(name, 'CURVE')
+    cu.dimensions, cu.bevel_depth, cu.bevel_resolution = '3D', 0.1, 0
+    line = cu.splines.new('POLY')
+    line.points.add(1)
+    line.points[1].co = (1, 0, 0, 1)
+    o = D.objects.new(name, cu)
+    (c or C.scene.collection).objects.link(o)
+    return o
+for f in (clear, coll, layer, off, cube, curve):
+    setattr(builtins, f.__name__, f)
+"#}),
+    );
+    (mcp, dir)
+}
+
+/// What a verified export has to leave as it was, the switches included.
+fn switches(mcp: &mut Mcp) -> String {
+    mcp.ok(
+        "exec",
+        json!({"code": "sc, vl = C.scene, C.view_layer\nprint(sorted((c, len(getattr(D, c))) for c in ('objects', 'meshes', 'curves', 'armatures', 'collections', 'materials', 'actions')), [(c.name, c.exclude, c.hide_viewport, c.collection.hide_viewport, c.collection.hide_render) for c in vl.layer_collection.children], sorted((o.name, o.hide_viewport, o.hide_render, o.name in vl.objects and o.hide_get(), [(m.name, m.show_viewport, m.show_render) for m in o.modifiers]) for o in D.objects), sorted(o.name for o in vl.objects if o.select_get()), vl.objects.active and vl.objects.active.name, vl.active_layer_collection.name, sc.frame_current)", "read_only": true}),
+    )
+    .text
+}
+
+/// A verified export after the setup, which has to leave the scene alone.
+/// Without a format in extra's "path" the unreal preset writes FBX.
+fn switched(mcp: &mut Mcp, dir: &std::path::Path, ext: &str, setup: &str, extra: Value) -> Outcome {
+    mcp.ok("exec", json!({"code": format!("clear()\n{setup}")}));
+    let before = switches(mcp);
+    let mut args =
+        json!({"action": "export", "path": dir.join(format!("x.{ext}")), "verify_reimport": true});
+    if ext == "fbx" {
+        args["preset"] = json!("unreal");
+    }
+    for (k, v) in extra.as_object().unwrap() {
+        args[k] = v.clone();
+    }
+    let out = mcp.ok("file", args);
+    assert_eq!(switches(mcp), before, "{}", out.text);
+    assert_eq!(out.data["verify"]["leftovers"], 0, "{}", out.text);
+    out
+}
+
+/// A verified export whose written meshes, triangles and materials are the
+/// expected ones, with nothing reported.
+fn holds(out: &Outcome, objects: u64, triangles: u64, materials: u64) {
+    let verify = &out.data["verify"];
+    let counts = json!({"objects": objects, "triangles": triangles, "materials": materials});
+    assert_eq!(verify["expected"], counts, "{}", out.text);
+    assert_eq!(verify["imported"], counts, "{}", out.text);
+    assert_eq!(verify["parity"], true, "{}", out.text);
+    assert!(verify.get("lost_modifiers").is_none(), "{}", out.data);
+    assert!(!out.text.contains("Modifiers not applied"), "{}", out.text);
+    assert!(out.text.contains("): match. "), "{}", out.text);
+}
+
+/// A verified export that names the modifiers the file lacks. The counts
+/// match, both being the object's own data, and the check does not pass.
+fn lost(out: &Outcome, objects: Value) {
+    let verify = &out.data["verify"];
+    assert_eq!(verify["parity"], false, "{}", out.text);
+    assert_eq!(
+        verify["lost_modifiers"],
+        json!({"count": objects.as_array().unwrap().len(), "objects": objects}),
+        "{}",
+        out.text
+    );
+    assert!(out.text.contains("): MISMATCH. "), "{}", out.text);
+    let names: Vec<&str> = objects
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["object"].as_str().unwrap())
+        .collect();
+    let line = format!(
+        "\nModifiers not applied: {}. Blender does not evaluate an object that is switched off, \
+         so the file holds these meshes without their modifiers. Switch them on (enable their \
+         collection in the view layer and clear Disable in Viewports) and export again.",
+        names.join(", ")
+    );
+    assert!(out.text.contains(&line), "{}", out.text);
+}
+
+/// On an excluded cube: no alarm for a modifier that leaves the mesh as it
+/// is, and one for the same modifier once it changes it.
+fn inert_modifiers(mcp: &mut Mcp, dir: &std::path::Path, ext: &str) {
+    let chosen = json!({"options": {"collection": "Out"}});
+    let cube = "c = coll()\no = cube('Half', c)\noff()";
+    for inert in [
+        "o.modifiers.new('X', 'BEVEL').width = 0",
+        "o.modifiers.new('X', 'DECIMATE')",
+        "o.modifiers.new('X', 'BOOLEAN')",
+        "m = o.modifiers.new('X', 'BOOLEAN')\nm.solver, m.operand_type = 'FLOAT', 'COLLECTION'",
+        "o.modifiers.new('X', 'NODES')",
+        "o.modifiers.new('X', 'ARRAY').count = 1",
+    ] {
+        let out = switched(mcp, dir, ext, &format!("{cube}\n{inert}"), chosen.clone());
+        holds(&out, 1, 12, 0);
+    }
+    for active in [
+        "o.modifiers.new('X', 'BEVEL').width = 0.1",
+        "o.modifiers.new('X', 'DECIMATE').ratio = 0.5",
+        "o.modifiers.new('X', 'BOOLEAN').object = cube('Cutter')",
+        // The exact solver merges a mesh even against an empty operand.
+        "m = o.modifiers.new('X', 'BOOLEAN')\nm.solver, m.operand_type = 'EXACT', 'COLLECTION'",
+        "g = D.node_groups.new('G', 'GeometryNodeTree')\nfor way in ('INPUT', 'OUTPUT'):\n    g.interface.new_socket('Geometry', in_out=way, socket_type='NodeSocketGeometry')\ni, s, q = [g.nodes.new(n) for n in ('NodeGroupInput', 'GeometryNodeSubdivideMesh', 'NodeGroupOutput')]\ng.links.new(i.outputs[0], s.inputs[0])\ng.links.new(s.outputs[0], q.inputs[0])\no.modifiers.new('X', 'NODES').node_group = g",
+        "o.modifiers.new('X', 'ARRAY').count = 2",
+        "m = o.modifiers.new('X', 'ARRAY')\nm.count, m.end_cap = 1, cube('Cap')",
+    ] {
+        let out = switched(mcp, dir, ext, &format!("{cube}\n{active}"), chosen.clone());
+        lost(&out, json!([{"object": "Half", "modifiers": ["X"]}]));
+    }
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn fbx_verify_names_modifiers_a_switched_off_object_loses() {
+    let (mut mcp, dir) = choice_session("lostmods");
+    let mirrored = "c = coll()\ncube('Half', c, mirror=True)";
+    let chosen = json!({"options": {"collection": "Out"}});
+    let half = json!([{"object": "Half", "modifiers": ["Mirror"]}]);
+    let excluded = format!("{mirrored}\noff()");
+
+    let out = switched(&mut mcp, &dir, "fbx", &excluded, chosen.clone());
+    lost(&out, half.clone());
+    assert_eq!(
+        out.data["verify"]["imported"]["triangles"], 12,
+        "{}",
+        out.text
+    );
+    let out = switched(&mut mcp, &dir, "fbx", mirrored, chosen.clone());
+    holds(&out, 1, 24, 0);
+    // The scene collection, when active, takes excluded objects too.
+    let out = switched(
+        &mut mcp,
+        &dir,
+        "fbx",
+        &excluded,
+        json!({"options": {"use_active_collection": true}}),
+    );
+    lost(&out, half.clone());
+    // Disabled in viewports: in the view layer, and not evaluated either.
+    for hidden in [
+        "c.hide_viewport = True",
+        "D.objects['Half'].hide_viewport = True",
+    ] {
+        let out = switched(
+            &mut mcp,
+            &dir,
+            "fbx",
+            &format!("{mirrored}\n{hidden}"),
+            json!({}),
+        );
+        lost(&out, half.clone());
+    }
+    // Hidden with the eye, Blender still evaluates it.
+    for hidden in [
+        "D.objects['Half'].hide_set(True)",
+        "layer().hide_viewport = True",
+    ] {
+        let out = switched(
+            &mut mcp,
+            &dir,
+            "fbx",
+            &format!("{mirrored}\n{hidden}"),
+            json!({}),
+        );
+        holds(&out, 1, 24, 0);
+    }
+
+    // Nothing is lost where no modifier would have changed the mesh.
+    for none in [
+        "D.objects['Half'].modifiers.clear()",
+        "D.objects['Half'].modifiers['Mirror'].show_viewport = False",
+        "D.objects['Half'].modifiers.clear()\nD.objects['Half'].modifiers.new('S', 'SUBSURF').levels = 0",
+        "D.objects['Half'].modifiers.clear()\nD.objects['Half'].modifiers.new('C', 'COLLISION')",
+    ] {
+        let out = switched(
+            &mut mcp,
+            &dir,
+            "fbx",
+            &format!("{excluded}\n{none}"),
+            chosen.clone(),
+        );
+        holds(&out, 1, 12, 0);
+    }
+    let out = switched(
+        &mut mcp,
+        &dir,
+        "fbx",
+        &excluded,
+        json!({"options": {"collection": "Out", "use_mesh_modifiers": false}}),
+    );
+    holds(&out, 1, 12, 0);
+    // The exporter leaves Armature modifiers to the armature it writes.
+    let skinned = "c = coll()\na = rig()\nb = body('Body', (), a)\nfor o in (a, b):\n    c.objects.link(o)\n    C.scene.collection.objects.unlink(o)\noff()";
+    let out = switched(&mut mcp, &dir, "fbx", skinned, chosen.clone());
+    holds(&out, 1, 2, 0);
+    // Without the armature it applies them like any other.
+    let out = switched(
+        &mut mcp,
+        &dir,
+        "fbx",
+        skinned,
+        json!({"options": {"collection": "Out", "object_types": ["MESH"]}}),
+    );
+    lost(&out, json!([{"object": "Body", "modifiers": ["Arm"]}]));
+    // With use_subsurf the exporter writes the last subdivision as a
+    // setting and applies it to no mesh.
+    let smooth = format!(
+        "{excluded}\nD.objects['Half'].modifiers.clear()\nD.objects['Half'].modifiers.new('S', 'SUBSURF')"
+    );
+    let out = switched(
+        &mut mcp,
+        &dir,
+        "fbx",
+        &smooth,
+        json!({"options": {"collection": "Out", "use_subsurf": true}}),
+    );
+    holds(&out, 1, 12, 0);
+
+    inert_modifiers(&mut mcp, &dir, "fbx");
+
+    // A curve is written as a mesh, and loses its modifiers the same way.
+    let out = switched(
+        &mut mcp,
+        &dir,
+        "fbx",
+        "c = coll()\ncurve('Pipe', c).modifiers.new('Row', 'ARRAY').count = 3\noff()",
+        json!({"preset": null, "options": {"collection": "Out"}}),
+    );
+    lost(&out, json!([{"object": "Pipe", "modifiers": ["Row"]}]));
+
+    // A long list is cut and counted.
+    let out = switched(
+        &mut mcp,
+        &dir,
+        "fbx",
+        "c = coll()\nfor i in range(105):\n    cube(f'm{i:03}', c, mirror=True)\noff()",
+        chosen,
+    );
+    let found = &out.data["verify"]["lost_modifiers"];
+    assert_eq!(found["count"], 105, "{}", out.text);
+    assert_eq!(found["objects"].as_array().unwrap().len(), 100);
+    assert!(
+        out.text.contains("\nModifiers not applied: m000, m001, m002, m003, m004, m005, m006, m007; 97 more. Blender"),
+        "{}",
+        out.text
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn gltf_verify_names_modifiers_a_switched_off_object_loses() {
+    let (mut mcp, dir) = choice_session("lostgltf");
+    let mirrored = "c = coll()\ncube('Half', c, mirror=True)";
+    let excluded = format!("{mirrored}\noff()");
+    let half = json!([{"object": "Half", "modifiers": ["Mirror"]}]);
+    // glTF writes excluded objects in a whole-scene export too.
+    for extra in [
+        json!({}),
+        json!({"options": {"collection": "Out"}}),
+        json!({"options": {"use_renderable": true}}),
+    ] {
+        let out = switched(&mut mcp, &dir, "glb", &excluded, extra);
+        lost(&out, half.clone());
+    }
+    let out = switched(&mut mcp, &dir, "gltf", &excluded, json!({}));
+    lost(&out, half.clone());
+    let unseen = format!("{mirrored}\nc.hide_viewport = True");
+    let out = switched(&mut mcp, &dir, "glb", &unseen, json!({}));
+    lost(&out, half.clone());
+    let out = switched(&mut mcp, &dir, "glb", mirrored, json!({}));
+    holds(&out, 1, 24, 0);
+    let out = switched(
+        &mut mcp,
+        &dir,
+        "glb",
+        &excluded,
+        json!({"options": {"export_apply": false}}),
+    );
+    holds(&out, 1, 12, 0);
+
+    // An object the export leaves out loses nothing.
+    let beside = format!("{excluded}\ncube('Else', coll('In'), mirror=True)");
+    for extra in [
+        json!({"options": {"collection": "In"}}),
+        json!({"objects": ["Else"]}),
+        json!({"options": {"use_visible": true}}),
+    ] {
+        let out = switched(&mut mcp, &dir, "glb", &beside, extra);
+        assert!(
+            out.data["verify"].get("lost_modifiers").is_none(),
+            "{}",
+            out.text
+        );
+    }
+    // Skins are written apart; without them the Armature has to be applied.
+    // (The glTF importer adds a mesh as the bones' shape, which the counts
+    // do not allow for.)
+    let skinned = "c = coll()\na = rig()\nb = body('Body', (), a)\nfor o in (a, b):\n    c.objects.link(o)\n    C.scene.collection.objects.unlink(o)\noff()";
+    let out = switched(&mut mcp, &dir, "glb", skinned, json!({}));
+    assert!(
+        out.data["verify"].get("lost_modifiers").is_none(),
+        "{}",
+        out.text
+    );
+    let out = switched(
+        &mut mcp,
+        &dir,
+        "glb",
+        skinned,
+        json!({"options": {"export_skins": false}}),
+    );
+    lost(&out, json!([{"object": "Body", "modifiers": ["Arm"]}]));
+    inert_modifiers(&mut mcp, &dir, "glb");
+    std::fs::remove_dir_all(&dir).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn fbx_verify_expects_what_a_partial_export_holds() {
+    let (mut mcp, dir) = choice_session("partial");
+    // Half is in Out, Else (12 triangles) is not.
+    let beside = "c = coll()\ncube('Half', c, mirror=True)\ncube('Else')";
+    let active = format!("{beside}\nC.view_layer.active_layer_collection = layer()");
+    let out = switched(
+        &mut mcp,
+        &dir,
+        "fbx",
+        beside,
+        json!({"options": {"collection": "Out"}}),
+    );
+    holds(&out, 1, 24, 0);
+    let out = switched(
+        &mut mcp,
+        &dir,
+        "fbx",
+        &active,
+        json!({"options": {"use_active_collection": true}}),
+    );
+    holds(&out, 1, 24, 0);
+    let hidden = format!("{beside}\nD.objects['Else'].hide_set(True)");
+    let out = switched(
+        &mut mcp,
+        &dir,
+        "fbx",
+        &hidden,
+        json!({"options": {"use_visible": true}}),
+    );
+    holds(&out, 1, 24, 0);
+    let out = switched(
+        &mut mcp,
+        &dir,
+        "fbx",
+        beside,
+        json!({"options": {"object_types": ["EMPTY"]}}),
+    );
+    holds(&out, 0, 0, 0);
+    let both = format!(
+        "{beside}\nC.view_layer.update()\nfor o in C.view_layer.objects:\n    o.select_set(True)"
+    );
+    let out = switched(
+        &mut mcp,
+        &dir,
+        "fbx",
+        &both,
+        json!({"selected": true, "options": {"collection": "Out"}}),
+    );
+    holds(&out, 1, 24, 0);
+    let out = switched(
+        &mut mcp,
+        &dir,
+        "fbx",
+        beside,
+        json!({"objects": ["Half", "Else"], "options": {"collection": "Out"}}),
+    );
+    holds(&out, 1, 24, 0);
+    let out = switched(
+        &mut mcp,
+        &dir,
+        "fbx",
+        &format!("{beside}\noff()"),
+        json!({}),
+    );
+    holds(&out, 1, 12, 0);
+    // Excluded, but evaluated for the sake of a constraint that reads it.
+    let read = format!(
+        "{beside}\ne = D.objects.new('Reader', None)\nC.scene.collection.objects.link(e)\ne.constraints.new('COPY_LOCATION').target = D.objects['Half']\noff()"
+    );
+    let out = switched(
+        &mut mcp,
+        &dir,
+        "fbx",
+        &read,
+        json!({"options": {"collection": "Out"}}),
+    );
+    holds(&out, 1, 24, 0);
+
+    // A linked and a local material of one name are two materials.
+    let lib = dir.join("lib.blend");
+    let namesakes = format!(
+        "m = D.materials.new('M')\nD.libraries.write({lib:?}, {{m}}, fake_user=True)\nD.materials.remove(m)\nwith D.libraries.load({lib:?}, link=True) as (have, want):\n    want.materials = ['M']\ncube('A').data.materials.append(want.materials[0])\ncube('B').data.materials.append(D.materials.new('M'))"
+    );
+    let out = switched(&mut mcp, &dir, "fbx", &namesakes, json!({}));
+    holds(&out, 2, 24, 2);
+
+    // A file that lacks a mesh the exporter was given is still caught.
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+import builtins
+from io_scene_fbx import encode_bin
+builtins.real = real = encode_bin.write
+def write(path, root, version):
+    part = {e.id: e for e in root.elems}
+    half = [e.props[0] for e in part[b'Objects'].elems if e.id == b'Model' and e.props[1][4:].startswith(b'Half')]
+    links = part[b'Connections'].elems
+    links[:] = [e for e in links if e.props[1] not in half]
+    real(path, root, version)
+encode_bin.write = write
+"#}),
+    );
+    let out = switched(&mut mcp, &dir, "fbx", beside, json!({}));
+    let verify = &out.data["verify"];
+    assert_eq!(verify["expected"]["triangles"], 36, "{}", out.text);
+    assert_eq!(verify["imported"]["triangles"], 12, "{}", out.text);
+    assert_eq!(verify["parity"], false, "{}", out.text);
+    assert!(out.text.contains("): MISMATCH. "), "{}", out.text);
+    mcp.ok("exec", json!({"code": "from io_scene_fbx import encode_bin\nimport builtins\nencode_bin.write = real"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn fbx_verify_expects_what_the_exporter_converts_and_instances() {
+    let (mut mcp, dir) = choice_session("converted");
+    // The exporter's own object types include curves, surfaces, texts and
+    // metaballs, all written as meshes. The second metaball of a family is
+    // written as an empty mesh.
+    let converted = json!({"preset": null});
+    for (setup, objects, triangles, materials) in [
+        (
+            "curve('Pipe').data.materials.append(D.materials.new('M'))",
+            2,
+            20,
+            1,
+        ),
+        ("curve('Wire').data.bevel_depth = 0", 2, 12, 0),
+        (
+            "t = D.curves.new('T', 'FONT')\nt.body = ''\nC.scene.collection.objects.link(D.objects.new('Text', t))",
+            2,
+            12,
+            0,
+        ),
+    ] {
+        let out = switched(
+            &mut mcp,
+            &dir,
+            "fbx",
+            &format!("cube('Box')\n{setup}"),
+            converted.clone(),
+        );
+        holds(&out, objects, triangles, materials);
+    }
+    for (setup, objects) in [
+        (
+            "t = D.curves.new('T', 'FONT')\nt.body = 'ab'\nC.scene.collection.objects.link(D.objects.new('Text', t))",
+            2,
+        ),
+        ("bpy.ops.surface.primitive_nurbs_surface_sphere_add()", 2),
+        (
+            "bpy.ops.object.metaball_add()\nbpy.ops.object.metaball_add(location=(5, 0, 0))",
+            3,
+        ),
+    ] {
+        let out = switched(
+            &mut mcp,
+            &dir,
+            "fbx",
+            &format!("cube('Box')\n{setup}"),
+            converted.clone(),
+        );
+        let verify = &out.data["verify"];
+        assert_eq!(verify["expected"]["objects"], objects, "{}", out.text);
+        assert!(
+            verify["imported"]["triangles"].as_u64().unwrap() > 12,
+            "{}",
+            out.text
+        );
+        assert_eq!(verify["expected"], verify["imported"], "{}", out.text);
+        assert_eq!(verify["parity"], true, "{}", out.text);
+    }
+    // Two empties instance a mirrored cube that is in no scene, and Geometry
+    // Nodes instance a mesh object on the two points of another.
+    let kit = "k = D.collections.new('Kit')\nb = cube('InKit', k, mirror=True)\nfor name in ('A', 'B'):\n    e = D.objects.new(name, None)\n    C.scene.collection.objects.link(e)\n    e.instance_type, e.instance_collection = 'COLLECTION', k";
+    let out = switched(&mut mcp, &dir, "fbx", kit, json!({}));
+    holds(&out, 2, 48, 0);
+    let nodes = "b = cube('Stamp')\ng = D.node_groups.new('Scatter', 'GeometryNodeTree')\ng.interface.new_socket('Geometry', in_out='INPUT', socket_type='NodeSocketGeometry')\ng.interface.new_socket('Geometry', in_out='OUTPUT', socket_type='NodeSocketGeometry')\nn = g.nodes\ninp, out, put, info = n.new('NodeGroupInput'), n.new('NodeGroupOutput'), n.new('GeometryNodeInstanceOnPoints'), n.new('GeometryNodeObjectInfo')\ninfo.inputs['Object'].default_value = b\ng.links.new(inp.outputs[0], put.inputs['Points'])\ng.links.new(info.outputs['Geometry'], put.inputs['Instance'])\ng.links.new(put.outputs[0], out.inputs[0])\nme = D.meshes.new('Spots')\nme.from_pydata([(3, 0, 0), (6, 0, 0)], [], [])\no = D.objects.new('Spots', me)\nC.scene.collection.objects.link(o)\no.modifiers.new('G', 'NODES').node_group = g";
+    let out = switched(&mut mcp, &dir, "fbx", nodes, json!({}));
+    let verify = &out.data["verify"];
+    assert_eq!(verify["expected"], verify["imported"], "{}", out.text);
+    assert_eq!(verify["parity"], true, "{}", out.text);
+    std::fs::remove_dir_all(&dir).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+}
