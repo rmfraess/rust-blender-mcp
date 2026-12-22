@@ -171,6 +171,1214 @@ pub(crate) fn call_op<'py>(
     Ok(())
 }
 
+/// Checks the LOD groups of an FBX file written for Unreal. A group is a node
+/// of type LodGroup, and its children are the levels, by position. Blender
+/// takes that type from the custom property fbx_type of an Empty, writes any
+/// other spelling as it is, and orders children by object name. So the file
+/// is read back rather than guessed at from the scene.
+mod lods {
+    use super::{ExportArgs, Px, bpy};
+    use pyo3::prelude::*;
+    use pyo3::types::PySlice;
+    use serde_json::{Map, Value, json};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::fs::File;
+    use std::io::{BufReader, Error, ErrorKind, Read, Result, Seek};
+
+    /// How much of a long list goes into the text and into the data.
+    const SHOWN: usize = 8;
+    const LISTED: usize = 100;
+    const WARNED: usize = 10;
+    /// Children listed over all groups together.
+    const ROWS: usize = 1000;
+    /// Bytes kept of a name and of a type. Blender's names are far shorter,
+    /// but fbx_type can be any text.
+    const NAME: u64 = 2048;
+    const KIND: u64 = 64;
+
+    /// A model of the file. Only the model's own type tells a mesh: the one of
+    /// its node attribute is whatever fbx_type says, also Mesh. own is the
+    /// name it has in Blender, as far as that is known.
+    #[derive(Debug, Default, Clone, PartialEq)]
+    struct Node {
+        name: String,
+        own: String,
+        model: String,
+        attribute: Option<String>,
+        parent: Option<usize>,
+        children: Vec<usize>,
+    }
+
+    impl Node {
+        fn kind(&self) -> &str {
+            self.attribute.as_deref().unwrap_or(&self.model)
+        }
+
+        fn is_mesh(&self) -> bool {
+            self.model == "Mesh"
+        }
+
+        fn is_instance(&self) -> bool {
+            self.name.contains(INSTANCE)
+        }
+    }
+
+    /// Walks the records of a binary FBX file, skipping what is not asked for.
+    struct Records<R> {
+        from: BufReader<R>,
+        pos: u64,
+        wide: bool,
+    }
+
+    struct Record {
+        name: Vec<u8>,
+        props_end: u64,
+        end: u64,
+    }
+
+    /// At most keep bytes of a text, in whole characters, then an ellipsis.
+    fn clip(text: &str, keep: u64) -> String {
+        let keep = keep as usize;
+        if text.len() <= keep {
+            return text.into();
+        }
+        let end = (0..=keep).rev().find(|i| text.is_char_boundary(*i));
+        format!("{}…", &text[..end.unwrap_or(0)])
+    }
+
+    fn broken(what: &str) -> Error {
+        Error::new(ErrorKind::InvalidData, what)
+    }
+
+    impl<R: Read + Seek> Records<R> {
+        fn bytes(&mut self, n: u64) -> Result<Vec<u8>> {
+            let mut buf = vec![0; n as usize];
+            self.from.read_exact(&mut buf)?;
+            self.pos += n;
+            Ok(buf)
+        }
+
+        fn uint(&mut self, n: u64) -> Result<u64> {
+            let mut buf = [0; 8];
+            let buf = &mut buf[..n as usize];
+            self.from.read_exact(buf)?;
+            self.pos += n;
+            Ok(buf.iter().rev().fold(0, |v, b| v << 8 | u64::from(*b)))
+        }
+
+        fn skip_to(&mut self, end: u64) -> Result<()> {
+            let by = end
+                .checked_sub(self.pos)
+                .ok_or_else(|| broken("an FBX record is longer than it says"))?;
+            self.from.seek_relative(by as i64)?;
+            self.pos = end;
+            Ok(())
+        }
+
+        /// The next record's header, None at the empty one that ends a list.
+        fn next(&mut self, limit: u64) -> Result<Option<Record>> {
+            if self.pos >= limit {
+                return Ok(None);
+            }
+            let size = if self.wide { 8 } else { 4 };
+            let (end, _count) = (self.uint(size)?, self.uint(size)?);
+            let (props, name) = (self.uint(size)?, self.uint(1)?);
+            let name = self.bytes(name)?;
+            if end == 0 {
+                return Ok(None);
+            }
+            let props_end = self.pos.saturating_add(props);
+            if props_end > end || end > limit {
+                return Err(broken("an FBX record does not fit its parent"));
+            }
+            Ok(Some(Record {
+                name,
+                props_end,
+                end,
+            }))
+        }
+
+        fn id(&mut self) -> Result<i64> {
+            match self.uint(1)? as u8 {
+                b'L' => Ok(self.uint(8)? as i64),
+                _ => Err(broken("an FBX id has an unknown type")),
+            }
+        }
+
+        /// A text, of which at most keep bytes are read.
+        fn text(&mut self, limit: u64, keep: u64) -> Result<String> {
+            if self.uint(1)? as u8 != b'S' {
+                return Err(broken("an FBX name has an unknown type"));
+            }
+            let n = self.uint(4)?;
+            if n > limit.saturating_sub(self.pos) {
+                return Err(broken("an FBX name does not fit its record"));
+            }
+            let end = self.pos + n;
+            // One byte more, to cut it where a character ends.
+            let read = self.bytes(n.min(keep + 1))?;
+            self.skip_to(end)?;
+            Ok(clip(&String::from_utf8_lossy(&read), keep))
+        }
+    }
+
+    /// The models of a binary FBX file, children in the order in which the
+    /// file connects them.
+    fn read<R: Read + Seek>(file: R, len: u64) -> Result<Vec<Node>> {
+        let mut r = Records {
+            from: BufReader::new(file),
+            pos: 0,
+            wide: false,
+        };
+        if r.bytes(23)? != b"Kaydara FBX Binary  \0\x1a\0" {
+            return Err(broken("it is not a binary FBX file"));
+        }
+        r.wide = r.uint(4)? >= 7500;
+        let mut nodes: Vec<Node> = Vec::new();
+        let (mut models, mut types) = (HashMap::new(), HashMap::new());
+        let mut links = Vec::new();
+        let (mut has_objects, mut has_links) = (false, false);
+        while let Some(list) = r.next(len)? {
+            let objects = list.name == b"Objects";
+            if objects || list.name == b"Connections" {
+                has_objects |= objects;
+                has_links |= !objects;
+                r.skip_to(list.props_end)?;
+                while let Some(item) = r.next(list.end)? {
+                    if !objects {
+                        if item.name == b"C" && r.text(item.props_end, KIND)? == "OO" {
+                            links.push((r.id()?, r.id()?));
+                        }
+                    } else if item.name == b"Model" || item.name == b"NodeAttribute" {
+                        let (id, name) = (r.id()?, r.text(item.props_end, NAME)?);
+                        let kind = r.text(item.props_end, KIND)?;
+                        if item.name == b"Model" {
+                            models.insert(id, nodes.len());
+                            // The name, then a separator and the class.
+                            let name = name.split('\0').next().unwrap_or_default();
+                            nodes.push(Node {
+                                name: name.into(),
+                                own: object_part(name).into(),
+                                model: kind,
+                                ..Default::default()
+                            });
+                        } else {
+                            types.insert(id, kind);
+                        }
+                    }
+                    r.skip_to(item.end)?;
+                }
+            }
+            r.skip_to(list.end)?;
+        }
+        if !has_objects || !has_links {
+            return Err(broken("the FBX file has no objects or connections"));
+        }
+        for (child, parent) in links {
+            let Some(&p) = models.get(&parent) else {
+                continue;
+            };
+            if let Some(kind) = types.get(&child) {
+                nodes[p].attribute = Some(kind.clone());
+            } else if let Some(&c) = models.get(&child)
+                && nodes[c].parent.is_none()
+            {
+                nodes[c].parent = Some(p);
+                nodes[p].children.push(c);
+            }
+        }
+        Ok(nodes)
+    }
+
+    /// Between the names of an instanced object and the instance's number.
+    const INSTANCE: &str = "|Dupli|";
+
+    /// The exporter writes instances as Instancer|Object|Dupli|1.
+    fn object_part(name: &str) -> &str {
+        match name.split_once(INSTANCE) {
+            Some((path, _)) => path.rsplit('|').next().unwrap_or(path),
+            None => name,
+        }
+    }
+
+    /// Whether Unreal takes a mesh of this name for collision.
+    fn is_collision(own: &str) -> bool {
+        ["UCX_", "UBX_", "USP_", "UCP_", "MCDCX_"].iter().any(|p| {
+            let start = own.get(..p.len());
+            start.is_some_and(|s| s.eq_ignore_ascii_case(p))
+        })
+    }
+
+    /// The level a name asks for.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Lod {
+        Level(u32),
+        OutOfRange,
+    }
+
+    fn number(digits: &str) -> Option<Lod> {
+        let digit = |b: u8| b.is_ascii_digit();
+        let some = !digits.is_empty() && digits.bytes().all(digit);
+        some.then(|| digits.parse().map_or(Lod::OutOfRange, Lod::Level))
+    }
+
+    /// Reads the number of a name without Blender's .001. The suffix of the
+    /// whole name comes first: only when it has none, what looks like the
+    /// library of a linked object (Object_L_library.blend) is taken off.
+    fn numbered(own: &str, read: impl Fn(&str) -> Option<Lod>) -> Option<Lod> {
+        if is_collision(own) {
+            return None;
+        }
+        let read = |name: &str| match name.rsplit_once('.') {
+            Some((original, copy)) if number(copy).is_some() => read(original),
+            _ => read(name),
+        };
+        read(own).or_else(|| {
+            let (object, library) = own.rsplit_once("_L_")?;
+            library.contains(".blend").then(|| read(object))?
+        })
+    }
+
+    /// The level a name like Crate_LOD2 asks for.
+    fn level(own: &str) -> Option<Lod> {
+        numbered(own, |name| {
+            let at = name.to_ascii_lowercase().rfind("_lod")?;
+            number(&name[at + 4..])
+        })
+    }
+
+    /// The same for a child of a group, which can also be just LOD2.
+    fn child_level(own: &str) -> Option<Lod> {
+        level(own).or_else(|| {
+            numbered(own, |name| {
+                let start = name.get(..3)?;
+                number(&name[3..]).filter(|_| start.eq_ignore_ascii_case("lod"))
+            })
+        })
+    }
+
+    /// Whether a type was meant to be LodGroup, however it is spelt.
+    fn means_group(kind: &str) -> bool {
+        let letters = kind.chars().filter(|c| c.is_ascii_alphanumeric());
+        letters.collect::<String>().eq_ignore_ascii_case("LodGroup")
+    }
+
+    #[derive(Default)]
+    struct Group {
+        name: Option<String>,
+        kind: Option<String>,
+        children: Vec<(String, Option<Lod>)>,
+        above: Option<Above>,
+        order_checked: bool,
+        issues: Vec<(&'static str, String)>,
+    }
+
+    /// A parent an object has in Blender and not in the file. Its name and
+    /// library together are unique.
+    #[derive(Clone, PartialEq)]
+    struct Above {
+        name: String,
+        library: Option<String>,
+        object_type: String,
+        fbx_type: Option<String>,
+        why: String,
+    }
+
+    impl Group {
+        /// rows is how many more children the reply has room for.
+        fn json(&self, rows: &mut usize) -> Value {
+            let children = self.children.iter().take(LISTED.min(*rows));
+            let children: Vec<Value> = children
+                .map(|(name, lod)| {
+                    let lod = match lod {
+                        Some(Lod::Level(n)) => Some(n),
+                        _ => None,
+                    };
+                    json!({"name": name, "lod": lod})
+                })
+                .collect();
+            *rows -= children.len();
+            let issues = self.issues.iter();
+            let issues: Vec<Value> = issues
+                .map(|(code, message)| json!({"code": code, "message": message}))
+                .collect();
+            let mut out = json!({"name": self.name, "type": self.kind, "order_checked": self.order_checked,
+                   "child_count": self.children.len(), "children": children, "issues": issues});
+            if let Some(a) = &self.above {
+                out["blender_parent"] =
+                    json!({"name": a.name, "type": a.object_type, "fbx_type": a.fbx_type});
+                if let Some(library) = &a.library {
+                    out["blender_parent"]["library"] = json!(library);
+                }
+            }
+            out
+        }
+
+        fn warning(&self) -> Option<String> {
+            if self.issues.is_empty() {
+                return None;
+            }
+            let messages: Vec<&str> = self.issues.iter().map(|(_, m)| m.as_str()).collect();
+            Some(messages.join(" "))
+        }
+    }
+
+    /// Names for a sentence, the long rest as a count.
+    fn listing<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+        let names: Vec<&str> = names.into_iter().collect();
+        let mut out = names[..names.len().min(SHOWN)].join(", ");
+        if names.len() > SHOWN {
+            out.push_str(&format!(" and {} more", names.len() - SHOWN));
+        }
+        out
+    }
+
+    const FIX: &str = "Parent the levels to an Empty with the custom property fbx_type = \"LodGroup\" (exactly that) and export it with them.";
+
+    fn is_lod_mesh(n: &Node) -> bool {
+        n.is_mesh() && level(&n.own).is_some()
+    }
+
+    /// The nearest group above each node, and the child of it the node is or
+    /// is under. Walks every node once, however deep the file is.
+    fn places(nodes: &[Node], is_group: &[bool]) -> Vec<Option<(usize, usize)>> {
+        let mut out = vec![None; nodes.len()];
+        let mut done = vec![false; nodes.len()];
+        for i in 0..nodes.len() {
+            let (mut path, mut at) = (Vec::new(), i);
+            let place = loop {
+                if done[at] {
+                    break out[at];
+                }
+                done[at] = true;
+                path.push(at);
+                match nodes[at].parent {
+                    Some(p) if is_group[p] => break Some((p, at)),
+                    Some(p) => at = p,
+                    None => break None,
+                }
+            };
+            for k in path {
+                out[k] = place;
+            }
+        }
+        out
+    }
+
+    /// Which nodes are meshes for levels or have some below them.
+    fn with_meshes(nodes: &[Node]) -> Vec<bool> {
+        let mut has = vec![false; nodes.len()];
+        for (i, n) in nodes.iter().enumerate() {
+            let mut at = Some(i).filter(|_| n.is_mesh() && !is_collision(&n.own));
+            while let Some(k) = at.filter(|k| !has[*k]) {
+                has[k] = true;
+                at = nodes[k].parent;
+            }
+        }
+        has
+    }
+
+    /// The level a child of a group stands for, and the meshes below it that
+    /// disagree. An Empty without a number takes the one its meshes share.
+    fn resolve(nodes: &[Node], child: usize, below: &[usize]) -> (Option<Lod>, Vec<usize>) {
+        let lod = |i: &usize| level(&nodes[*i].own);
+        let own = child_level(&nodes[child].own);
+        if own.is_some() || nodes[child].is_mesh() {
+            let others = below.iter().filter(|i| lod(i) != own);
+            return (own, others.copied().collect());
+        }
+        let lowest = below.iter().filter_map(lod).min();
+        let agree = below.iter().all(|i| lod(i) == lowest);
+        (lowest, if agree { Vec::new() } else { below.to_vec() })
+    }
+
+    /// LOD1, or LOD1 to LOD4.
+    fn span((from, to): (u32, u32)) -> String {
+        if from == to {
+            format!("LOD{from}")
+        } else {
+            format!("LOD{from} to LOD{to}")
+        }
+    }
+
+    fn spans(of: impl IntoIterator<Item = (u32, u32)>) -> String {
+        let of: Vec<String> = of.into_iter().map(span).collect();
+        listing(of.iter().map(String::as_str))
+    }
+
+    /// Compares the levels of a group with their names. levels are its
+    /// children with meshes, in the order of the file.
+    fn check_levels(g: &mut Group, levels: &[(&str, Option<Lod>)]) {
+        let name = g.name.clone().unwrap_or_default();
+        if levels.is_empty() {
+            g.issues.push((
+                "empty",
+                format!("LOD group '{name}' has no meshes for its levels in the file: export them with it."),
+            ));
+            return;
+        }
+        let numbers: Vec<u32> = levels
+            .iter()
+            .filter_map(|(_, lod)| match lod {
+                Some(Lod::Level(n)) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        if numbers.is_empty() {
+            return;
+        }
+        g.order_checked = true;
+        let mut sorted = numbers.clone();
+        sorted.sort_unstable();
+        // The gaps, never the numbers in them: a name can ask for LOD4000000000.
+        let (mut missing, mut twice) = (Vec::new(), Vec::new());
+        if sorted[0] > 0 {
+            missing.push((0, sorted[0] - 1));
+        }
+        for w in sorted.windows(2) {
+            if w[0] == w[1] {
+                twice.push((w[0], w[0]));
+            } else if w[1] - w[0] > 1 {
+                missing.push((w[0] + 1, w[1] - 1));
+            }
+        }
+        twice.dedup();
+        if !missing.is_empty() {
+            g.issues.push((
+                "missing",
+                format!("LOD group '{name}' has no {} with a mesh. Unreal numbers levels by position, so the later ones move up.", spans(missing)),
+            ));
+        }
+        if !twice.is_empty() {
+            g.issues.push((
+                "duplicate",
+                format!("LOD group '{name}' has more than one {}, and each becomes a level of its own. Join them, or put them under one Empty.", spans(twice)),
+            ));
+        }
+        if numbers != sorted {
+            g.issues.push((
+                "order",
+                format!("LOD group '{name}' holds its levels as {}, and Unreal numbers them by position. Blender writes children in the order of their names: use one base name, and _LOD02 rather than _LOD2 from ten levels on.", spans(numbers.iter().map(|n| (*n, *n)))),
+            ));
+        }
+        let odd = levels.iter().filter(|(_, lod)| lod.is_none());
+        let odd: Vec<&str> = odd.map(|(n, _)| *n).collect();
+        if !odd.is_empty() {
+            g.issues.push((
+                "unnumbered",
+                format!("LOD group '{name}' has children without an _LOD number that take the place of a level: {}. Move them out of the group, or name them so that they sort in place.", listing(odd)),
+            ));
+        }
+    }
+
+    /// Names whose number is too large to compare.
+    fn check_range(g: &mut Group) {
+        let far = g.children.iter();
+        let far: Vec<&str> = far
+            .filter(|(_, lod)| *lod == Some(Lod::OutOfRange))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if !far.is_empty() {
+            let message = format!("The LOD number is out of range: {}.", listing(far));
+            g.issues.push(("out_of_range", message));
+        }
+    }
+
+    /// What is wrong inside a group: collision, other groups, and meshes
+    /// numbered unlike the level they are part of, as (mesh, level).
+    #[derive(Default)]
+    struct Inside {
+        collision: Vec<usize>,
+        groups: Vec<usize>,
+        numbered: HashMap<usize, Vec<usize>>,
+        /// Copied groups by their instancer, where that is part of a level.
+        copied: BTreeMap<usize, Vec<usize>>,
+    }
+
+    /// Fills in the levels of a group and their issues.
+    fn check_group(
+        nodes: &[Node],
+        has_mesh: &[bool],
+        group: usize,
+        inside: &Inside,
+        g: &mut Group,
+    ) {
+        let name = &nodes[group].name;
+        let names = |of: &[usize]| listing(of.iter().map(|i| nodes[*i].name.as_str()));
+        let mut nested = Vec::new();
+        let mut levels = Vec::new();
+        for (slot, child) in g.children.iter_mut().zip(&nodes[group].children) {
+            let below = inside.numbered.get(child).map_or(&[][..], Vec::as_slice);
+            let (lod, others) = resolve(nodes, *child, below);
+            slot.1 = lod;
+            let above = &nodes[*child].name;
+            nested.extend(
+                others
+                    .iter()
+                    .map(|i| format!("{} (under {above})", nodes[*i].name)),
+            );
+            if has_mesh[*child] {
+                levels.push((above.as_str(), lod));
+            }
+        }
+        if !inside.collision.is_empty() {
+            let (copies, real): (Vec<usize>, Vec<usize>) = inside
+                .collision
+                .iter()
+                .partition(|i| nodes[**i].is_instance());
+            let mut fix = String::new();
+            if !real.is_empty() {
+                fix = format!(
+                    " Parent them beside the group instead, named after it like UCX_{name}_00."
+                );
+            }
+            if !copies.is_empty() {
+                let mut own: Vec<&str> = copies.iter().map(|i| nodes[*i].own.as_str()).collect();
+                own.sort_unstable();
+                own.dedup();
+                fix.push_str(&format!(" Take {} out of what is instanced there, and put collision beside the group as real objects, named after it like UCX_{name}_00.", listing(own)));
+            }
+            g.issues.push((
+                "collision",
+                format!("LOD group '{name}' has collision meshes in it, and Unreal reads every mesh in an LOD group as geometry of a level: {}.{fix}", names(&inside.collision)),
+            ));
+        }
+        if !inside.groups.is_empty() && nodes[group].kind() == "LodGroup" {
+            g.issues.push((
+                "nested_group",
+                format!("LOD group '{name}' has other LOD groups in it, and Unreal reads all levels of each as one level of '{name}': {}. Move them out of it.", names(&inside.groups)),
+            ));
+        }
+        let mesh = |i: &&usize| {
+            let n = &nodes[**i];
+            n.is_instance() && n.is_mesh() && !is_collision(&n.own)
+        };
+        // The file does not tell whose the meshes beside a copy were. With
+        // one there is nothing to mix up.
+        let copied = inside.copied.iter();
+        let flat: Vec<usize> = copied
+            .filter(|(instancer, _)| {
+                nodes[**instancer]
+                    .children
+                    .iter()
+                    .filter(mesh)
+                    .nth(1)
+                    .is_some()
+            })
+            .flat_map(|(_, groups)| groups.iter().copied())
+            .collect();
+        if !flat.is_empty() {
+            g.issues.push((
+                "flattened",
+                format!("LOD group '{name}' has instanced copies of LOD groups in its levels, and Blender writes such a copy flat, without children: {}. Several instanced meshes share the level with it, and Unreal reads them as that one level. Check whether that is intended, else instance only the meshes for the level.", names(&flat)),
+            ));
+        }
+        if !nested.is_empty() {
+            g.issues.push((
+                "nested",
+                format!("In LOD group '{name}' only direct children are levels, and these meshes are deeper, as part of another one: {}.", listing(nested.iter().map(String::as_str))),
+            ));
+        }
+        check_levels(g, &levels);
+    }
+
+    /// The LOD groups of the file, and the meshes named like levels that are
+    /// in none. above finds the Blender parent of a mesh without one.
+    fn groups(nodes: &[Node], mut above: impl FnMut(&Node) -> Option<Above>) -> Vec<Group> {
+        let row = |i: &usize| (nodes[*i].name.clone(), level(&nodes[*i].own));
+        let is_group: Vec<bool> = nodes.iter().map(|n| means_group(n.kind())).collect();
+        let has_mesh = with_meshes(nodes);
+        let places = places(nodes, &is_group);
+        let mut loose: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+        let mut roots = Vec::new();
+        let mut inside: HashMap<usize, Inside> = HashMap::new();
+        for (i, n) in nodes.iter().enumerate() {
+            let lod_mesh = is_lod_mesh(n);
+            match places[i] {
+                // Reported with its instancer, below.
+                None if n.is_instance() => {}
+                None if lod_mesh => n.parent.map_or(&mut roots, |p| &mut loose[p]).push(i),
+                None => {}
+                Some((group, top)) => {
+                    let inside = inside.entry(group).or_default();
+                    if is_group[i] {
+                        // The copy of a group is written without children,
+                        // its meshes are beside it. In the group that has
+                        // the instance they are levels, else in one level.
+                        if !n.is_instance() {
+                            inside.groups.push(i);
+                        } else if let Some(instancer) = n.parent.filter(|_| i != top) {
+                            inside.copied.entry(instancer).or_default().push(i);
+                        }
+                    } else if n.is_mesh() && is_collision(&n.own) {
+                        inside.collision.push(i);
+                    } else if lod_mesh && i != top {
+                        inside.numbered.entry(top).or_default().push(i);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (i, (n, loose)) in nodes.iter().zip(&loose).enumerate() {
+            // In a group, copies are parts of its levels like any other mesh.
+            let detached = places[i].is_none() && !is_group[i];
+            let copies = n.children.iter().copied().filter(|c| {
+                let copy = &nodes[*c];
+                detached && copy.is_instance() && (is_group[*c] || is_lod_mesh(copy))
+            });
+            let copies: Vec<usize> = copies.collect();
+            if !copies.is_empty() {
+                out.push(Group {
+                    name: Some(n.name.clone()),
+                    kind: Some(n.kind().into()),
+                    children: copies.iter().map(row).collect(),
+                    issues: vec![(
+                        "instanced",
+                        format!(
+                            "'{}' instances LOD levels, and Blender writes instances side by side, outside any LOD group. Make them real objects with their parents, or export the originals.",
+                            n.name
+                        ),
+                    )],
+                    ..Default::default()
+                });
+            }
+            let meant = is_group[i] && !n.is_instance();
+            let children = if meant { &n.children } else { loose };
+            if !meant && children.is_empty() {
+                continue;
+            }
+            let mut g = Group {
+                name: Some(n.name.clone()),
+                kind: Some(n.kind().into()),
+                children: children.iter().map(row).collect(),
+                ..Default::default()
+            };
+            if n.kind() != "LodGroup" {
+                let under = if children.is_empty() {
+                    "it as an LOD group".to_string()
+                } else {
+                    let names = listing(g.children.iter().map(|c| c.0.as_str()));
+                    format!("the meshes under it ({names}) as levels of one mesh")
+                };
+                g.issues.push((
+                    "wrong_type",
+                    format!(
+                        "'{}' is of type '{}' in the file, not 'LodGroup', so Unreal does not read {under}. {FIX}",
+                        n.name,
+                        n.kind()
+                    ),
+                ));
+            }
+            if meant {
+                let inside = inside.remove(&i).unwrap_or_default();
+                check_group(nodes, &has_mesh, i, &inside, &mut g);
+            }
+            check_range(&mut g);
+            out.push(g);
+        }
+        let mut apart: Vec<(Option<Above>, Vec<usize>)> = Vec::new();
+        let mut at: HashMap<Option<(String, Option<String>)>, usize> = HashMap::new();
+        for i in roots {
+            let above = above(&nodes[i]);
+            let slot = at.entry(above.as_ref().map(|a| (a.name.clone(), a.library.clone())));
+            let slot = *slot.or_insert(apart.len());
+            if slot == apart.len() {
+                apart.push((above, Vec::new()));
+            }
+            apart[slot].1.push(i);
+        }
+        for (above, meshes) in apart {
+            let children: Vec<_> = meshes.iter().map(row).collect();
+            let names = listing(children.iter().map(|c| c.0.as_str()));
+            let (have, are, their, them) = match children.len() {
+                1 => ("has", "is", "its", "it"),
+                _ => ("have", "are", "their", "them"),
+            };
+            let issue = match &above {
+                None => (
+                    "no_parent",
+                    format!(
+                        "{names} {have} no parent in the file, so Unreal does not read {them} as levels of one mesh. {FIX}"
+                    ),
+                ),
+                Some(a) => {
+                    // Blender writes fbx_type for Empties only.
+                    let group =
+                        a.object_type == "EMPTY" && a.fbx_type.as_deref() == Some("LodGroup");
+                    let (what, fix) = if group {
+                        ("LodGroup", "Export that too.")
+                    } else {
+                        ("parent", FIX)
+                    };
+                    let library = a.library.as_ref().map(|l| format!(" of {l}"));
+                    (
+                        "parent_left_out",
+                        format!(
+                            "{names} {are} without {their} {what} '{}'{} in the file: {}. Unreal does not read {them} as levels of one mesh. {fix}",
+                            a.name,
+                            library.unwrap_or_default(),
+                            a.why
+                        ),
+                    )
+                }
+            };
+            let mut g = Group {
+                children,
+                above,
+                issues: vec![issue],
+                ..Default::default()
+            };
+            check_range(&mut g);
+            out.push(g);
+        }
+        out
+    }
+
+    /// The name of an object or library, and the name the exporter gives it:
+    /// linked objects get that of their library too.
+    fn exported_name(object: &Bound<'_, PyAny>) -> Option<(String, Option<String>, String)> {
+        let name = object.string("name").ok()?;
+        let library = match object.opt("library").ok()? {
+            Some(library) => Some(library.string("name").ok()?),
+            None => None,
+        };
+        let in_file = match &library {
+            Some(library) => format!("{name}_L_{library}"),
+            None => name.clone(),
+        };
+        Some((name, library, in_file))
+    }
+
+    /// The Blender objects behind the nodes of the file, by exported name,
+    /// each with its own name and whether it is linked.
+    type Objects<'py> = HashMap<String, Vec<(Bound<'py, PyAny>, String, bool)>>;
+
+    fn objects<'py>(py: Python<'py>, nodes: &[Node]) -> Option<Objects<'py>> {
+        let wanted: HashSet<&str> = nodes.iter().map(|n| object_part(&n.name)).collect();
+        let mut out = Objects::new();
+        for object in bpy(py).ok()?.path("data.objects").ok()?.each().ok()? {
+            let (name, library, in_file) = exported_name(&object)?;
+            if wanted.contains(in_file.as_str()) {
+                let found = (object, name, library.is_some());
+                out.entry(in_file).or_default().push(found);
+            }
+        }
+        Some(out)
+    }
+
+    /// What a reply says about a parent that is not in the file as one, and
+    /// why that is.
+    fn left_out(
+        parent: &Bound<'_, PyAny>,
+        types: &[&str],
+        in_file: &HashSet<&str>,
+    ) -> Option<Above> {
+        let (name, library, file_name) = exported_name(parent)?;
+        let object_type = parent.string("type").ok()?;
+        // Cut in Python already: the property can be any size.
+        let start = PySlice::new(parent.py(), 0, KIND as isize + 1, 1);
+        let fbx_type = parent.call_method1("get", ("fbx_type",));
+        let fbx_type = fbx_type.and_then(|t| t.get_item(start)?.extract::<String>());
+        let why = if !types.contains(&object_type.as_str()) {
+            format!("object_types has no {object_type}")
+        } else if in_file.contains(file_name.as_str()) {
+            "Blender's exporter does not write this parenting".to_string()
+        } else {
+            "it is not among the exported objects".to_string()
+        };
+        Some(Above {
+            name,
+            library,
+            object_type,
+            fbx_type: fbx_type.ok().map(|t| clip(&t, KIND)),
+            why,
+        })
+    }
+
+    /// Adds what the written file says about its LOD groups to the reply.
+    /// The file is there already, so a failure to check it is only reported.
+    pub fn report(
+        py: Python<'_>,
+        a: &ExportArgs,
+        preset: &Map<String, Value>,
+        text: &mut String,
+        data: &mut Value,
+    ) {
+        let option = |k: &str| a.options.get(k).or_else(|| preset.get(k));
+        let batch = option("batch_mode").and_then(Value::as_str);
+        let nodes = if batch.is_some_and(|b| b != "OFF") {
+            Err(broken("batch_mode writes other files than this one"))
+        } else {
+            File::open(&a.path).and_then(|f| {
+                let len = f.metadata()?.len();
+                read(f, len)
+            })
+        };
+        let mut nodes = match nodes {
+            Ok(nodes) => nodes,
+            Err(e) => {
+                text.push_str(&format!("\nLOD groups were not checked: {e}"));
+                data["lod_groups"] = Value::Null;
+                data["lod_groups_unchecked"] = json!(e.to_string());
+                return;
+            }
+        };
+        // Without a name that has LOD in it there is nothing to look up.
+        let named = |n: &Node| n.name.to_ascii_lowercase().contains("lod");
+        let objects = if nodes.iter().any(named) {
+            objects(py, &nodes).unwrap_or_default()
+        } else {
+            Objects::new()
+        };
+        for n in &mut nodes {
+            let found = objects.get(&n.own).into_iter().flatten();
+            if let Some((_, own, _)) = found.into_iter().find(|(_, _, linked)| *linked) {
+                n.own.clone_from(own);
+            }
+        }
+        let types = option("object_types").and_then(Value::as_array);
+        let types: Vec<&str> = types
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let in_file: HashSet<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+        // By address, as a local and a linked parent can share a name.
+        let mut parents: HashMap<usize, Option<Above>> = HashMap::new();
+        let mut groups = groups(&nodes, |n| {
+            // A local object can be named just like a linked one is written.
+            // Blender writes only one of the two, so they have to agree.
+            let mut found = None;
+            for (object, _, _) in objects.get(&n.name)? {
+                let parent = object.opt("parent").ok()??;
+                let address = parent.call_method0("as_pointer").ok()?;
+                let above = parents
+                    .entry(address.extract().ok()?)
+                    .or_insert_with(|| left_out(&parent, &types, &in_file))
+                    .clone()?;
+                if found.as_ref().is_some_and(|f| *f != above) {
+                    return None;
+                }
+                found = Some(above);
+            }
+            found
+        });
+        groups.sort_by_key(|g| g.issues.is_empty());
+        let mut warnings: Vec<String> = groups.iter().filter_map(Group::warning).collect();
+        if warnings.len() > WARNED {
+            let more = warnings.len() - WARNED;
+            warnings.truncate(WARNED);
+            warnings.push(format!(
+                "{more} more LOD groups have problems, see lod_groups."
+            ));
+        }
+        for w in &warnings {
+            text.push_str(&format!("\nWarning: {w}"));
+        }
+        if !warnings.is_empty() {
+            data["warnings"] = json!(warnings);
+        }
+        let mut rows = ROWS;
+        let listed = groups.iter().take(LISTED);
+        let listed: Vec<Value> = listed.map(|g| g.json(&mut rows)).collect();
+        data["lod_groups"] = json!(listed);
+        data["lod_groups_total"] = json!(groups.len());
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::Cursor;
+
+        #[test]
+        fn level_names() {
+            let at = |n| Some(Lod::Level(n));
+            for (name, want) in [
+                ("Crate_LOD0", at(0)),
+                ("crate_lod12", at(12)),
+                ("Crate_LOD02", at(2)),
+                ("Crate_LOD0001", at(1)),
+                ("Crate_LOD000000000000003", at(3)),
+                ("Crate_LOD1234", at(1234)),
+                ("Crate_LOD4294967295", at(u32::MAX)),
+                ("Crate_LOD4294967296", Some(Lod::OutOfRange)),
+                ("Crate_LOD99999999999999999999999", Some(Lod::OutOfRange)),
+                ("Crate_LOD1.001", at(1)),
+                ("A_LOD3_LOD1", at(1)),
+                ("Copy|Crate_LOD1|Dupli|2", at(1)),
+                ("Crate_LOD1_L_kit.blend", at(1)),
+                ("Crate_LOD1.002_L_kit.blend", at(1)),
+                ("Copy|Crate_LOD2_L_kit.blend|Dupli|7", at(2)),
+                ("Door_L_LOD1", at(1)),
+                ("Door_L_kit.blend_LOD0", at(0)),
+                ("Door_L_kit.blend_LOD0_L_kit.blend", at(0)),
+                ("Door_LOD3_L_kit.blend_LOD0", at(0)),
+                ("Bär_LOD1", at(1)),
+                ("Crate", None),
+                ("Crate_L_kit_LOD0.blend", None),
+                ("Crate_LOD", None),
+                ("Crate_LOD1_old", None),
+                ("Crate_LOD1_L_old", None),
+                ("Crate_LOD1.old", None),
+                ("Crate_LOD-1", None),
+                ("CrateLOD1", None),
+                ("LOD1", None),
+                ("UCX_Crate_LOD1", None),
+                ("mcdcx_Crate_LOD1", None),
+                ("Copy|ucx_Crate_LOD1|Dupli|2", None),
+                ("äöü", None),
+            ] {
+                assert_eq!(level(object_part(name)), want, "{name}");
+            }
+            for (name, want) in [
+                ("LOD1", at(1)),
+                ("lod02.001", at(2)),
+                ("LOD1_L_kit.blend", at(1)),
+                ("Crate_LOD3", at(3)),
+                ("Level1", None),
+                ("LOD", None),
+                ("LÖD1", None),
+            ] {
+                assert_eq!(child_level(name), want, "{name}");
+            }
+        }
+
+        /// A record: header, properties, children and the empty record that
+        /// ends them. at is where it starts in the file.
+        fn record(wide: bool, at: usize, name: &str, props: &[u8], kids: &[Kid]) -> Vec<u8> {
+            let size = if wide { 8 } else { 4 };
+            let head = 3 * size + 1 + name.len();
+            let mut body = props.to_vec();
+            for (name, props) in kids {
+                let kid = record(wide, at + head + body.len(), name, props, &[]);
+                body.extend(kid);
+            }
+            if !kids.is_empty() {
+                body.extend(vec![0; 3 * size + 1]);
+            }
+            let mut out = Vec::new();
+            for v in [at + head + body.len(), 0, props.len()] {
+                out.extend(&(v as u64).to_le_bytes()[..size]);
+            }
+            out.push(name.len() as u8);
+            out.extend(name.as_bytes());
+            out.extend(body);
+            out
+        }
+
+        type Kid = (&'static str, Vec<u8>);
+
+        fn id(v: i64) -> Vec<u8> {
+            [b"L".to_vec(), v.to_le_bytes().to_vec()].concat()
+        }
+
+        fn text(v: &str) -> Vec<u8> {
+            [
+                b"S".to_vec(),
+                (v.len() as u32).to_le_bytes().to_vec(),
+                v.into(),
+            ]
+            .concat()
+        }
+
+        /// A group with its levels connected in reverse, and other records.
+        fn file(version: u32) -> Vec<u8> {
+            let wide = version >= 7500;
+            let object = |kind, i, name: &str, sort| -> Kid {
+                (
+                    kind,
+                    [id(i), text(&format!("{name}\0\u{1}{kind}")), text(sort)].concat(),
+                )
+            };
+            let link = |how, a, b| -> Kid { ("C", [text(how), id(a), id(b)].concat()) };
+            let objects = [
+                object("NodeAttribute", 9, "Crate", "LodGroup"),
+                ("Geometry", b"d\0\0".to_vec()),
+                object("Model", 1, "Crate", "Null"),
+                object("Model", 2, "Crate_LOD0", "Mesh"),
+                object("Model", 3, "Crate_LOD1", "Mesh"),
+            ];
+            let links = [
+                link("OO", 1, 0),
+                link("OP", 2, 1),
+                link("OO", 3, 1),
+                link("OO", 2, 1),
+                link("OO", 9, 1),
+                link("OO", 7, 3),
+                ("Note", text("OO")),
+            ];
+            let mut out = b"Kaydara FBX Binary  \0\x1a\0".to_vec();
+            out.extend(version.to_le_bytes());
+            for (name, kids) in [
+                ("Creator", &[][..]),
+                ("Objects", &objects),
+                ("Connections", &links),
+            ] {
+                out.extend(record(wide, out.len(), name, &[], kids));
+            }
+            out.extend([0; 25]);
+            out
+        }
+
+        fn parse(bytes: &[u8]) -> Result<Vec<Node>> {
+            read(Cursor::new(bytes), bytes.len() as u64)
+        }
+
+        #[test]
+        fn both_record_sizes_are_read_in_connection_order() {
+            for version in [7400, 7500] {
+                let nodes = parse(&file(version)).unwrap();
+                let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+                assert_eq!(names, ["Crate", "Crate_LOD0", "Crate_LOD1"], "{version}");
+                assert_eq!((nodes[0].kind(), nodes[0].is_mesh()), ("LodGroup", false));
+                assert_eq!((nodes[1].kind(), nodes[1].is_mesh()), ("Mesh", true));
+                assert_eq!(nodes[0].children, [2, 1]);
+                assert_eq!(nodes[1].parent, Some(0));
+            }
+        }
+
+        #[test]
+        fn damaged_files_are_errors() {
+            assert!(parse(b"; FBX 7.4.0 project file, as text").is_err());
+            for version in [7400, 7500] {
+                let good = file(version);
+                let start = 27;
+                // Cut anywhere before the end of the connections.
+                for n in 0..good.len() - 26 {
+                    assert!(parse(&good[..n]).is_err(), "{version}: cut at {n}");
+                }
+                // Any damaged byte is an error or a different tree, no panic.
+                for i in start..good.len() {
+                    for v in [0, 0x7f, 0xff] {
+                        let mut bad = good.clone();
+                        bad[i] = v;
+                        let _ = parse(&bad);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn sizes_are_checked_before_they_are_used() {
+            let why = |bytes: &[u8]| parse(bytes).unwrap_err().to_string();
+            let good = file(7400);
+            // The end of the first record, past the end of the file.
+            let mut bad = good.clone();
+            bad[27..31].fill(0xff);
+            assert_eq!(why(&bad), "an FBX record does not fit its parent");
+            // The length of a name: 4 GB must not even be reserved.
+            let at = good.windows(10).position(|w| w == b"Crate_LOD0").unwrap() - 4;
+            let mut bad = good.clone();
+            bad[at..at + 4].fill(0xff);
+            assert_eq!(why(&bad), "an FBX name does not fit its record");
+        }
+
+        fn mesh(name: String, parent: Option<usize>, children: Vec<usize>) -> Node {
+            Node {
+                own: name.clone(),
+                name,
+                model: "Mesh".into(),
+                attribute: None,
+                parent,
+                children,
+            }
+        }
+
+        #[test]
+        fn parents_in_a_circle_end() {
+            let node = |name: &str, other| mesh(name.into(), Some(other), vec![other]);
+            let nodes = [node("A_LOD0", 1), node("A_LOD1", 0)];
+            assert_eq!(groups(&nodes, |_| None).len(), 2);
+        }
+
+        /// Each mesh of a deep chain has the group at its top looked up. Were
+        /// that a walk for each, this would take minutes.
+        #[test]
+        fn deep_files_are_walked_once() {
+            let n: usize = 200_000;
+            let mut nodes: Vec<Node> = (0..n)
+                .map(|i| mesh(format!("A_LOD{}", i % 2), i.checked_sub(1), vec![i + 1]))
+                .collect();
+            nodes[n - 1].children.clear();
+            nodes[0].model = "Null".into();
+            nodes[0].attribute = Some("LodGroup".into());
+            let start = std::time::Instant::now();
+            let groups = groups(&nodes, |_| None);
+            assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].issues[0].0, "nested");
+            assert!(
+                groups[0].issues[0].1.contains("and 99991 more"),
+                "{:?}",
+                groups[0].issues
+            );
+        }
+
+        #[test]
+        fn long_texts_are_cut_and_the_rest_is_read_on() {
+            let long = "T".repeat(100_000);
+            let mut bytes = b"S".to_vec();
+            bytes.extend((long.len() as u32).to_le_bytes());
+            bytes.extend(long.as_bytes());
+            bytes.extend(text("next"));
+            let mut r = Records {
+                from: BufReader::new(Cursor::new(&bytes)),
+                pos: 0,
+                wide: false,
+            };
+            let end = bytes.len() as u64;
+            assert_eq!(r.text(end, KIND).unwrap(), format!("{}…", "T".repeat(64)));
+            assert_eq!(r.text(end, KIND).unwrap(), "next");
+        }
+
+        /// Whatever the limit falls on, a character is kept or left out.
+        #[test]
+        fn texts_are_cut_between_characters() {
+            for character in ["é", "語", "📦"] {
+                for before in 0..5 {
+                    let long = "x".repeat(before) + &character.repeat(40);
+                    let mut bytes = text(&long);
+                    bytes.extend(text("next"));
+                    let mut r = Records {
+                        from: BufReader::new(Cursor::new(&bytes)),
+                        pos: 0,
+                        wide: false,
+                    };
+                    let end = bytes.len() as u64;
+                    let cut = r.text(end, KIND).unwrap();
+                    assert_eq!(cut, clip(&long, KIND));
+                    let kept = cut.strip_suffix('…').unwrap();
+                    assert!(long.starts_with(kept), "{cut}");
+                    assert!((61..=64).contains(&kept.len()), "{cut}");
+                    assert_eq!(r.text(end, KIND).unwrap(), "next");
+                }
+            }
+            for (length, want) in [(64, 64), (65, 67)] {
+                let long = "T".repeat(length);
+                assert_eq!(clip(&long, KIND).len(), want);
+            }
+        }
+
+        #[test]
+        fn both_lists_are_needed() {
+            let header = |out: &mut Vec<u8>| {
+                out.extend(b"Kaydara FBX Binary  \0\x1a\0");
+                out.extend(7400u32.to_le_bytes());
+            };
+            for name in ["Objects", "Connections"] {
+                let mut out = Vec::new();
+                header(&mut out);
+                for _ in 0..2 {
+                    let at = out.len();
+                    out.extend(record(false, at, name, &[], &[]));
+                }
+                out.extend([0; 25]);
+                assert!(parse(&out).is_err(), "{name} twice");
+            }
+        }
+    }
+}
+
 fn human_size(bytes: u64) -> String {
     if bytes >= 1 << 20 {
         format!("{:.1} MB", bytes as f64 / (1 << 20) as f64)
@@ -637,6 +1845,9 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
             "parity": parity,
             "leftovers": left,
         });
+    }
+    if a.preset == Some(ExportPreset::Unreal) {
+        lods::report(py, a, &base, &mut text, &mut data);
     }
     Ok(Reply {
         text,
