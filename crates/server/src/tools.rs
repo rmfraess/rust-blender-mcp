@@ -1186,7 +1186,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Bake textures with Cycles: normal, ambient occlusion, diffuse, roughness, emission, combined and more, from high-poly objects onto a low-poly one or from an object's own shading. Creates the image, bakes, optionally saves it and wires it into the material. Returns a preview."
+        description = "Bake textures with Cycles: normal, ambient occlusion, diffuse colour (no lighting), roughness, emission, combined and more, from high-poly objects onto a low-poly one or from an object's own shading. Creates the image, bakes, optionally saves it and wires it into the material. Returns a preview."
     )]
     async fn bake(
         &self,

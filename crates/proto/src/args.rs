@@ -1265,6 +1265,15 @@ pub struct ObjectArgs {
     /// Euler XYZ in degrees.
     #[serde(default)]
     pub rotation: Option<[f64; 3]>,
+    /// For create of a mesh primitive: built into the mesh (object scale
+    /// stays 1) and multiplied by the primitive's default size. cube, sphere,
+    /// cylinder and cone are 2 m across by default, so scale [1, 2, 3] makes a
+    /// 2 x 4 x 6 m cube. For a size in metres pass options.size 1 (cube),
+    /// radius 0.5 (sphere), radius 0.5 and depth 1 (cylinder) or radius1 0.5
+    /// and depth 1 (cone). sphere and ico_sphere take no depth; ico_sphere
+    /// takes radius too, but its bounds can come out narrower. plane, grid,
+    /// circle and monkey ignore it (scale them with transform afterwards);
+    /// torus takes it as object scale. For transform: the object scale.
     #[serde(default)]
     pub scale: Option<[f64; 3]>,
     /// For transform and duplicate: offsets from the current values
@@ -1892,7 +1901,12 @@ pub struct BakeArgs {
     pub from: Vec<String>,
     /// normal, ao, diffuse, roughness, emit, combined, shadow, glossy,
     /// transmission, position, uv, environment. Default normal with `from`,
-    /// else diffuse.
+    /// else diffuse. diffuse (also base_color, color, albedo) bakes the
+    /// diffuse colour contribution without light or shadow, not the raw Base
+    /// Color: a non-metallic, non-transmissive Principled surface at default
+    /// settings bakes a few percent darker than its Base Color, Metallic
+    /// scales it down, and Metallic 1 or Transmission Weight 1 bakes black.
+    /// combined includes the lighting.
     #[serde(default)]
     pub kind: Option<String>,
     /// Texture size in pixels (default 1024).

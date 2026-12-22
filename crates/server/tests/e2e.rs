@@ -10556,3 +10556,447 @@ fn session_probe_leaves_an_unconnected_headless_blender_running() {
     drop(home);
     checks.finish("session_probe_leaves_an_unconnected_headless_blender_running");
 }
+
+/// The help of `object` `scale` on create and of `bake` `kind=diffuse` says
+/// what Blender measurably does. `engine_*` checks record that behaviour and
+/// hold with or without the help; `help_*` checks need the corrected help.
+#[test]
+#[ignore = "needs Blender installed"]
+fn primitive_scale_and_diffuse_bake_help_match_blender() {
+    fn record(checks: &mut Vec<(String, bool, String)>, name: &str, ok: bool, detail: String) {
+        checks.push((name.to_string(), ok, detail));
+    }
+    fn near(a: &[f64], b: &[f64], tol: f64) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tol)
+    }
+    fn to_srgb(c: f64) -> f64 {
+        if c <= 0.003_130_8 {
+            12.92 * c
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        }
+    }
+    fn to_linear(c: f64) -> f64 {
+        if c <= 0.040_45 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    fn floats(v: &Value) -> Vec<f64> {
+        v.as_array()
+            .map(|a| a.iter().filter_map(Value::as_f64).collect())
+            .unwrap_or_default()
+    }
+    let mut checks = Vec::new();
+    let mut mcp = Mcp::start();
+
+    // What the server advertises to clients.
+    let listing = mcp.request("tools/list", json!({}));
+    let tool = |name: &str| -> Value {
+        listing["result"]["tools"]
+            .as_array()
+            .and_then(|t| t.iter().find(|t| t["name"] == name))
+            .cloned()
+            .unwrap_or_else(|| panic!("tool {name} is not listed"))
+    };
+    let (object, bake) = (tool("object"), tool("bake"));
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let scale_help = text(&object["inputSchema"]["properties"]["scale"]["description"]);
+    let kind_help = text(&bake["inputSchema"]["properties"]["kind"]["description"]);
+    let bake_help = text(&bake["description"]);
+    for (name, help, phrase) in [
+        (
+            "help_scale_into_mesh",
+            &scale_help,
+            "built into the mesh (object scale stays 1)",
+        ),
+        (
+            "help_scale_cube",
+            &scale_help,
+            "cube, sphere, cylinder and cone are 2 m across by default, so scale [1, 2, 3] makes a 2 x 4 x 6 m cube",
+        ),
+        (
+            "help_scale_metres",
+            &scale_help,
+            "options.size 1 (cube), radius 0.5 (sphere), radius 0.5 and depth 1 (cylinder) or radius1 0.5 and depth 1 (cone)",
+        ),
+        (
+            "help_scale_no_depth",
+            &scale_help,
+            "sphere and ico_sphere take no depth",
+        ),
+        (
+            "help_scale_ico",
+            &scale_help,
+            "ico_sphere takes radius too, but its bounds can come out narrower",
+        ),
+        (
+            "help_scale_ignored",
+            &scale_help,
+            "plane, grid, circle and monkey ignore it",
+        ),
+        (
+            "help_scale_torus",
+            &scale_help,
+            "torus takes it as object scale",
+        ),
+        (
+            "help_scale_transform",
+            &scale_help,
+            "For transform: the object scale",
+        ),
+        (
+            "help_kind_aliases",
+            &kind_help,
+            "diffuse (also base_color, color, albedo) bakes the diffuse colour contribution without light or shadow, not the raw Base Color",
+        ),
+        (
+            "help_kind_dielectric",
+            &kind_help,
+            "a non-metallic, non-transmissive Principled surface at default settings bakes a few percent darker than its Base Color",
+        ),
+        (
+            "help_kind_metallic",
+            &kind_help,
+            "Metallic scales it down, and Metallic 1 or Transmission Weight 1 bakes black",
+        ),
+        (
+            "help_kind_combined",
+            &kind_help,
+            "combined includes the lighting",
+        ),
+        ("help_bake_tool", &bake_help, "diffuse colour (no lighting)"),
+    ] {
+        record(
+            &mut checks,
+            name,
+            help.contains(phrase),
+            format!("{phrase:?} in {help:?}"),
+        );
+    }
+
+    // No exact size for ico_sphere and no raw Base Color promise.
+    record(
+        &mut checks,
+        "help_scale_no_ico_bounds",
+        !scale_help.is_empty() && !scale_help.contains("ico_sphere, cylinder"),
+        scale_help.clone(),
+    );
+    record(
+        &mut checks,
+        "help_kind_no_raw_base_color",
+        !kind_help.contains("the Base Color without light"),
+        kind_help.clone(),
+    );
+
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    mcp.ok(
+        "exec",
+        json!({"code": "for o in list(D.objects):\n    D.objects.remove(o)"}),
+    );
+
+    // Primitives: what create's scale does to each kind.
+    let scale = json!([1, 2, 3]);
+    let mut made = Vec::new();
+    for kind in ["cube", "sphere", "ico_sphere", "cylinder", "cone", "torus"] {
+        made.push((format!("S_{kind}"), kind, json!({"scale": scale})));
+    }
+    for kind in ["plane", "grid", "circle", "monkey"] {
+        made.push((format!("S_{kind}"), kind, json!({"scale": scale})));
+        made.push((format!("U_{kind}"), kind, json!({})));
+    }
+    for (kind, options) in [
+        ("cube", json!({"size": 1})),
+        ("sphere", json!({"radius": 0.5})),
+        ("ico_sphere", json!({"radius": 0.5})),
+        ("cylinder", json!({"radius": 0.5, "depth": 1})),
+        ("cone", json!({"radius1": 0.5, "depth": 1})),
+    ] {
+        made.push((
+            format!("M_{kind}"),
+            kind,
+            json!({"scale": scale, "options": options}),
+        ));
+    }
+    made.push(("T_plane".to_string(), "plane", json!({})));
+    for (name, kind, extra) in &made {
+        let mut args = json!({"action": "create", "kind": kind, "name": name});
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        mcp.ok("object", args);
+    }
+    mcp.ok(
+        "object",
+        json!({"action": "transform", "objects": ["T_plane"], "scale": scale}),
+    );
+    let measured = printed_json(&mcp.ok(
+        "exec",
+        json!({"code": "import json\nprint(json.dumps({o.name: [list(o.dimensions), list(o.scale)] for o in D.objects}))", "read_only": true}),
+    ));
+    let dims = |name: &str| floats(&measured[name][0]);
+    let obj_scale = |name: &str| floats(&measured[name][1]);
+    let unit = [1.0, 1.0, 1.0];
+    for kind in ["cube", "sphere", "cylinder", "cone"] {
+        let name = format!("S_{kind}");
+        let ok = near(&dims(&name), &[2.0, 4.0, 6.0], 1e-3) && near(&obj_scale(&name), &unit, 1e-6);
+        record(
+            &mut checks,
+            &format!("engine_scale_{kind}"),
+            ok,
+            format!("{}", measured[&name]),
+        );
+        let name = format!("M_{kind}");
+        let ok = near(&dims(&name), &[1.0, 2.0, 3.0], 1e-3) && near(&obj_scale(&name), &unit, 1e-6);
+        record(
+            &mut checks,
+            &format!("engine_metres_{kind}"),
+            ok,
+            format!("{}", measured[&name]),
+        );
+    }
+    // radius 0.5 sizes an ico sphere only roughly: narrower on X.
+    let d = dims("M_ico_sphere");
+    let target = [1.0, 2.0, 3.0];
+    let ok = d.len() == 3
+        && d.iter()
+            .zip(target)
+            .all(|(v, t)| *v <= t + 1e-3 && *v >= 0.85 * t)
+        && d[0] < 0.99
+        && near(&obj_scale("M_ico_sphere"), &unit, 1e-6);
+    record(
+        &mut checks,
+        "engine_metres_ico_sphere_approx",
+        ok,
+        format!("{}", measured["M_ico_sphere"]),
+    );
+    // An ico sphere's widest vertices miss the X axis: about 2 m across.
+    let d = dims("S_ico_sphere");
+    let ok = d.len() == 3
+        && (d[0] - 2.0).abs() < 0.15
+        && near(&d[1..], &[4.0, 6.0], 1e-3)
+        && near(&obj_scale("S_ico_sphere"), &unit, 1e-6);
+    record(
+        &mut checks,
+        "engine_scale_ico_sphere",
+        ok,
+        format!("{}", measured["S_ico_sphere"]),
+    );
+    for kind in ["plane", "grid", "circle", "monkey"] {
+        let (s, u) = (format!("S_{kind}"), format!("U_{kind}"));
+        let base = dims(&u);
+        let ok = base.len() == 3
+            && base[0] > 0.5
+            && near(&dims(&s), &base, 1e-6)
+            && near(&obj_scale(&s), &unit, 1e-6);
+        record(
+            &mut checks,
+            &format!("engine_ignored_{kind}"),
+            ok,
+            format!("{} vs {}", measured[&s], measured[&u]),
+        );
+    }
+    let ok = near(&dims("T_plane"), &[2.0, 4.0, 0.0], 1e-3)
+        && near(&obj_scale("T_plane"), &[1.0, 2.0, 3.0], 1e-6);
+    record(
+        &mut checks,
+        "engine_transform_plane",
+        ok,
+        format!("{}", measured["T_plane"]),
+    );
+    let ok = near(&dims("S_torus"), &[2.5, 5.0, 1.5], 1e-3)
+        && near(&obj_scale("S_torus"), &[1.0, 2.0, 3.0], 1e-6);
+    record(
+        &mut checks,
+        "engine_torus_object_scale",
+        ok,
+        format!("{}", measured["S_torus"]),
+    );
+
+    // Spheres take no depth; cylinder and cone (above) do.
+    for kind in ["sphere", "ico_sphere"] {
+        let out = mcp.call(
+            "object",
+            json!({"action": "create", "kind": kind, "name": format!("D_{kind}"),
+                   "scale": scale, "options": {"radius": 0.5, "depth": 1}}),
+        );
+        record(
+            &mut checks,
+            &format!("engine_depth_refused_{kind}"),
+            out.error && out.text.contains("'depth' is neither an option"),
+            out.text.lines().next().unwrap_or_default().to_string(),
+        );
+    }
+
+    // Diffuse bakes: a dark scene, then a bright one, then no specular layer.
+    let base_color = [0.5, 0.2, 0.05];
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+for o in list(D.objects):
+    D.objects.remove(o)
+bpy.ops.mesh.primitive_plane_add(size=2)
+o = C.active_object
+o.name = 'BakePlane'
+m = D.materials.new('BakeMat')
+m.use_nodes = True
+m.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = (0.5, 0.2, 0.05, 1)
+o.data.materials.append(m)
+w = C.scene.world or D.worlds.new('BakeWorld')
+C.scene.world = w
+w.use_nodes = True
+w.node_tree.nodes['Background'].inputs['Strength'].default_value = 0
+"#}),
+    );
+    let bake_into = |mcp: &mut Mcp, kind: &str, image: &str, samples: u32| -> Outcome {
+        mcp.ok(
+            "bake",
+            json!({"object": "BakePlane", "kind": kind, "size": 32, "samples": samples,
+                   "image": image, "preview_size": 0}),
+        )
+    };
+    bake_into(&mut mcp, "diffuse", "BakeDark", 1);
+    mcp.ok(
+        "exec",
+        json!({"code": "bpy.ops.object.light_add(type='SUN', location=(0, 0, 5))\nC.active_object.data.energy = 20\nC.scene.world.node_tree.nodes['Background'].inputs['Strength'].default_value = 5"}),
+    );
+    bake_into(&mut mcp, "diffuse", "BakeLit", 1);
+    // Each alias bakes the same diffuse colour.
+    for alias in ["albedo", "base_color", "color"] {
+        let image = format!("BakeAlias_{alias}");
+        let out = mcp.call(
+            "bake",
+            json!({"object": "BakePlane", "kind": alias, "size": 32, "samples": 1,
+                   "image": image, "preview_size": 0}),
+        );
+        record(
+            &mut checks,
+            &format!("engine_alias_{alias}"),
+            !out.error && out.text.contains("Baked diffuse 32x32 for BakePlane in"),
+            out.text.lines().next().unwrap_or_default().to_string(),
+        );
+    }
+
+    bake_into(&mut mcp, "combined", "BakeCombined", 4);
+    mcp.ok(
+        "exec",
+        json!({"code": "D.materials['BakeMat'].node_tree.nodes['Principled BSDF'].inputs['Specular IOR Level'].default_value = 0"}),
+    );
+    bake_into(&mut mcp, "diffuse", "BakeNoSpec", 1);
+    // Metallic and transmissive controls (Specular IOR Level stays 0).
+    for (image, setting) in [
+        ("BakeMetal", "b.inputs['Metallic'].default_value = 1"),
+        ("BakeHalfMetal", "b.inputs['Metallic'].default_value = 0.5"),
+        (
+            "BakeTransmit",
+            "b.inputs['Metallic'].default_value = 0\nb.inputs['Transmission Weight'].default_value = 1",
+        ),
+    ] {
+        mcp.ok(
+            "exec",
+            json!({"code": format!("b = D.materials['BakeMat'].node_tree.nodes['Principled BSDF']\n{setting}")}),
+        );
+        bake_into(&mut mcp, "diffuse", image, 1);
+    }
+    let px = printed_json(&mcp.ok(
+        "exec",
+        json!({"code": "import json, statistics as st\nnames = ['BakeDark', 'BakeLit', 'BakeCombined', 'BakeNoSpec', 'BakeMetal', 'BakeHalfMetal', 'BakeTransmit'] + ['BakeAlias_' + a for a in ('albedo', 'base_color', 'color')]\nprint(json.dumps({n: [st.median(list(D.images[n].pixels)[i::4]) for i in range(3)] + [D.images[n].colorspace_settings.name] for n in names if n in D.images}))", "read_only": true}),
+    ));
+    let rgb = |name: &str| floats(&px[name]).into_iter().take(3).collect::<Vec<_>>();
+    let (dark, lit, combined, nospec) = (
+        rgb("BakeDark"),
+        rgb("BakeLit"),
+        rgb("BakeCombined"),
+        rgb("BakeNoSpec"),
+    );
+    record(
+        &mut checks,
+        "engine_diffuse_ignores_light",
+        dark.len() == 3 && near(&dark, &lit, 1.0 / 255.0 + 1e-6),
+        format!("dark {dark:?} lit {lit:?}"),
+    );
+    for alias in ["albedo", "base_color", "color"] {
+        let pixels = rgb(&format!("BakeAlias_{alias}"));
+        record(
+            &mut checks,
+            &format!("engine_alias_{alias}_pixels"),
+            pixels.len() == 3 && near(&pixels, &lit, 1e-6),
+            format!("{alias} {pixels:?} diffuse {lit:?}"),
+        );
+    }
+    for (check, image) in [
+        ("engine_diffuse_metallic_black", "BakeMetal"),
+        ("engine_diffuse_transmission_black", "BakeTransmit"),
+    ] {
+        let pixels = rgb(image);
+        record(
+            &mut checks,
+            check,
+            pixels.len() == 3 && pixels.iter().all(|c| *c < 1.0 / 255.0),
+            format!("{image} {pixels:?}"),
+        );
+    }
+    let half = rgb("BakeHalfMetal");
+    let ratios: Vec<f64> = half
+        .iter()
+        .zip(&nospec)
+        .map(|(h, n)| to_linear(*h) / to_linear(*n))
+        .collect();
+    record(
+        &mut checks,
+        "engine_diffuse_half_metallic_scaled",
+        ratios.len() == 3 && ratios.iter().all(|r| (0.4..0.6).contains(r)),
+        format!("Metallic 0.5 / 0 linear {ratios:?}"),
+    );
+    record(
+        &mut checks,
+        "engine_combined_sees_light",
+        combined.len() == 3 && !near(&combined, &lit, 0.1),
+        format!("combined {combined:?} diffuse {lit:?}"),
+    );
+    let expected: Vec<f64> = base_color.iter().map(|c| to_srgb(*c)).collect();
+    record(
+        &mut checks,
+        "engine_diffuse_no_specular_is_base_color",
+        px["BakeNoSpec"][3] == "sRGB" && near(&nospec, &expected, 1.5 / 255.0),
+        format!(
+            "no specular {nospec:?} sRGB Base Color {expected:?} {}",
+            px["BakeNoSpec"]
+        ),
+    );
+    let ratios: Vec<f64> = lit
+        .iter()
+        .zip(base_color)
+        .map(|(c, b)| to_linear(*c) / b)
+        .collect();
+    let ok = ratios.len() == 3
+        && ratios.iter().all(|r| (0.9..0.99).contains(r))
+        && ratios.iter().all(|r| (r - ratios[0]).abs() < 0.03);
+    record(
+        &mut checks,
+        "engine_diffuse_specular_few_percent_darker",
+        ok,
+        format!("linear diffuse / Base Color {ratios:?}"),
+    );
+    mcp.ok("session", json!({"action": "close"}));
+
+    let passed: Vec<&str> = checks
+        .iter()
+        .filter(|c| c.1)
+        .map(|c| c.0.as_str())
+        .collect();
+    let failed: Vec<Value> = checks
+        .iter()
+        .filter(|c| !c.1)
+        .map(|c| json!({"check": c.0, "detail": c.2}))
+        .collect();
+    println!(
+        "T37_CHECKS {}",
+        json!({"passed": passed, "failed": failed, "total": checks.len()})
+    );
+    assert!(failed.is_empty(), "failed checks: {failed:#?}");
+}
