@@ -415,12 +415,28 @@ impl BlenderServer {
         progress: Option<Progress>,
     ) -> Result<CallToolResult, McpError> {
         let look = matches!(op, Op::Look(_));
+        let render = matches!(op, Op::Render(_));
         let reply = match self.call_with(op, progress).await {
             Ok(r) => r,
             Err(e) => return Ok(e),
         };
         let mut text = reply.text;
         let mut data = reply.data;
+        if render && let Some(mut d) = data.take() {
+            let remote = self.sessions.cfg.remote.is_some();
+            let (d, lines) = tokio::task::spawn_blocking(move || {
+                let why = "the files are on the remote Blender's machine";
+                let lines = crate::images::annotate_cells(&mut d, None, remote.then_some(why));
+                (d, lines)
+            })
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            data = Some(d);
+            for line in lines {
+                text.push('\n');
+                text.push_str(&line);
+            }
+        }
         let mut tiles: Vec<(String, Vec<u8>)> =
             reply.blobs.into_iter().map(|b| (b.name, b.bytes)).collect();
         if look && !tiles.is_empty() {
@@ -645,7 +661,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Final render with the scene's engine (or an override): blocking still or animation (action=run, default), or a background worker from a checkpoint (start, then status, image with optional crop, cell and pass, or cancel). cameras or viewpoints render as cells, passes (with light groups and exposure variants) go to a multilayer EXR or PNGs, skip_existing resumes. settings reads the effective configuration (fields picks groups) and warns about conflicts such as GPU without a compute device; configure applies the typed fields and raw scene paths in `settings` as one undo step, returning the changes, what the engine cannot take, warnings and the effective result. buffer lists the layers and passes of the last foreground render with size and min/max/mean, and with output writes them (or `passes`) as EXR or PNG files. post denoises, grades and makes exposure variants of saved images (files, globs) in a background Blender, reporting size, sha256 and noise of each output. For quick checks use look."
+        description = "Final render with the scene's engine (or an override): blocking still or animation (action=run, default), or a background worker from a checkpoint (start, then status, image with optional crop, cell and pass, or cancel). cameras or viewpoints render as cells, passes (with light groups and exposure variants) go to a multilayer EXR or PNGs, skip_existing resumes. settings reads the effective configuration (fields picks groups) and warns about conflicts such as GPU without a compute device; configure applies the typed fields and raw scene paths in `settings` as one undo step, returning the changes, what the engine cannot take, warnings and the effective result. buffer lists the layers and passes of the last foreground render with size and min/max/mean, and with output writes them (or `passes`) as EXR or PNG files. post denoises, grades and makes exposure variants of saved images (files, globs) in a background Blender, reporting size, sha256 and noise of each output. Output files report sha256 of their bytes and, for PNG, pixels_sha256 of the decoded samples at their stored bit depth and in stored order (EXIF orientation is hashed as a value, not applied) with size, sample format, colour chunks and the decompressed ICC profile; text, time and other EXIF metadata are left out, so pixel-identical renders match. It is an exact comparison of encoded samples, not a visual one: no colour conversion is applied. EXR, JPEG, movies, files past the per-call pixel budget and files changed since their sha256 get pixels_note instead (changed ones also current_sha256). status reports the pixel hash of the sha256 recorded when the cell finished; image re-reads the file and warns when it changed. For quick checks use look."
     )]
     async fn render(
         &self,
@@ -833,7 +849,24 @@ impl BlenderServer {
                 }
             }
             RenderAction::Status => match self.jobs.status(args.job_id.as_deref(), routed_pid()) {
-                Ok((text, data)) => {
+                Ok((mut text, mut data)) => {
+                    // One job's finished outputs get their pixel hashes, each
+                    // decoded once and then cached.
+                    if args.job_id.is_some() {
+                        let jobs = self.jobs.clone();
+                        let lines;
+                        (data, lines) = tokio::task::spawn_blocking(move || {
+                            let lines =
+                                crate::images::annotate_cells(&mut data, Some(&jobs.pixels), None);
+                            (data, lines)
+                        })
+                        .await
+                        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                        for line in lines {
+                            text.push('\n');
+                            text.push_str(&line);
+                        }
+                    }
                     let mut res = text_result(text);
                     res.structured_content = Some(data);
                     Ok(res)
@@ -876,11 +909,32 @@ impl BlenderServer {
                     Err(e) => return Ok(error_result(format!("reading {}: {e}", path.display()))),
                 };
                 let crop = args.crop;
-                let encoded = tokio::task::spawn_blocking(move || {
-                    crate::images::crop_preview(&bytes, crop, max_side)
+                // A preview made from an EXR or TIFF output is not that output.
+                let converted = data["source"]
+                    .as_str()
+                    .filter(|s| std::path::Path::new(s) != path)
+                    .map(String::from);
+                let (jobs, shown, recorded) = (self.jobs.clone(), path.clone(), sha.clone());
+                let (encoded, pixels) = tokio::task::spawn_blocking(move || {
+                    let mut budget = crate::images::PIXEL_BUDGET;
+                    let pixels = match converted {
+                        Some(source) => Err(format!(
+                            "the preview shown is converted from {source}; only PNG files get a pixel hash"
+                        )
+                        .into()),
+                        None => crate::images::pixels_of_bytes(
+                            &shown,
+                            &bytes,
+                            recorded.as_deref(),
+                            Some(&jobs.pixels),
+                            &mut budget,
+                        ),
+                    };
+                    (crate::images::crop_preview(&bytes, crop, max_side), pixels)
                 })
                 .await
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                crate::images::annotate(&mut data, &pixels);
                 match encoded {
                     Ok((jpeg, full, prev)) => {
                         let rect = crop.map_or([0, 0, full[0], full[1]], |c| {
@@ -918,9 +972,20 @@ impl BlenderServer {
                                 rect[3],
                                 prev[0],
                                 prev[1],
-                                sha.as_deref()
-                                    .map(|s| format!(", sha256={s}"))
-                                    .unwrap_or_default()
+                                match (&pixels, sha.as_deref()) {
+                                    // The file on disk is not the one the job recorded.
+                                    (Err(skip), Some(s)) if skip.current_sha256.is_some() =>
+                                        format!(
+                                            ", recorded sha256={s}. WARNING: {}; the preview shows the file as it is now and it has no pixels_sha256",
+                                            skip.note
+                                        ),
+                                    (_, Some(s)) => format!(
+                                        ", sha256={s}, {}",
+                                        crate::images::pixels_text(&pixels)
+                                    ),
+                                    (_, None) =>
+                                        format!(", {}", crate::images::pixels_text(&pixels)),
+                                }
                             )),
                             ContentBlock::image(
                                 base64::engine::general_purpose::STANDARD.encode(jpeg),
