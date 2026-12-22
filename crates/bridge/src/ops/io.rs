@@ -1449,40 +1449,49 @@ pub fn file(py: Python<'_>, a: &FileArgs) -> OpResult {
             }
             let copy = a.action == FileAction::SaveCopy;
             if a.atomic {
-                let checked = atomic_save(py, a, path)?;
+                let (checked, replaced) = atomic_save(py, a, path)?;
                 if !copy {
                     // Adopt the path as the working file. Blender writes
                     // through its own temporary file, so a failure here
                     // still leaves the verified copy in place.
-                    call_op(
-                        py,
-                        "wm.save_as_mainfile",
-                        &kwargs!(py, "filepath" => path, "copy" => false),
-                    )?;
+                    if let Err(e) = adopt(py, path) {
+                        return Err(not_adopted(py, path, &replaced, e));
+                    }
                     crate::runtime::set_dirty(false);
                 }
+                let backup = replaced.backup.clone();
                 let checked = if copy {
                     checked
                 } else {
                     inspect_blend(py, path)?
                 };
                 let text = format!(
-                    "{} {path} atomically ({}, {} header, sha256 {}){}.",
+                    "{} {path} atomically ({}, {} header, sha256 {}){}{}{}.",
                     if copy { "Saved a copy to" } else { "Saved as" },
                     human_size(checked.size),
                     checked.header,
                     checked.sha256,
+                    match &backup {
+                        Some(b) => format!("; the previous file is kept as {b}"),
+                        None => String::new(),
+                    },
                     if copy {
                         "; the working file is unchanged"
                     } else {
                         ""
-                    }
+                    },
+                    replaced
+                        .notes
+                        .iter()
+                        .map(|n| format!("; {n}"))
+                        .collect::<String>()
                 );
                 return Ok(Reply {
                     text,
                     data: Some(json!({
                         "path": path,
                         "atomic": true,
+                        "backup": backup,
                         "size_bytes": checked.size,
                         "header": checked.header,
                         "sha256": checked.sha256,
@@ -1601,29 +1610,621 @@ fn compressed_magic(py: Python<'_>, kind: &str, head: &[u8], path: &str) -> Resu
     Ok(())
 }
 
-/// Writes a copy of the scene to `<path>.tmp.<pid>.blend`, checks it and
-/// renames it over `path`. Whatever fails, an existing `path` is untouched.
-fn atomic_save(py: Python<'_>, a: &FileArgs, path: &str) -> Result<BlendFile, OpErr> {
-    let tmp = format!("{path}.tmp.{}.blend", std::process::id());
+/// Counter that makes this process's temporary names unique per attempt.
+static ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether anything at all exists at `path`. Any error other than "not
+/// found" is unknown state, not absence.
+fn exists(path: &str) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("cannot check {path}: {e}")),
+    }
+}
+
+/// A name beside `path` that nothing uses yet, for this attempt only. For a
+/// .blend name, the backup Blender could make of it is free as well.
+fn fresh_sibling(path: &str, suffix: &str) -> Result<String, String> {
+    for _ in 0..1000 {
+        let n = ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("{path}.tmp.{}.{n}{suffix}", std::process::id());
+        if !exists(&name)? && !exists(&format!("{name}1"))? {
+            return Ok(name);
+        }
+    }
+    Err(format!("cannot find a free temporary name beside {path}"))
+}
+
+/// Blender's Save Versions preference: how many backups (`<path>1`,
+/// `<path>2`, ...) a save over an existing file keeps.
+fn save_versions(py: Python<'_>) -> Result<u32, OpErr> {
+    let n: i64 = bpy(py)?
+        .path("context.preferences.filepaths.save_version")?
+        .extract()?;
+    Ok(n.clamp(0, 32) as u32)
+}
+
+/// The file operations a replace performs, so that tests can fail any one.
+struct Fs<'a> {
+    link: &'a dyn Fn(&str, &str) -> std::io::Result<()>,
+    rename: &'a dyn Fn(&str, &str) -> std::io::Result<()>,
+    remove: &'a dyn Fn(&str) -> std::io::Result<()>,
+}
+
+fn hard_link(from: &str, to: &str) -> std::io::Result<()> {
+    std::fs::hard_link(from, to)
+}
+
+fn rename(from: &str, to: &str) -> std::io::Result<()> {
+    std::fs::rename(from, to)
+}
+
+fn remove(path: &str) -> std::io::Result<()> {
+    std::fs::remove_file(path)
+}
+
+const REAL_FS: Fs<'static> = Fs {
+    link: &hard_link,
+    rename: &rename,
+    remove: &remove,
+};
+
+/// What replacing `path` involves, checked before anything is written.
+struct Replace {
+    /// `path` is an existing file whose content must survive as `<path>1`.
+    keep: bool,
+    /// The renames that move the backups up one number, in order. A `None`
+    /// destination is the oldest backup, which Save Versions no longer
+    /// keeps: it waits under a temporary name until the save is in place.
+    rotate: Vec<(String, Option<String>)>,
+}
+
+fn backup_name(path: &str, n: u32) -> String {
+    format!("{path}{n}")
+}
+
+/// Checks `path` and the backups a save would move, and plans the moves the
+/// way Blender's Save Versions does: from the top down `<path>{n-1}`
+/// becomes `<path>{n}`, a missing backup leaves the one above it alone,
+/// and `<path>1` is freed for the previous file.
+fn plan_replace(path: &str, versions: u32) -> Result<Replace, OpErr> {
+    let refuse = |what: String| invalid(format!("{what}; nothing was saved"));
+    // Ok(false) when nothing is there; refused unless a plain, writable file.
+    let regular = |p: &str| match std::fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_file() => {
+            if m.permissions().readonly() {
+                Err(refuse(format!("{p} is read-only")))
+            } else {
+                Ok(true)
+            }
+        }
+        Ok(_) => Err(refuse(format!("{p} exists but is not a regular file"))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(refuse(format!("cannot check {p}: {e}"))),
+    };
+    let mut plan = Replace {
+        keep: regular(path)? && versions > 0,
+        rotate: Vec::new(),
+    };
+    if !plan.keep {
+        return Ok(plan);
+    }
+    // used[n]: whether <path>{n} is taken at this point of the rotation.
+    let mut used = vec![false];
+    for n in 1..=versions {
+        used.push(exists(&backup_name(path, n)).map_err(refuse)?);
+    }
+    let mut moved = |from: String, to: Option<String>| -> Result<(), OpErr> {
+        if !regular(&from)? {
+            return Err(refuse(format!("{from} disappeared while planning")));
+        }
+        plan.rotate.push((from, to));
+        Ok(())
+    };
+    for n in (2..=versions as usize).rev() {
+        if used[n - 1] {
+            if used[n] {
+                moved(backup_name(path, n as u32), None)?;
+            }
+            moved(
+                backup_name(path, n as u32 - 1),
+                Some(backup_name(path, n as u32)),
+            )?;
+            used[n] = true;
+            used[n - 1] = false;
+        }
+    }
+    if used[1] {
+        moved(backup_name(path, 1), None)?;
+    }
+    Ok(plan)
+}
+
+/// Copies `from` to `to`, which must not exist yet; removes a partial copy.
+fn copy_new(from: &str, to: &str) -> std::io::Result<()> {
+    let mut src = std::fs::File::open(from)?;
+    let mut dst = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    let done = std::io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all());
+    drop(dst);
+    if done.is_err() {
+        let _ = std::fs::remove_file(to);
+    }
+    done
+}
+
+/// A replace that went through.
+struct Replaced {
+    /// Where the previous file is kept, if it was.
+    backup: Option<String>,
+    /// Things worth knowing that did not stop the save.
+    notes: Vec<String>,
+}
+
+/// Enough of a file's identity to tell it from another file later put at
+/// the same name: its length and modification time, and the file system's
+/// own ID for it (device and inode on Unix; volume serial and file ID on
+/// Windows). A rename or a hard link keeps all of them. The creation time
+/// is not used: Windows file-name tunneling gives a file renamed to a
+/// recently vacated name that name's old creation time.
+#[derive(Clone, Debug, PartialEq)]
+struct Identity {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    inode: (u64, u64),
+    #[cfg(windows)]
+    file_id: (u64, u128),
+}
+
+/// The identity of the file at `path` itself (a link is not followed). Not
+/// a regular file, or anything that cannot be read, is an error.
+fn identity(path: &str) -> std::io::Result<Identity> {
+    let m = std::fs::symlink_metadata(path)?;
+    if !m.file_type().is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        (m.dev(), m.ino())
+    };
+    Ok(Identity {
+        len: m.len(),
+        modified: m.modified().ok(),
+        #[cfg(unix)]
+        inode,
+        #[cfg(windows)]
+        file_id: windows_file_id(path)?,
+    })
+}
+
+/// The volume serial number and file ID of `path` itself.
+///
+/// The file is opened for its attributes only, sharing read, write and
+/// delete, so the check neither reads the file nor stops another program
+/// from using, renaming or deleting it; a reparse point (a link) is opened
+/// as itself, not followed. The 128-bit ID (FileIdInfo) is used where the
+/// file system provides it, as ReFS needs; otherwise the 64-bit file index.
+/// Both stay the same across a rename on NTFS and ReFS. On FAT and exFAT the
+/// index can change with a rename: such a file then counts as not this
+/// save's, so recovery leaves it where it is and reports it, never deletes
+/// it. Any failure is an error, which callers treat the same way.
+#[cfg(windows)]
+fn windows_file_id(path: &str) -> std::io::Result<(u64, u128)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo,
+        GetFileInformationByHandle, GetFileInformationByHandleEx,
+    };
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let handle = file.as_raw_handle();
+    let mut info = FILE_ID_INFO {
+        VolumeSerialNumber: 0,
+        FileId: Default::default(),
+    };
+    // SAFETY: `handle` is open for as long as `file` lives, and `info` is a
+    // FILE_ID_INFO of exactly the size passed.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok != 0 {
+        let id = u128::from_le_bytes(info.FileId.Identifier);
+        return Ok((info.VolumeSerialNumber, id));
+    }
+    // SAFETY: as above; an all-zero BY_HANDLE_FILE_INFORMATION is valid.
+    let mut by_handle: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(handle, &mut by_handle) } != 0 {
+        let index =
+            (u128::from(by_handle.nFileIndexHigh) << 32) | u128::from(by_handle.nFileIndexLow);
+        return Ok((u64::from(by_handle.dwVolumeSerialNumber), index));
+    }
+    Err(std::io::Error::last_os_error())
+}
+
+/// What a check of a file this save put somewhere found.
+enum Check {
+    /// It is still that file.
+    Ours,
+    /// Nothing is there any more.
+    Gone,
+    /// Something else is there.
+    Other,
+    /// It could not be checked; treated as not this save's.
+    Unknown(String),
+}
+
+/// Whether `path` still holds the file this save put there.
+fn check(path: &str, id: &Identity) -> Check {
+    match identity(path) {
+        Ok(now) if now == *id => Check::Ours,
+        Ok(_) => Check::Other,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Check::Gone,
+        Err(_) if std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_file()) => {
+            Check::Other
+        }
+        Err(e) => Check::Unknown(e.to_string()),
+    }
+}
+
+fn holds(path: &str, id: &Identity) -> bool {
+    matches!(check(path, id), Check::Ours)
+}
+
+/// Whether two files have the same bytes, or why that could not be read.
+fn same_bytes(a: &str, b: &str) -> Result<bool, String> {
+    let open = |p: &str| {
+        std::fs::File::open(p)
+            .map(std::io::BufReader::new)
+            .map_err(|e| format!("cannot read {p}: {e}"))
+    };
+    let (mut x, mut y) = (open(a)?, open(b)?);
+    let (mut bx, mut by) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    let fail = |p: &str, e: std::io::Error| format!("cannot read {p}: {e}");
+    loop {
+        let n = x.read(&mut bx).map_err(|e| fail(a, e))?;
+        if n == 0 {
+            return Ok(y.read(&mut by[..1]).map_err(|e| fail(b, e))? == 0);
+        }
+        match y.read_exact(&mut by[..n]) {
+            Ok(()) if bx[..n] == by[..n] => {}
+            Ok(()) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(e) => return Err(fail(b, e)),
+        }
+    }
+}
+
+/// A file this save moved, and what it was.
+struct Moved {
+    from: String,
+    to: String,
+    id: Identity,
+}
+
+/// Moves the checked `tmp` over `path`. When the plan says so, the file it
+/// replaces becomes `<path>1` and the older backups move up one number.
+/// Every move comes before `tmp` takes the place of `path`. If a step
+/// fails, `path` is not replaced and the moves are undone in reverse, but
+/// only for a file that is still the one this save moved, and never over
+/// another file. Nothing is deleted except this save's own spare copy and,
+/// once the save is in place, the backup Save Versions no longer keeps,
+/// each only while it is still that same file. The error says what this
+/// save undid and what it could not, without claiming anything about the
+/// rest of the folder.
+fn replace_keeping_backup(
+    tmp: &str,
+    path: &str,
+    plan: &Replace,
+    fs: &Fs<'_>,
+) -> Result<Replaced, OpErr> {
+    let commit =
+        || (fs.rename)(tmp, path).map_err(|e| format!("cannot move {tmp} over {path}: {e}"));
+    if !plan.keep {
+        commit().map_err(|e| invalid(format!("{e}; nothing was saved")))?;
+        return Ok(Replaced {
+            backup: None,
+            notes: Vec::new(),
+        });
+    }
+    let first = backup_name(path, 1);
+    // A second name for the current file, so that it is never missing.
+    let prev =
+        fresh_sibling(path, ".prev").map_err(|e| invalid(format!("{e}; nothing was saved")))?;
+    if (fs.link)(path, &prev).is_err() {
+        copy_new(path, &prev).map_err(|e| {
+            invalid(format!(
+                "cannot keep a copy of {path} as {prev}: {e}; nothing was saved"
+            ))
+        })?;
+    }
+    let spare = match identity(&prev) {
+        Ok(id) => id,
+        Err(e) => {
+            return Err(invalid(format!(
+                "cannot check the spare copy of {path} at {prev}: {e}; nothing was saved, \
+                 and {prev} was left as it is"
+            )));
+        }
+    };
+    let mut done: Vec<Moved> = Vec::new();
+    let mut dropped: Vec<usize> = Vec::new();
+    let mut spare_at_first = false;
+    let result = (|| -> Result<(), String> {
+        let mv = |from: &str, to: &str| -> Result<Identity, String> {
+            let id = identity(from).map_err(|e| format!("cannot check {from}: {e}"))?;
+            if exists(to)? {
+                return Err(format!("{to} appeared during the save"));
+            }
+            (fs.rename)(from, to).map_err(|e| format!("cannot move {from} to {to}: {e}"))?;
+            Ok(id)
+        };
+        for (from, to) in &plan.rotate {
+            let to = match to {
+                Some(t) => t.clone(),
+                None => {
+                    dropped.push(done.len());
+                    fresh_sibling(path, ".old")?
+                }
+            };
+            let id = mv(from, &to)?;
+            done.push(Moved {
+                from: from.clone(),
+                to,
+                id,
+            });
+        }
+        mv(&prev, &first)?;
+        spare_at_first = true;
+        commit()
+    })();
+    if let Err(cause) = result {
+        return Err(invalid(undo_replace(
+            path,
+            &prev,
+            &spare,
+            spare_at_first,
+            &done,
+            fs,
+            &cause,
+        )));
+    }
+    let mut notes = Vec::new();
+    for i in dropped {
+        let old = &done[i];
+        match check(&old.to, &old.id) {
+            Check::Ours => {
+                if let Err(e) = (fs.remove)(&old.to) {
+                    notes.push(format!(
+                        "the backup that Save Versions no longer keeps stays at {} ({e})",
+                        old.to
+                    ));
+                }
+            }
+            Check::Gone => {}
+            Check::Other => notes.push(format!(
+                "{} no longer holds the oldest backup, set aside from {}, so it was left as it is",
+                old.to, old.from
+            )),
+            Check::Unknown(e) => notes.push(format!(
+                "could not verify that {} still holds the oldest backup, set aside from {} ({e}), \
+                 so it was left as it is",
+                old.to, old.from
+            )),
+        }
+    }
+
+    Ok(Replaced {
+        backup: Some(first),
+        notes,
+    })
+}
+
+/// After a failed replace: undoes what this save did, as far as it safely
+/// can, and returns the error describing exactly that.
+fn undo_replace(
+    path: &str,
+    prev: &str,
+    spare: &Identity,
+    spare_at_first: bool,
+    done: &[Moved],
+    fs: &Fs<'_>,
+    cause: &str,
+) -> String {
+    let first = backup_name(path, 1);
+    let mut stuck = Vec::new();
+    // `path` was not replaced, so its spare copy is not needed anywhere. It
+    // is removed only while it is still that file, with the same bytes as
+    // `path`: removing it then loses nothing.
+    let mut spare_note = None;
+    let at = if spare_at_first { first.as_str() } else { prev };
+    let not_ours = || {
+        format!("{at} no longer holds this save's spare copy of {path}, so it was left as it is")
+    };
+    let unverified = |e: &str| {
+        format!(
+            "could not verify that {at} still holds this save's spare copy of {path} ({e}), \
+             so it was left as it is"
+        )
+    };
+    let problem = match check(at, spare) {
+        Check::Gone => None,
+        Check::Other => Some(not_ours()),
+        Check::Unknown(e) => Some(unverified(&e)),
+        Check::Ours => match same_bytes(at, path) {
+            Ok(true) => (fs.remove)(at)
+                .err()
+                .map(|e| format!("a spare copy of {path} stays at {at} ({e})")),
+            Ok(false) => Some(not_ours()),
+            Err(e) => Some(unverified(&e)),
+        },
+    };
+    if let Some(p) = problem {
+        // At <path>1 it blocks the backup that belongs there.
+        if spare_at_first {
+            stuck.push(p);
+        } else {
+            spare_note = Some(p);
+        }
+    }
+    for m in done.iter().rev() {
+        let back = match check(&m.to, &m.id) {
+            Check::Gone | Check::Other => Err(format!("{} no longer holds it", m.to)),
+            Check::Unknown(e) => Err(format!(
+                "could not verify that {} still holds it: {e}",
+                m.to
+            )),
+            Check::Ours => match exists(&m.from) {
+                Ok(false) => (fs.rename)(&m.to, &m.from).map_err(|e| e.to_string()),
+                Ok(true) => Err(format!("{} is taken", m.from)),
+                Err(e) => Err(e),
+            },
+        };
+        if let Err(e) = back {
+            stuck.push(format!(
+                "the backup {} was moved to {} and could not be put back ({e})",
+                m.from, m.to
+            ));
+        }
+    }
+    let moves = done.len() + usize::from(spare_at_first);
+    let mut msg = format!("{cause}; nothing was saved and {path} was not replaced");
+    if moves == 0 {
+        msg.push_str("; no backup had been moved yet");
+    } else if stuck.is_empty() {
+        msg.push_str(&format!(
+            "; the {moves} move(s) this save had made among the backups were undone"
+        ));
+    } else {
+        msg.push_str(&format!(
+            "; not every move this save made could be undone: {}",
+            stuck.join("; ")
+        ));
+    }
+    if let Some(note) = spare_note {
+        msg.push_str(&format!("; separately, {note}"));
+    }
+    msg
+}
+
+/// Writes a copy of the scene to a temporary file beside `path`, checks it
+/// and renames it over `path`, keeping the file it replaces as a backup.
+/// If this fails, `path` is not replaced; the error says what happened to
+/// the backups.
+fn atomic_save(py: Python<'_>, a: &FileArgs, path: &str) -> Result<(BlendFile, Replaced), OpErr> {
+    let versions = save_versions(py)?;
+    // Refuse before Blender writes anything if the backups are in the way.
+    plan_replace(path, versions)?;
+    let tmp =
+        fresh_sibling(path, ".blend").map_err(|e| invalid(format!("{e}; nothing was saved")))?;
+    let mut written = None;
     let result = (|| {
         let kw = kwargs!(py, "filepath" => tmp.as_str(), "copy" => true);
         run_save(py, a, "wm.save_as_mainfile", &kw, &tmp)?;
+        written = identity(&tmp).ok();
         let checked = inspect_blend(py, &tmp).map_err(|e| {
             invalid(format!(
                 "the temporary save failed its check: {}",
                 e.message(py)
             ))
         })?;
-        std::fs::rename(&tmp, path)
-            .map_err(|e| invalid(format!("cannot move {tmp} over {path}: {e}")))?;
-        Ok(checked)
+        // The folder may have changed during the save: plan again.
+        let plan = plan_replace(path, versions)?;
+        let replaced = replace_keeping_backup(&tmp, path, &plan, &REAL_FS)?;
+        Ok((checked, replaced))
     })();
-    if result.is_err() {
+    // Remove the temporary file only while it is the one Blender wrote.
+    if result.is_err()
+        && let Some(id) = &written
+        && holds(&tmp, id)
+    {
         let _ = std::fs::remove_file(&tmp);
     }
-    // Blender keeps a backup of a file it overwrites; the temporary file never needs one.
-    let _ = std::fs::remove_file(format!("{tmp}1"));
     result
+}
+
+/// The message for a save that is in place but did not become the working
+/// file: what is on disk now and how to carry on without losing a backup.
+fn not_adopted_message(
+    path: &str,
+    replaced: &Replaced,
+    cause: &str,
+    working: &str,
+    dirty: bool,
+) -> String {
+    let (kept, again) = match replaced.backup.as_deref() {
+        Some(b) => (
+            format!(" and the previous file is kept as {b}"),
+            format!("; saving to {path} again would move {b} up and could push it out"),
+        ),
+        None => (String::new(), String::new()),
+    };
+    let unsaved = if dirty {
+        ", with its changes unsaved"
+    } else {
+        ""
+    };
+    let notes: String = replaced
+        .notes
+        .iter()
+        .map(|n| format!(" Also, {n}."))
+        .collect();
+    format!(
+        "{path} was saved{kept}, but Blender could not make it the working file: {}. \
+         The working file is still {working}{unsaved}. {path} holds this scene: open it \
+         to carry on from there{again}.{notes}",
+        cause.trim_end()
+    )
+}
+
+fn not_adopted(py: Python<'_>, path: &str, replaced: &Replaced, e: OpErr) -> OpErr {
+    let cause = e.message(py);
+    let working = (|| -> PyResult<String> { bpy(py)?.path("data.filepath")?.extract() })()
+        .ok()
+        .filter(|w| !w.is_empty())
+        .unwrap_or_else(|| "<never saved>".into());
+    invalid(not_adopted_message(
+        path,
+        replaced,
+        &cause,
+        &working,
+        crate::runtime::is_dirty(py),
+    ))
+}
+
+/// Makes `path`, already written and checked, the working file. Blender
+/// writes it once more, so Save Versions is off meanwhile: that write must
+/// not push out the backup just kept. The preferences are restored either way.
+fn adopt(py: Python<'_>, path: &str) -> Result<(), OpErr> {
+    let prefs = bpy(py)?.path("context.preferences")?;
+    let paths = bpy(py)?.path("context.preferences.filepaths")?;
+    let mut saved = Saved::default();
+    let res = (|| -> Result<(), OpErr> {
+        let _ = saved.remember(&prefs, "is_dirty");
+        saved.set(&paths, "save_version", 0)?;
+        call_op(
+            py,
+            "wm.save_as_mainfile",
+            &kwargs!(py, "filepath" => path, "copy" => false),
+        )?;
+        Ok(())
+    })();
+    saved.restore();
+    res
 }
 
 /// Python run by the cold-reopen Blender once it has loaded the file.
@@ -1864,4 +2465,816 @@ pub fn undo(py: Python<'_>, a: &UndoArgs) -> OpResult {
         None => text.push_str("\nNo tracked change in the scene."),
     }
     Ok(Reply::text(text))
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+
+    /// A fresh, empty folder for one test.
+    fn folder(name: &str) -> PathBuf {
+        let n = ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("bmcp_backup_{name}_{}_{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn contents(dir: &Path) -> BTreeMap<String, String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                let name = e.file_name().to_string_lossy().into_owned();
+                (name, std::fs::read_to_string(e.path()).unwrap())
+            })
+            .collect()
+    }
+
+    fn expected(list: &[(&str, &str)]) -> BTreeMap<String, String> {
+        list.iter()
+            .map(|(n, t)| (n.to_string(), t.to_string()))
+            .collect()
+    }
+
+    fn files(dir: &Path, list: &[(&str, &str)]) -> BTreeMap<String, String> {
+        for (name, text) in list {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        expected(list)
+    }
+
+    fn message(e: OpErr) -> String {
+        match e {
+            OpErr::Fail(f) => f.message,
+            OpErr::Py(_) => "a Python error".into(),
+        }
+    }
+
+    /// Saves "NEW" over a.blend with `versions` and the given file system.
+    fn save(dir: &Path, versions: u32, fs: &Fs<'_>) -> Result<Replaced, OpErr> {
+        let path = dir.join("a.blend").to_string_lossy().into_owned();
+        let tmp = dir.join("staged").to_string_lossy().into_owned();
+        std::fs::write(&tmp, "NEW").unwrap();
+        let plan = plan_replace(&path, versions)?;
+        replace_keeping_backup(&tmp, &path, &plan, fs)
+    }
+
+    const HISTORY: [(&str, &str); 4] = [
+        ("a.blend", "OLD"),
+        ("a.blend1", "B1"),
+        ("a.blend2", "B2"),
+        ("a.blend3", "B3"),
+    ];
+
+    #[test]
+    fn rotates_every_kept_version_up_and_drops_the_oldest() {
+        let dir = folder("rotate");
+        files(&dir, &HISTORY);
+        let done = save(&dir, 3, &REAL_FS).unwrap_or_else(|e| panic!("{}", message(e)));
+        assert!(done.notes.is_empty(), "{:?}", done.notes);
+        let want = expected(&[
+            ("a.blend", "NEW"),
+            ("a.blend1", "OLD"),
+            ("a.blend2", "B1"),
+            ("a.blend3", "B2"),
+        ]);
+        assert_eq!(contents(&dir), want);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_backup_leaves_the_one_above_it_alone() {
+        let dir = folder("gap");
+        files(&dir, &[("a.blend", "OLD"), ("a.blend3", "B3")]);
+        // Not moved, so not checked: a read-only backup past the gap is fine.
+        let b3 = dir.join("a.blend3");
+        let mut ro = std::fs::metadata(&b3).unwrap().permissions();
+        ro.set_readonly(true);
+        std::fs::set_permissions(&b3, ro).unwrap();
+        save(&dir, 3, &REAL_FS).unwrap_or_else(|e| panic!("{}", message(e)));
+        let want = expected(&[("a.blend", "NEW"), ("a.blend1", "OLD"), ("a.blend3", "B3")]);
+        assert_eq!(contents(&dir), want);
+        let mut rw = std::fs::metadata(&b3).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        rw.set_readonly(false);
+        std::fs::set_permissions(&b3, rw).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_backup_that_cannot_move_is_refused_before_anything_changes() {
+        let dir = folder("refuse");
+        let before = files(&dir, &HISTORY);
+        let b1 = dir.join("a.blend1");
+        let mut ro = std::fs::metadata(&b1).unwrap().permissions();
+        ro.set_readonly(true);
+        std::fs::set_permissions(&b1, ro).unwrap();
+        let path = dir.join("a.blend").to_string_lossy().into_owned();
+        let err = message(plan_replace(&path, 3).err().expect("refused"));
+        assert!(err.contains("a.blend1 is read-only"), "{err}");
+        assert_eq!(contents(&dir), before);
+        let mut rw = std::fs::metadata(&b1).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        rw.set_readonly(false);
+        std::fs::set_permissions(&b1, rw).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn copies_the_previous_file_when_it_cannot_be_linked() {
+        let dir = folder("copy");
+        files(&dir, &HISTORY);
+        let no_links = |_: &str, _: &str| Err(std::io::Error::other("no links here"));
+        let fs = Fs {
+            link: &no_links,
+            rename: &rename,
+            ..REAL_FS
+        };
+        save(&dir, 1, &fs).unwrap_or_else(|e| panic!("{}", message(e)));
+        let c = contents(&dir);
+        assert_eq!(
+            (c["a.blend"].as_str(), c["a.blend1"].as_str()),
+            ("NEW", "OLD")
+        );
+        assert_eq!(c.len(), 4, "{c:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Fails rename number `fail` and, with `stay`, every rename after it.
+    fn failing(
+        calls: &Cell<usize>,
+        fail: usize,
+        stay: bool,
+    ) -> impl Fn(&str, &str) -> std::io::Result<()> {
+        move |from, to| {
+            let n = calls.get();
+            calls.set(n + 1);
+            if n == fail || (stay && n > fail) {
+                Err(std::io::Error::other(format!("injected failure {n}")))
+            } else {
+                std::fs::rename(from, to)
+            }
+        }
+    }
+
+    #[test]
+    fn any_failed_move_leaves_the_file_and_every_backup_as_they_were() {
+        for versions in [1, 2, 3, 4] {
+            // Count the renames of a save that goes through.
+            let dir = folder("count");
+            files(&dir, &HISTORY);
+            let calls = Cell::new(0);
+            let counting = failing(&calls, usize::MAX, false);
+            let fs = Fs {
+                link: &hard_link,
+                rename: &counting,
+                ..REAL_FS
+            };
+            save(&dir, versions, &fs).unwrap_or_else(|e| panic!("{}", message(e)));
+            let total = calls.get();
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(total >= 2, "versions {versions}: {total} renames");
+            for fail in 0..total {
+                let dir = folder("fail");
+                let mut before = files(&dir, &HISTORY);
+                let calls = Cell::new(0);
+                let broken = failing(&calls, fail, false);
+                let fs = Fs {
+                    link: &hard_link,
+                    rename: &broken,
+                    ..REAL_FS
+                };
+                let err = message(save(&dir, versions, &fs).err().expect("fails"));
+                assert!(
+                    err.contains("nothing was saved")
+                        && (err.contains("were undone")
+                            || err.contains("no backup had been moved")),
+                    "versions {versions}, rename {fail}: {err}"
+                );
+                // The staged file is the caller's to remove.
+                before.insert("staged".into(), "NEW".into());
+                assert_eq!(
+                    contents(&dir),
+                    before,
+                    "versions {versions}, rename {fail}: {err}"
+                );
+                std::fs::remove_dir_all(&dir).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn when_undoing_fails_too_the_error_says_where_each_backup_is() {
+        let dir = folder("stuck");
+        files(&dir, &HISTORY);
+        // Renames 0-2 rotate (B3 aside, B2 up, B1 up); 3 fails and so does
+        // every undo after it.
+        let calls = Cell::new(0);
+        let broken = failing(&calls, 3, true);
+        let fs = Fs {
+            link: &hard_link,
+            rename: &broken,
+            ..REAL_FS
+        };
+        let err = message(save(&dir, 3, &fs).err().expect("fails"));
+        assert!(err.contains("nothing was saved"), "{err}");
+        assert!(
+            err.contains("not every move this save made could be undone"),
+            "{err}"
+        );
+        let c = contents(&dir);
+        assert_eq!(c["a.blend"], "OLD", "{err}");
+        // Every version still exists, under the name the error gives.
+        for (name, text) in [("a.blend1", "B1"), ("a.blend2", "B2"), ("a.blend3", "B3")] {
+            let (now, _) = c.iter().find(|(_, t)| *t == text).expect(text);
+            let at = dir.join(now).to_string_lossy().into_owned();
+            assert!(
+                err.contains(&format!("{name} was moved to {at}")),
+                "{name} -> {now}: {err}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_appears_in_the_way_is_neither_replaced_nor_lost() {
+        let dir = folder("race");
+        files(&dir, &[("a.blend", "OLD"), ("a.blend1", "B1")]);
+        let first = dir.join("a.blend1");
+        // Right after a.blend1 is set aside, another program writes a.blend1.
+        let calls = Cell::new(0);
+        let racing = |from: &str, to: &str| {
+            let n = calls.get();
+            calls.set(n + 1);
+            std::fs::rename(from, to)?;
+            if n == 0 {
+                std::fs::write(&first, "INTRUDER").unwrap();
+            }
+            Ok(())
+        };
+        let fs = Fs {
+            link: &hard_link,
+            rename: &racing,
+            ..REAL_FS
+        };
+        let err = message(save(&dir, 1, &fs).err().expect("fails"));
+        assert!(err.contains("appeared during the save"), "{err}");
+        let c = contents(&dir);
+        assert_eq!(c["a.blend"], "OLD", "{err}");
+        assert_eq!(c["a.blend1"], "INTRUDER", "{err}");
+        // B1 could not go back over it: it is kept, and the error says where.
+        let (now, _) = c.iter().find(|(_, t)| *t == "B1").expect("B1 kept");
+        let at = dir.join(now).to_string_lossy().into_owned();
+        assert!(
+            err.contains(&format!("a.blend1 was moved to {at}")),
+            "{err}"
+        );
+        assert_eq!(c.len(), 4, "{c:?}"); // a.blend, a.blend1, B1's name, staged
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_spare_copy_that_cannot_be_removed_is_reported_apart_from_the_backups() {
+        let dir = folder("spare_seam");
+        let before = files(&dir, &HISTORY);
+        let calls = Cell::new(0);
+        let first_fails = failing(&calls, 0, false);
+        let keep = |_: &str| Err(std::io::Error::other("held open"));
+        let fs = Fs {
+            link: &hard_link,
+            rename: &first_fails,
+            remove: &keep,
+        };
+        let err = message(save(&dir, 3, &fs).err().expect("fails"));
+        assert!(err.contains("no backup had been moved yet"), "{err}");
+        assert!(err.contains("; separately, a spare copy of"), "{err}");
+        assert!(!err.contains("could not be undone"), "{err}");
+        let mut c = contents(&dir);
+        let spare: Vec<String> = c.keys().filter(|k| k.ends_with(".prev")).cloned().collect();
+        assert_eq!(spare.len(), 1, "{c:?}");
+        assert!(err.contains(&spare[0]), "{err}");
+        c.remove(&spare[0]);
+        c.remove("staged");
+        assert_eq!(c, before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_dropped_backup_is_removed_only_while_it_is_the_same_file() {
+        let dir = folder("dropped");
+        files(&dir, &[("a.blend", "OLD"), ("a.blend1", "B1")]);
+        // Once B1 is set aside, someone puts a file of their own at its
+        // temporary name.
+        let calls = Cell::new(0);
+        let replace_old = |n: usize, _: &str, to: &str| {
+            if n == 0 {
+                // Same length, and late enough for a new modification time.
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::fs::remove_file(to).unwrap();
+                std::fs::write(to, "S1").unwrap();
+            }
+        };
+        let renames = meddling(&calls, usize::MAX, &replace_old);
+        let fs = Fs {
+            link: &hard_link,
+            rename: &renames,
+            ..REAL_FS
+        };
+        let done = save(&dir, 1, &fs).unwrap_or_else(|e| panic!("{}", message(e)));
+        let c = contents(&dir);
+        assert_eq!(
+            (c["a.blend"].as_str(), c["a.blend1"].as_str()),
+            ("NEW", "OLD")
+        );
+        assert!(c.values().any(|t| t == "S1"), "{c:?}");
+        assert!(
+            done.notes.iter().any(|n| n.contains("left as it is")),
+            "{:?}",
+            done.notes
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_dropped_backup_that_cannot_be_removed_is_a_note() {
+        let dir = folder("dropped_stays");
+        files(&dir, &[("a.blend", "OLD"), ("a.blend1", "B1")]);
+        let keep = |_: &str| Err(std::io::Error::other("held open"));
+        let fs = Fs {
+            link: &hard_link,
+            rename: &rename,
+            remove: &keep,
+        };
+        let done = save(&dir, 1, &fs).unwrap_or_else(|e| panic!("{}", message(e)));
+        assert!(
+            done.notes
+                .iter()
+                .any(|n| n.contains("no longer keeps stays at")),
+            "{:?}",
+            done.notes
+        );
+        assert!(contents(&dir).values().any(|t| t == "B1"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_adoption_error_reports_unsaved_changes_and_notes_only_when_there() {
+        let kept = Replaced {
+            backup: Some("a.blend1".into()),
+            notes: vec!["the backup that Save Versions no longer keeps stays at x.old".into()],
+        };
+        let dirty = not_adopted_message("a.blend", &kept, "boom\n", "w.blend", true);
+        assert!(
+            dirty.contains("still w.blend, with its changes unsaved."),
+            "{dirty}"
+        );
+        assert!(
+            dirty.contains("Also, the backup that Save Versions no longer keeps stays at x.old."),
+            "{dirty}"
+        );
+        assert!(
+            dirty.contains("the previous file is kept as a.blend1"),
+            "{dirty}"
+        );
+        assert!(dirty.contains("working file: boom. "), "{dirty}");
+        let none = Replaced {
+            backup: None,
+            notes: Vec::new(),
+        };
+        let clean = not_adopted_message("a.blend", &none, "boom", "w.blend", false);
+        assert!(clean.contains("still w.blend. "), "{clean}");
+        assert!(
+            !clean.contains("unsaved") && !clean.contains("Also"),
+            "{clean}"
+        );
+    }
+
+    #[test]
+    fn a_spare_copy_changed_in_place_is_left_and_reported() {
+        let dir = folder("spare_changed");
+        files(&dir, &[("a.blend", "OLD"), ("a.blend1", "B1")]);
+        // The spare is a copy (no links), and once it is at a.blend1 someone
+        // rewrites it in place with the same length and modification time.
+        let no_links = |_: &str, _: &str| Err(std::io::Error::other("no links here"));
+        let calls = Cell::new(0);
+        let rewrite = |n: usize, _: &str, to: &str| {
+            if n == 1 {
+                let was = std::fs::metadata(to).unwrap().modified().unwrap();
+                let f = std::fs::OpenOptions::new().write(true).open(to).unwrap();
+                use std::io::Write;
+                (&f).write_all(b"XYZ").unwrap();
+                f.set_modified(was).unwrap();
+            }
+        };
+        let renames = meddling(&calls, 2, &rewrite);
+        let fs = Fs {
+            link: &no_links,
+            rename: &renames,
+            ..REAL_FS
+        };
+        let err = message(save(&dir, 1, &fs).err().expect("fails"));
+        let c = contents(&dir);
+        assert_eq!(c["a.blend"], "OLD", "{err}");
+        assert_eq!(c["a.blend1"], "XYZ", "{err}");
+        assert!(
+            err.contains("no longer holds this save's spare copy"),
+            "{err}"
+        );
+        assert!(c.values().any(|t| t == "B1"), "{c:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stranger_where_a_backup_was_set_aside_is_not_moved_back() {
+        let dir = folder("stranger_aside");
+        files(&dir, &[("a.blend", "OLD"), ("a.blend1", "B1")]);
+        // B1 is set aside, then replaced there by someone else's file.
+        let calls = Cell::new(0);
+        let replace_old = |n: usize, _: &str, to: &str| {
+            if n == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::fs::remove_file(to).unwrap();
+                std::fs::write(to, "S1").unwrap();
+            }
+        };
+        let renames = meddling(&calls, 2, &replace_old);
+        let fs = Fs {
+            link: &hard_link,
+            rename: &renames,
+            ..REAL_FS
+        };
+        let err = message(save(&dir, 1, &fs).err().expect("fails"));
+        let c = contents(&dir);
+        assert_eq!(c["a.blend"], "OLD", "{err}");
+        assert!(!c.contains_key("a.blend1"), "moved back: {c:?} {err}");
+        let (aside, _) = c.iter().find(|(_, t)| *t == "S1").expect("stranger kept");
+        let aside = dir.join(aside).to_string_lossy().into_owned();
+        assert!(
+            err.contains(&format!("{aside} no longer holds it")),
+            "{err}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn identity_is_kept_by_a_rename_and_differs_between_files() {
+        let dir = folder("identity");
+        files(&dir, &[("x", "same"), ("y", "same")]);
+        let p = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        let x = identity(&p("x")).unwrap();
+        std::fs::rename(p("x"), p("z")).unwrap();
+        assert!(holds(&p("z"), &x));
+        assert!(!holds(&p("y"), &x));
+        assert!(matches!(check(&p("x"), &x), Check::Gone));
+        std::fs::create_dir(p("d")).unwrap();
+        assert!(matches!(check(&p("d"), &x), Check::Other));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Recovery must never touch a file this save did not put there, and its
+    // report must say only what this save did.
+
+    /// Renames for real, runs `after(n, from, to)` once rename `n` is done,
+    /// and fails rename `fail` (the commit in these tests) instead.
+    fn meddling<'a>(
+        calls: &'a Cell<usize>,
+        fail: usize,
+        after: &'a dyn Fn(usize, &str, &str),
+    ) -> impl Fn(&str, &str) -> std::io::Result<()> + 'a {
+        move |from, to| {
+            let n = calls.get();
+            calls.set(n + 1);
+            if n == fail {
+                return Err(std::io::Error::other("injected commit failure"));
+            }
+            std::fs::rename(from, to)?;
+            after(n, from, to);
+            Ok(())
+        }
+    }
+
+    fn claims_everything_is_as_it_was(err: &str) -> bool {
+        err.contains("is unchanged") || err.contains("as are its backups")
+    }
+
+    #[test]
+    fn an_intruder_at_the_vacated_spare_name_is_left_alone() {
+        let dir = folder("intruder_spare");
+        files(&dir, &[("a.blend", "OLD"), ("a.blend1", "B1")]);
+        // Renames: 0 sets B1 aside, 1 moves the spare copy to a.blend1, 2
+        // commits. Someone writes the spare's old name once it is free.
+        let calls = Cell::new(0);
+        let write_spare = |n: usize, from: &str, _: &str| {
+            if n == 1 {
+                std::fs::write(from, "INTRUDER").unwrap();
+            }
+        };
+        let renames = meddling(&calls, 2, &write_spare);
+        let fs = Fs {
+            link: &hard_link,
+            rename: &renames,
+            ..REAL_FS
+        };
+        let err = message(save(&dir, 1, &fs).err().expect("fails"));
+        let c = contents(&dir);
+        assert_eq!(c["a.blend"], "OLD", "{err}");
+        assert_eq!(c["a.blend1"], "B1", "{err}");
+        assert!(c.values().any(|t| t == "INTRUDER"), "deleted: {c:?} {err}");
+        assert_eq!(c.len(), 4, "{c:?}"); // a.blend, a.blend1, intruder, staged
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stranger_at_the_backup_name_is_neither_moved_nor_deleted() {
+        let dir = folder("intruder_backup");
+        files(&dir, &[("a.blend", "OLD"), ("a.blend1", "B1")]);
+        let other = dir.join("other");
+        // Once the spare copy is at a.blend1, someone moves it away and
+        // writes a file of their own there.
+        let calls = Cell::new(0);
+        let swap = |n: usize, _: &str, to: &str| {
+            if n == 1 {
+                std::fs::rename(to, &other).unwrap();
+                std::fs::write(to, "INTRUDER").unwrap();
+            }
+        };
+        let renames = meddling(&calls, 2, &swap);
+        let fs = Fs {
+            link: &hard_link,
+            rename: &renames,
+            ..REAL_FS
+        };
+        let err = message(save(&dir, 1, &fs).err().expect("fails"));
+        let c = contents(&dir);
+        assert_eq!(c["a.blend"], "OLD", "{err}");
+        assert_eq!(c["a.blend1"], "INTRUDER", "{err}");
+        assert_eq!(c["other"], "OLD", "{err}");
+        // B1 is kept, and the error says where.
+        let (now, _) = c.iter().find(|(_, t)| *t == "B1").expect("B1 kept");
+        let at = dir.join(now).to_string_lossy().into_owned();
+        assert!(err.contains(&at), "B1 at {at}: {err}");
+        assert!(!claims_everything_is_as_it_was(&err), "{err}");
+        assert_eq!(c.len(), 5, "{c:?}"); // + staged
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_obstruction_at_the_spare_name_is_not_called_a_spare_copy() {
+        let dir = folder("obstruct_spare");
+        files(&dir, &[("a.blend", "OLD"), ("a.blend1", "B1")]);
+        let spare = std::cell::RefCell::new(String::new());
+        let calls = Cell::new(0);
+        let block = |n: usize, from: &str, _: &str| {
+            if n == 1 {
+                std::fs::create_dir(from).unwrap();
+                std::fs::write(Path::new(from).join("keep.txt"), "KEEP").unwrap();
+                *spare.borrow_mut() = from.to_string();
+            }
+        };
+        let renames = meddling(&calls, 2, &block);
+        let fs = Fs {
+            link: &hard_link,
+            rename: &renames,
+            ..REAL_FS
+        };
+        let err = message(save(&dir, 1, &fs).err().expect("fails"));
+        let spare = spare.borrow().clone();
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&spare).join("keep.txt")).unwrap(),
+            "KEEP"
+        );
+        assert!(!err.contains(&format!("stays at {spare}")), "{err}");
+        assert_eq!(std::fs::read_to_string(dir.join("a.blend")).unwrap(), "OLD");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.blend1")).unwrap(),
+            "B1",
+            "{err}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_backup_that_vanishes_is_not_reported_as_unchanged() {
+        let dir = folder("vanish");
+        files(&dir, &[("a.blend", "OLD"), ("a.blend1", "B1")]);
+        let away = dir.join("moved-by-other");
+        let first = dir.join("a.blend1");
+        // Right after the spare copy is linked, someone moves a.blend1 away.
+        let link_then_move = |from: &str, to: &str| {
+            std::fs::hard_link(from, to)?;
+            std::fs::rename(&first, &away).unwrap();
+            Ok(())
+        };
+        let fs = Fs {
+            link: &link_then_move,
+            rename: &rename,
+            ..REAL_FS
+        };
+        let err = message(save(&dir, 1, &fs).err().expect("fails"));
+        assert!(err.contains("nothing was saved"), "{err}");
+        assert!(!claims_everything_is_as_it_was(&err), "{err}");
+        let c = contents(&dir);
+        assert_eq!(c["a.blend"], "OLD", "{err}");
+        assert_eq!(c["moved-by-other"], "B1", "{err}");
+        assert_eq!(c.len(), 3, "{c:?}"); // + staged; the spare is gone
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_spare_copy_that_stays_is_not_a_failed_rollback() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = folder("spare_stays");
+        files(&dir, &[("a.blend", "OLD"), ("a.blend1", "B1")]);
+        // Another program opens the spare copy without delete sharing.
+        let held = std::cell::RefCell::new(None);
+        let link_and_hold = |from: &str, to: &str| {
+            std::fs::hard_link(from, to)?;
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(to)
+                .unwrap();
+            *held.borrow_mut() = Some((to.to_string(), f));
+            Ok(())
+        };
+        let calls = Cell::new(0);
+        let first_fails = failing(&calls, 0, false);
+        let fs = Fs {
+            link: &link_and_hold,
+            rename: &first_fails,
+            ..REAL_FS
+        };
+        let err = message(save(&dir, 1, &fs).err().expect("fails"));
+        let (spare, file) = held.borrow_mut().take().expect("linked");
+        drop(file);
+        assert!(err.contains(&spare), "{err}");
+        assert!(!err.contains("could not be put back"), "{err}");
+        assert!(!err.contains("not every backup"), "{err}");
+        let c = contents(&dir);
+        assert_eq!(
+            (c["a.blend"].as_str(), c["a.blend1"].as_str()),
+            ("OLD", "B1")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // r4: file identity must survive Windows file-name tunneling (which
+    // copies creation times between names) and must tell apart files that
+    // share length, modification and creation time.
+
+    /// The time the creation-time tests give to every file they touch.
+    #[cfg(windows)]
+    fn set_created(path: &str, secs: u64) -> std::io::Result<()> {
+        use std::os::windows::fs::FileTimesExt;
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        std::fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_times(std::fs::FileTimes::new().set_created(t))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn creation_times_that_change_with_a_rename_do_not_stop_the_undo() {
+        let dir = folder("tunnel");
+        let before = files(&dir, &HISTORY);
+        // After every rename the destination gets another creation time, as
+        // tunneling does on a name that was just vacated. Rename 4 (the
+        // commit) fails.
+        let calls = Cell::new(0);
+        let tunnel = |from: &str, to: &str| -> std::io::Result<()> {
+            let n = calls.get();
+            calls.set(n + 1);
+            if n == 4 {
+                return Err(std::io::Error::other("injected commit failure"));
+            }
+            std::fs::rename(from, to)?;
+            set_created(to, 1_000_000_000 + n as u64)
+        };
+        let fs = Fs {
+            link: &hard_link,
+            rename: &tunnel,
+            ..REAL_FS
+        };
+        let err = message(save(&dir, 3, &fs).err().expect("fails"));
+        assert!(
+            err.contains("4 move(s) this save had made among the backups were undone"),
+            "{err}"
+        );
+        let mut now = contents(&dir);
+        now.remove("staged");
+        assert_eq!(now, before, "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_stranger_with_the_same_length_and_times_is_not_taken_for_ours() {
+        let dir = folder("twin");
+        files(&dir, &[("a.blend", "OLD"), ("a.blend1", "B1")]);
+        // Once B1 is set aside, someone replaces it there with a file of the
+        // same length, modification time and creation time.
+        let calls = Cell::new(0);
+        let twin = |from: &str, to: &str| -> std::io::Result<()> {
+            let n = calls.get();
+            calls.set(n + 1);
+            if n == 2 {
+                return Err(std::io::Error::other("injected commit failure"));
+            }
+            std::fs::rename(from, to)?;
+            if n == 0 {
+                use std::os::windows::fs::FileTimesExt;
+                let m = std::fs::metadata(to)?;
+                let times = std::fs::FileTimes::new()
+                    .set_modified(m.modified()?)
+                    .set_created(m.created()?);
+                std::fs::remove_file(to)?;
+                std::fs::write(to, "S1")?;
+                std::fs::File::options()
+                    .write(true)
+                    .open(to)?
+                    .set_times(times)?;
+            }
+            Ok(())
+        };
+        let fs = Fs {
+            link: &hard_link,
+            rename: &twin,
+            ..REAL_FS
+        };
+        let err = message(save(&dir, 1, &fs).err().expect("fails"));
+        let c = contents(&dir);
+        assert_eq!(c["a.blend"], "OLD", "{err}");
+        assert!(
+            !c.contains_key("a.blend1"),
+            "the stranger was moved back: {c:?} {err}"
+        );
+        let (aside, _) = c.iter().find(|(_, t)| *t == "S1").expect("stranger kept");
+        let aside = dir.join(aside).to_string_lossy().into_owned();
+        assert!(
+            err.contains(&format!("{aside} no longer holds it")),
+            "{err}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_spare_copy_that_cannot_be_read_is_not_verified_and_not_removed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = folder("unreadable_spare");
+        files(&dir, &[("a.blend", "OLD"), ("a.blend1", "B1")]);
+        let first = dir.join("a.blend1");
+        // Once the spare copy is at a.blend1, another program opens it
+        // without sharing it at all, until the save has failed.
+        let held = std::cell::RefCell::new(None);
+        let calls = Cell::new(0);
+        let hold = |from: &str, to: &str| -> std::io::Result<()> {
+            let n = calls.get();
+            calls.set(n + 1);
+            if n == 2 {
+                return Err(std::io::Error::other("injected commit failure"));
+            }
+            std::fs::rename(from, to)?;
+            if n == 1 {
+                let f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&first)?;
+                *held.borrow_mut() = Some(f);
+            }
+            Ok(())
+        };
+        let fs = Fs {
+            link: &hard_link,
+            rename: &hold,
+            ..REAL_FS
+        };
+        let err = message(save(&dir, 1, &fs).err().expect("fails"));
+        drop(held.borrow_mut().take());
+        let at = first.to_string_lossy().into_owned();
+        assert!(
+            err.contains(&format!(
+                "could not verify that {at} still holds this save's spare copy"
+            )),
+            "{err}"
+        );
+        assert!(
+            !err.contains("no longer holds this save's spare copy"),
+            "{err}"
+        );
+        let c = contents(&dir);
+        assert_eq!(
+            (c["a.blend"].as_str(), c["a.blend1"].as_str()),
+            ("OLD", "OLD"),
+            "{err}"
+        );
+        assert!(c.values().any(|t| t == "B1"), "{c:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
