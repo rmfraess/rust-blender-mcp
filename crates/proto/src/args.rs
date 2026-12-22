@@ -882,7 +882,8 @@ pub struct ExportArgs {
     pub axis_up: Option<String>,
     /// Import the written file into a scratch collection, compare its mesh
     /// objects, triangles and materials with what was exported, then remove
-    /// everything it brought in. The scene is left as it was.
+    /// everything it brought in. The scene is left as it was. FBX also
+    /// checks shape key and bone names in the file, not animation clips.
     #[serde(default)]
     pub verify_reimport: bool,
     /// Extra keyword arguments for the export operator, overriding the preset
@@ -1047,7 +1048,8 @@ pub struct FileArgs {
     pub axis_up: Option<String>,
     /// For export: import the written file into a scratch collection, compare
     /// its mesh objects, triangles and materials with what was exported, then
-    /// remove everything it brought in. The scene is left as it was.
+    /// remove everything it brought in. The scene is left as it was. FBX also
+    /// checks shape key and bone names in the file, not animation clips.
     #[serde(default)]
     pub verify_reimport: bool,
     /// For import of a .blend: link datablocks instead of appending copies.

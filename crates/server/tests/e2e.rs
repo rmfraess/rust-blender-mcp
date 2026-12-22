@@ -17469,3 +17469,671 @@ for i in range(300):
     std::fs::remove_dir_all(&dir).unwrap();
     c.finish("r3");
 }
+
+/// Starts Blender with rig(name, bones), body(name, keys, rig, ...) and
+/// wipe() for the exec calls that follow. Bones are (name, parent, deform).
+fn rig_session(tag: &str) -> (Mcp, std::path::PathBuf) {
+    let mut mcp = Mcp::start_with(&["--exec", "full"]);
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+import builtins
+def wipe():
+    for coll in (D.objects, D.meshes, D.armatures, D.actions, D.libraries):
+        D.batch_remove(list(coll))
+def rig(name='Rig', bones=(('root', None, True), ('tip', 'root', True))):
+    a = D.armatures.new(name)
+    o = D.objects.new(name, a)
+    C.scene.collection.objects.link(o)
+    C.view_layer.objects.active = o
+    bpy.ops.object.mode_set(mode='EDIT')
+    for i, (bone, parent, deform) in enumerate(bones):
+        e = a.edit_bones.new(bone)
+        e.head, e.tail, e.use_deform = (0, 0, i), (0, 0, i + 1), deform
+        if parent:
+            e.parent = a.edit_bones[parent]
+    bpy.ops.object.mode_set(mode='OBJECT')
+    return o
+def body(name='Body', keys=('Smile',), arm=None, triangulate=False, basis='Basis'):
+    me = D.meshes.new(name)
+    me.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [], [(0, 1, 2, 3)])
+    o = D.objects.new(name, me)
+    C.scene.collection.objects.link(o)
+    if keys:
+        o.shape_key_add(name=basis)
+    for i, key in enumerate(keys):
+        o.shape_key_add(name=key).points[i % 4].co.z = 1
+    if triangulate:
+        o.modifiers.new('Tri', 'TRIANGULATE')
+    if arm:
+        for bone in arm.data.bones:
+            o.vertex_groups.new(name=bone.name).add([0, 1, 2, 3], 0.5, 'REPLACE')
+        o.modifiers.new('Arm', 'ARMATURE').object = arm
+    return o
+for f in (wipe, rig, body):
+    setattr(builtins, f.__name__, f)
+wipe()
+"#}),
+    );
+    let dir = std::env::temp_dir().join(format!("bmcp_rig_{tag}_{}", std::process::id()));
+    (mcp, dir)
+}
+
+/// The reply of a verified export that the shape key and bone check failed:
+/// the geometry still matches, parity does not.
+fn rig_failure(out: &Outcome, status: &str) -> Value {
+    let verify = &out.data["verify"];
+    assert_eq!(
+        verify["match"],
+        json!({"objects": true, "triangles": true, "materials": true}),
+        "{}",
+        out.text
+    );
+    assert_eq!(verify["parity"], false, "{}", out.text);
+    assert_eq!(verify["rig"]["status"], status, "{}", out.text);
+    assert_eq!(verify["leftovers"], 0, "{}", out.text);
+    verify["rig"].clone()
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn fbx_verify_names_lost_shape_keys() {
+    let (mut mcp, dir) = rig_session("lost");
+    let path = dir.join("lost.fbx");
+    // Modifiers before the Armature make the exporter drop the shape keys.
+    // Body.001 is a name of its own, and keeps them.
+    mcp.ok(
+        "exec",
+        json!({"code": "a = rig()\nbody('Body', ('Smile',), a, triangulate=True)\nbody('Body.001', ('Smile', 'Frown'), a)"}),
+    );
+    for options in [json!({}), json!({"bake_anim": false})] {
+        let out = unreal_export(
+            &mut mcp,
+            &path,
+            json!({"verify_reimport": true, "options": options}),
+        );
+        let found = rig_failure(&out, "lost");
+        assert_eq!(
+            found["shape_keys"],
+            json!({"expected": 3, "lost_count": 1, "lost": [{"object": "Body", "name": "Smile"}]}),
+            "{}",
+            out.text
+        );
+        assert_eq!(found["bones"]["expected"], 2, "{}", out.text);
+        assert_eq!(found["bones"]["lost_count"], 0, "{}", out.text);
+        assert!(
+            out.text.contains(
+                "\nShape keys and bones (read from the FBX records): MISMATCH, so parity is false. \
+                 Lost shape keys: Body: Smile. \
+                 Animation clips are not checked: use verify_fbx_anim from the blender-export-pipelines skill."
+            ),
+            "{}",
+            out.text
+        );
+    }
+    // A long list is cut and counted.
+    mcp.ok(
+        "exec",
+        json!({"code": "wipe()\nbody('Many', [f'k{i:03}' for i in range(130)], triangulate=True)\nD.objects['Many'].modifiers.new('Arm', 'ARMATURE')"}),
+    );
+    let out = unreal_export(&mut mcp, &path, json!({"verify_reimport": true}));
+    let found = rig_failure(&out, "lost");
+    assert_eq!(found["shape_keys"]["lost_count"], 130, "{}", out.text);
+    assert_eq!(found["shape_keys"]["lost"].as_array().unwrap().len(), 100);
+    assert!(
+        out.text.contains(
+            "Lost shape keys: Many: k000, k001, k002, k003, k004, k005, k006, k007; 122 more."
+        ),
+        "{}",
+        out.text
+    );
+    // A rig result always says the clips were not compared, also with no
+    // armature and no animation.
+    assert!(
+        out.text
+            .contains("122 more. Animation clips are not checked: use verify_fbx_anim"),
+        "{}",
+        out.text
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn fbx_verify_passes_kept_keys_and_bones() {
+    let (mut mcp, dir) = rig_session("kept");
+    let path = dir.join("kept.fbx");
+    // The reference key is whichever comes first, not the one named Basis.
+    // The scene already holds every name the re-import brings in.
+    mcp.ok(
+        "exec",
+        json!({"code": "a = rig()\nbody('Head', ('Smile', 'Basis'), a, basis='Neutral')\nbody('Head.001', ('Smile',), a)"}),
+    );
+    for options in [
+        json!({}),
+        json!({"bake_anim": false, "add_leaf_bones": true}),
+    ] {
+        let out = unreal_export(
+            &mut mcp,
+            &path,
+            json!({"verify_reimport": true, "options": options}),
+        );
+        let verify = &out.data["verify"];
+        assert_eq!(verify["parity"], true, "{}", out.text);
+        assert_eq!(
+            verify["rig"],
+            json!({"status": "match", "animation_clips": "not checked",
+                   "shape_keys": {"expected": 3, "lost_count": 0, "lost": []},
+                   "bones": {"expected": 2, "lost_count": 0, "lost": [],
+                             "reparented_count": 0, "reparented": []},
+                   "not_verified_count": 0, "not_verified": []}),
+            "{}",
+            out.text
+        );
+        assert_eq!(verify["leftovers"], 0, "{}", out.text);
+        assert!(
+            out.text.contains(
+                "\nShape keys and bones (read from the FBX records): match (3 shape key(s), 2 bone(s)). \
+                 Animation clips are not checked: use verify_fbx_anim from the blender-export-pipelines skill."
+            ),
+            "{}",
+            out.text
+        );
+    }
+
+    // Nothing to check adds nothing, for keys that are only a reference too.
+    mcp.ok(
+        "exec",
+        json!({"code": "wipe()\nbody('Plain', ())\nbody('Base', ()).shape_key_add(name='Basis')"}),
+    );
+    let out = unreal_export(&mut mcp, &path, json!({"verify_reimport": true}));
+    assert!(out.data["verify"].get("rig").is_none(), "{}", out.data);
+    assert!(
+        !out.text.contains("Shape keys") && !out.text.contains("clips"),
+        "{}",
+        out.text
+    );
+    // Animation alone: nothing to compare, but the clips are pointed out.
+    mcp.ok(
+        "exec",
+        json!({"code": "D.objects['Plain'].keyframe_insert('location', frame=1)\nD.objects['Plain'].location.x = 1\nD.objects['Plain'].keyframe_insert('location', frame=9)"}),
+    );
+    let out = unreal_export(&mut mcp, &path, json!({"verify_reimport": true}));
+    assert!(out.data["verify"].get("rig").is_none(), "{}", out.data);
+    assert!(
+        out.text
+            .contains("\nAnimation clips are not checked: use verify_fbx_anim"),
+        "{}",
+        out.text
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn fbx_verify_expects_the_bones_and_objects_the_export_keeps() {
+    let (mut mcp, dir) = rig_session("filters");
+    let path = dir.join("filters.fbx");
+    // root and mid do not deform, but hold the deforming hand.
+    mcp.ok(
+        "exec",
+        json!({"code": "a = rig(bones=(('root', None, False), ('mid', 'root', False), ('hand', 'mid', True), ('ik', 'root', False), ('pole', None, False)))\nbody('Body', ('Smile',), a)\nbody('Broken', ('Lost',), a, triangulate=True)"}),
+    );
+    let verified = |mcp: &mut Mcp, extra: Value| {
+        let mut args = json!({"verify_reimport": true});
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        unreal_export(mcp, &path, args)
+    };
+    let out = verified(
+        &mut mcp,
+        json!({"objects": ["Rig", "Body"], "options": {"use_armature_deform_only": true}}),
+    );
+    let verify = &out.data["verify"];
+    assert_eq!(verify["parity"], true, "{}", out.text);
+    assert_eq!(verify["rig"]["bones"]["expected"], 3, "{}", out.text);
+    assert_eq!(verify["rig"]["shape_keys"]["expected"], 1, "{}", out.text);
+    let out = verified(&mut mcp, json!({"objects": ["Rig", "Body"]}));
+    assert_eq!(
+        out.data["verify"]["rig"]["bones"]["expected"], 5,
+        "{}",
+        out.text
+    );
+    assert_eq!(out.data["verify"]["parity"], true, "{}", out.text);
+    // Only the selection; the armature left out has no bones to compare.
+    mcp.ok(
+        "exec",
+        json!({"code": "for o in C.view_layer.objects:\n    o.select_set(o.name == 'Body')"}),
+    );
+    let out = verified(&mut mcp, json!({"selected": true}));
+    assert_eq!(out.data["verify"]["parity"], true, "{}", out.text);
+    assert_eq!(
+        out.data["verify"]["rig"]["bones"]["expected"], 0,
+        "{}",
+        out.text
+    );
+    // Hidden objects and types the export leaves out are not losses.
+    mcp.ok(
+        "exec",
+        json!({"code": "D.objects['Broken'].hide_set(True)"}),
+    );
+    let out = verified(&mut mcp, json!({"options": {"use_visible": true}}));
+    assert_eq!(out.data["verify"]["rig"]["status"], "match", "{}", out.text);
+    assert_eq!(
+        out.data["verify"]["rig"]["shape_keys"]["expected"], 1,
+        "{}",
+        out.text
+    );
+    // Without ARMATURE in object_types there are no bones to expect. The
+    // exporter then applies the Armature modifier like any other, and that
+    // does lose the shape key.
+    let out = verified(
+        &mut mcp,
+        json!({"objects": ["Rig", "Body"], "options": {"object_types": ["MESH"]}}),
+    );
+    let found = rig_failure(&out, "lost");
+    assert_eq!(found["bones"]["expected"], 0, "{}", out.text);
+    assert_eq!(
+        found["shape_keys"]["lost"],
+        json!([{"object": "Body", "name": "Smile"}]),
+        "{}",
+        out.text
+    );
+
+    // An exporter that loses bones: they are named, and so is a bone that
+    // arrives under another parent.
+    mcp.ok(
+        "exec",
+        json!({"code": "from io_scene_fbx import fbx_utils\nimport builtins\nbuiltins.whole = fbx_utils.ObjectWrapper.bones\nfbx_utils.ObjectWrapper.bones = property(lambda self: tuple(b for b in whole.fget(self) if b.bdata.name != 'mid'))"}),
+    );
+    let out = verified(&mut mcp, json!({"objects": ["Rig", "Body"]}));
+    let found = rig_failure(&out, "lost");
+    assert_eq!(
+        found["bones"],
+        json!({"expected": 5, "lost_count": 2,
+               "lost": [{"armature": "Rig", "name": "mid"}, {"armature": "Rig", "name": "hand"}],
+               "reparented_count": 0, "reparented": []}),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("Lost bones: Rig: mid, hand."),
+        "{}",
+        out.text
+    );
+    mcp.ok(
+        "exec",
+        json!({"code": "from io_scene_fbx import fbx_utils\nfbx_utils.ObjectWrapper.bones = whole\nup = fbx_utils.ObjectWrapper.parent\nfbx_utils.ObjectWrapper.parent = property(lambda self: up.fget(up.fget(self)) if self.is_bone and self.bdata.name == 'ik' else up.fget(self))"}),
+    );
+    let out = verified(&mut mcp, json!({"objects": ["Rig", "Body"]}));
+    let found = rig_failure(&out, "lost");
+    assert_eq!(
+        found["bones"]["reparented"],
+        json!([{"armature": "Rig", "name": "ik", "parent": "root", "found_parent": null}]),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text
+            .contains("Bones under another parent: Rig: ik (under the armature, not root)."),
+        "{}",
+        out.text
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn fbx_verify_does_not_guess_between_objects_of_one_name() {
+    let (mut mcp, dir) = rig_session("ambiguous");
+    let path = dir.join("two.fbx");
+    // Written as LIMBNODE, an armature cannot be told from its own bone of
+    // the same name. The geometry matches, and parity is still false.
+    mcp.ok(
+        "exec",
+        json!({"code": "a = rig('root')\nbody('Body', ('Smile',), a)"}),
+    );
+    let out = unreal_export(
+        &mut mcp,
+        &path,
+        json!({"verify_reimport": true, "options": {"armature_nodetype": "LIMBNODE"}}),
+    );
+    let found = rig_failure(&out, "not_verified");
+    assert_eq!(found["bones"]["lost_count"], 0, "{}", out.text);
+    assert_eq!(
+        found["not_verified"],
+        json!([{"owner": "root", "reason": "the file holds 2 armature or bone records named 'root'"}]),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains(
+            "\nShape keys and bones (read from the FBX records): NOT VERIFIED, so parity is false. \
+             Not verified: root (the file holds 2 armature or bone records named 'root')."
+        ),
+        "{}",
+        out.text
+    );
+
+    // A linked object is written as Name_L_library, which is also the name
+    // of a local object here. Neither is passed, and neither is called lost.
+    let lib = dir.join("lib.blend");
+    let code = format!(
+        "wipe()\nlib = {:?}\nD.libraries.write(lib, {{body('Body', ('Smile',))}})\nwipe()\nwith D.libraries.load(lib, link=True) as (have, take):\n    take.objects = ['Body']\nC.scene.collection.objects.link(take.objects[0])\nbody('Body_L_lib.blend', ('Smile',))",
+        lib.to_str().unwrap()
+    );
+    mcp.ok("exec", json!({"code": code}));
+    let out = unreal_export(&mut mcp, &path, json!({"verify_reimport": true}));
+    let verify = &out.data["verify"];
+    assert_eq!(verify["parity"], false, "{}", out.text);
+    assert_eq!(verify["rig"]["status"], "not_verified", "{}", out.text);
+    assert_eq!(verify["rig"]["shape_keys"]["lost_count"], 0, "{}", out.text);
+    assert!(
+        out.text.contains(
+            "Not verified: Body (lib.blend), Body_L_lib.blend (2 exported objects are written as 'Body_L_lib.blend')."
+        ),
+        "{}",
+        out.text
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn fbx_verify_leaves_the_scene_alone_and_other_formats_unchanged() {
+    let (mut mcp, dir) = rig_session("scene");
+    let path = dir.join("scene.fbx");
+    mcp.ok(
+        "exec",
+        json!({"code": "a = rig()\nb = body('Body', ('Smile',), a, triangulate=True)\nfor f, x in ((1, 0), (9, 1)):\n    a.pose.bones['tip'].location.x = x\n    a.pose.bones['tip'].keyframe_insert('location', frame=f)\n    b.data.shape_keys.key_blocks['Smile'].value = x\n    b.data.shape_keys.key_blocks['Smile'].keyframe_insert('value', frame=f)\nsc = C.scene\nsc.frame_start, sc.frame_end, sc.render.fps = 5, 200, 48\nsc.frame_set(7)\nb.select_set(True)\nC.view_layer.objects.active = b"}),
+    );
+    let census = json!({"code": "sc = C.scene\nprint(sorted((c, len(getattr(D, c))) for c in ('objects', 'meshes', 'shape_keys', 'armatures', 'actions', 'collections', 'materials', 'images', 'libraries')), (sc.frame_start, sc.frame_end, sc.frame_current, sc.render.fps), sorted(o.name for o in C.view_layer.objects if o.select_get()), C.view_layer.objects.active.name, C.view_layer.active_layer_collection.name)", "read_only": true});
+    let before = mcp.ok("exec", census.clone()).text;
+    let out = unreal_export(&mut mcp, &path, json!({"verify_reimport": true}));
+    rig_failure(&out, "lost");
+    assert_eq!(mcp.ok("exec", census.clone()).text, before);
+
+    let out = mcp.ok(
+        "file",
+        json!({"action": "export", "path": dir.join("scene.glb"), "objects": ["Body"],
+               "verify_reimport": true, "options": {"export_apply": false}}),
+    );
+    let verify = out.data["verify"].as_object().unwrap();
+    assert_eq!(
+        verify.keys().collect::<Vec<_>>(),
+        ["expected", "imported", "match", "parity", "leftovers"],
+        "{}",
+        out.data
+    );
+    assert!(
+        out.text
+            .ends_with("The scratch import was removed; the scene is unchanged."),
+        "{}",
+        out.text
+    );
+    assert_eq!(mcp.ok("exec", census).text, before);
+    std::fs::remove_dir_all(&dir).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn fbx_verify_takes_a_collection_as_the_exporter_does() {
+    let (mut mcp, dir) = rig_session("collection");
+    let path = dir.join("collection.fbx");
+    // The collection is excluded from the view layer, and the exporter still
+    // writes it. Elsewhere is not in it.
+    mcp.ok(
+        "exec",
+        json!({"code": "c = D.collections.new('Out')\nC.scene.collection.children.link(c)\na = rig()\nb = body('Body', ('Smile',), a, triangulate=True)\nfor o in (a, b):\n    c.objects.link(o)\n    C.scene.collection.objects.unlink(o)\nC.view_layer.layer_collection.children['Out'].exclude = True\nbody('Elsewhere', ('Frown',), triangulate=True)"}),
+    );
+    let out = unreal_export(
+        &mut mcp,
+        &path,
+        json!({"verify_reimport": true, "options": {"collection": "Out", "bake_anim": false}}),
+    );
+    let verify = &out.data["verify"];
+    assert_eq!(verify["parity"], false, "{}", out.text);
+    assert_eq!(
+        verify["rig"]["shape_keys"],
+        json!({"expected": 1, "lost_count": 1, "lost": [{"object": "Body", "name": "Smile"}]}),
+        "{}",
+        out.text
+    );
+    assert_eq!(verify["rig"]["bones"]["expected"], 2, "{}", out.text);
+    // The master collection, as the active one, holds excluded objects too.
+    mcp.ok(
+        "exec",
+        json!({"code": "C.view_layer.active_layer_collection = C.view_layer.layer_collection"}),
+    );
+    let out = unreal_export(
+        &mut mcp,
+        &path,
+        json!({"verify_reimport": true, "options": {"use_active_collection": true, "bake_anim": false}}),
+    );
+    assert_eq!(
+        out.data["verify"]["rig"]["shape_keys"]["lost"],
+        json!([{"object": "Body", "name": "Smile"}, {"object": "Elsewhere", "name": "Frown"}]),
+        "{}",
+        out.text
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn fbx_verify_expects_no_type_or_instance_the_exporter_skips() {
+    let (mut mcp, dir) = rig_session("types");
+    let path = dir.join("types.fbx");
+    // Kit is in no scene: it is only instanced, by an empty.
+    mcp.ok(
+        "exec",
+        json!({"code": "a = rig()\no = body('Inst', ('Smile',), a)\nkit = D.collections.new('Kit')\nfor x in (a, o):\n    kit.objects.link(x)\n    C.scene.collection.objects.unlink(x)\ne = D.objects.new('Spawn', None)\nC.scene.collection.objects.link(e)\ne.instance_type, e.instance_collection = 'COLLECTION', kit\nbody('Actual', ('Frown',))"}),
+    );
+    // Instances of meshes are written and not compared, with the preset's
+    // types and with the exporter's own default. Armatures are never written.
+    for preset in [json!("unreal"), Value::Null] {
+        let mut args = json!({"action": "export", "path": path, "verify_reimport": true});
+        if !preset.is_null() {
+            args["preset"] = preset;
+        }
+        let out = mcp.ok("file", args);
+        assert_eq!(
+            out.data["verify"]["rig"]["not_verified"],
+            json!([{"owner": "Inst", "reason": "instanced by 'Spawn', and instances are not compared"}]),
+            "{}",
+            out.text
+        );
+    }
+    // Without EMPTY the instancer is left out, and its instances with it.
+    let out = unreal_export(
+        &mut mcp,
+        &path,
+        json!({"verify_reimport": true, "options": {"object_types": ["MESH"]}}),
+    );
+    assert_eq!(out.data["verify"]["rig"]["status"], "match", "{}", out.text);
+    assert_eq!(
+        out.data["verify"]["rig"]["shape_keys"]["expected"], 1,
+        "{}",
+        out.text
+    );
+    // An empty list takes nothing at all.
+    mcp.ok(
+        "exec",
+        json!({"code": "wipe()\nbody('Body', ('Smile',), rig())"}),
+    );
+    let out = unreal_export(
+        &mut mcp,
+        &path,
+        json!({"verify_reimport": true, "options": {"object_types": []}}),
+    );
+    assert!(out.data["verify"].get("rig").is_none(), "{}", out.data);
+    assert!(
+        !out.text.contains("Shape keys") && !out.text.contains("clips"),
+        "{}",
+        out.text
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn fbx_verify_passes_only_records_an_importer_would_load() {
+    let (mut mcp, dir) = rig_session("records");
+    let path = dir.join("records.fbx");
+    // Every export is altered on its way to disk by alter(objects, links).
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+import builtins
+from io_scene_fbx import encode_bin, fbx_utils
+real = encode_bin.write
+def write(path, root, version):
+    part = {e.id: e for e in root.elems}
+    alter(part[b'Objects'], part[b'Connections'])
+    real(path, root, version)
+encode_bin.write = write
+def uid(objs, name, cls=b'Model'):
+    return next(e.props[0] for e in objs.elems if e.id == cls and e.props[1][4:].split(b'\0')[0] == name)
+def cut(links, child):
+    links.elems[:] = [e for e in links.elems if e.props[1] != child]
+def join(links, child, parent):
+    e = fbx_utils.elem_data_single_string(links, b'C', b'OO')
+    e.add_int64(1)
+    e.add_int64(1)
+    e.props[1:] = child, parent
+for f in (uid, cut, join):
+    setattr(builtins, f.__name__, f)
+e = D.objects.new('Holder', None)
+C.scene.collection.objects.link(e)
+a = rig()
+a.parent = e
+body('Body', ('Smile',), a)
+"#}),
+    );
+    let mut altered = |alter: &str| {
+        let code = format!(
+            "def alter(objs, links):\n    {alter}\nimport builtins\nbuiltins.alter = alter"
+        );
+        mcp.ok("exec", json!({"code": code}));
+        unreal_export(
+            &mut mcp,
+            &path,
+            json!({"verify_reimport": true, "options": {"bake_anim": false}}),
+        )
+    };
+    let line = |rest: &str| {
+        format!(
+            "\nShape keys and bones (read from the FBX records): {rest} \
+             Animation clips are not checked: use verify_fbx_anim from the blender-export-pipelines skill."
+        )
+    };
+    let out = altered("pass");
+    assert_eq!(out.data["verify"]["parity"], true, "{}", out.text);
+    // A channel with no shape under it holds no key.
+    let out = altered("cut(links, uid(objs, b'Smile', b'Geometry'))");
+    assert!(
+        out.text.contains(&line(
+            "MISMATCH, so parity is false. Lost shape keys: Body: Smile."
+        )),
+        "{}",
+        out.text
+    );
+    assert_eq!(out.data["verify"]["parity"], false, "{}", out.text);
+    // Models that no chain of parents joins to the root are not loaded.
+    for alter in [
+        "cut(links, uid(objs, b'Rig'))",
+        "cut(links, uid(objs, b'Holder'))",
+    ] {
+        let out = altered(alter);
+        assert!(
+            out.text.contains(&line(
+                "MISMATCH, so parity is false. Lost bones: Rig: root, tip."
+            )),
+            "{}",
+            out.text
+        );
+        assert_eq!(out.data["verify"]["parity"], false, "{}", out.text);
+    }
+    let out = altered("cut(links, uid(objs, b'Body'))");
+    assert_eq!(
+        out.data["verify"]["rig"]["shape_keys"]["lost_count"], 1,
+        "{}",
+        out.text
+    );
+    // A bone with two parents, and one that closes a loop back to itself.
+    for (alter, bone) in [
+        ("join(links, uid(objs, b'tip'), uid(objs, b'Rig'))", "tip"),
+        ("join(links, uid(objs, b'root'), uid(objs, b'tip'))", "root"),
+    ] {
+        let out = altered(alter);
+        assert!(
+            out.text.contains(&line(&format!(
+                "NOT VERIFIED, so parity is false. Not verified: Rig (bone '{bone}' has 2 parent connections)."
+            ))),
+            "{}",
+            out.text
+        );
+        assert_eq!(out.data["verify"]["parity"], false, "{}", out.text);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn fbx_verify_passes_ordinary_hierarchies() {
+    let (mut mcp, dir) = rig_session("ordinary");
+    let path = dir.join("ordinary.fbx");
+    let lib = dir.join("lib.blend");
+    std::fs::create_dir_all(&dir).unwrap();
+    let passes = |mcp: &mut Mcp, keys: u64, bones: u64, extra: Value| {
+        let mut args = json!({"verify_reimport": true});
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        let out = unreal_export(mcp, &path, args);
+        let rig = &out.data["verify"]["rig"];
+        assert_eq!(rig["status"], "match", "{}", out.text);
+        assert_eq!(rig["shape_keys"]["expected"], keys, "{}", out.text);
+        assert_eq!(rig["bones"]["expected"], bones, "{}", out.text);
+    };
+    // Two armatures with the same bone names, one under an empty and one
+    // under a mesh, and a mesh parented to a bone.
+    mcp.ok(
+        "exec",
+        json!({"code": "e = D.objects.new('Holder', None)\nC.scene.collection.objects.link(e)\nfirst, second = rig('First'), rig('Second')\nfirst.parent = e\nsecond.parent = body('Base', ('Wide',))\nbody('Head', ('Smile',), first)\nhat = body('Hat', ('Tilt',))\nhat.parent, hat.parent_type, hat.parent_bone = second, 'BONE', 'tip'"}),
+    );
+    passes(&mut mcp, 3, 4, json!({}));
+    // A selection leaves out what is hidden.
+    mcp.ok(
+        "exec",
+        json!({"code": "for o in C.view_layer.objects:\n    o.select_set(o.name in {'Head', 'First', 'Hat'})\nD.objects['Hat'].hide_set(True)"}),
+    );
+    passes(&mut mcp, 1, 2, json!({"selected": true}));
+    // Linked objects, then library overrides of them.
+    let code = format!(
+        "wipe()\nlib = {:?}\na = rig()\nb = body('Body', ('Smile',), a)\nD.libraries.write(lib, {{a, b}})\nwipe()\nwith D.libraries.load(lib, link=True) as (have, take):\n    take.objects = ['Body', 'Rig']\nfor o in take.objects:\n    C.scene.collection.objects.link(o)",
+        lib.to_str().unwrap()
+    );
+    mcp.ok("exec", json!({"code": code}));
+    passes(&mut mcp, 1, 2, json!({}));
+    mcp.ok(
+        "exec",
+        json!({"code": "for name in ('Rig', 'Body'):\n    D.objects[name].override_create(remap_local_usages=True)"}),
+    );
+    passes(&mut mcp, 1, 2, json!({}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+}

@@ -1642,6 +1642,299 @@ fn geometry_json(v: &Obj<'_>) -> PyResult<Value> {
     Ok(json!({"objects": objects, "triangles": triangles, "materials": materials}))
 }
 
+/// Compares the shape keys and bones an FBX export should hold with the
+/// records of the written file. Re-imported datablocks cannot be paired by
+/// name: Blender renames those the scene already has, and cuts long names.
+const RIG: &CStr = cr#"
+import json
+from collections import Counter
+
+import bpy
+
+SHOWN = 8       # findings named per list in a line of text
+LISTED = 100    # findings per list in the data
+CLIPS = "Animation clips are not checked: use verify_fbx_anim from the blender-export-pipelines skill."
+# What armature_nodetype makes of an armature object's model.
+ARMATURE = {"NULL": b"Null", "ROOT": b"Root", "LIMBNODE": b"LimbNode"}
+
+def written(o):
+    """The name the exporter writes for an object."""
+    return f"{o.name}_L_{o.library.name}" if o.library else o.name
+
+def label(o):
+    return f"{o.name} ({o.library.name})" if o.library else o.name
+
+def shapes(o):
+    """The names of a mesh's shape keys, without the reference key."""
+    k = o.data.shape_keys
+    return [b.name for b in k.key_blocks if b != k.reference_key] if k else []
+
+def exported(kw, targets):
+    """The objects the FBX exporter takes, by its filters in its order: a
+    collection's objects, in the view layer or not, else the context's."""
+    context = bpy.context
+    coll = None
+    if kw.get("use_active_collection"):
+        coll = context.view_layer.active_layer_collection.collection
+    elif kw.get("collection"):
+        coll = bpy.data.collections.get((kw["collection"], None))
+    if coll:
+        objs = coll.all_objects
+        if kw.get("use_selection"):
+            # The bridge selected the named objects for the export only.
+            objs = [o for o in objs if (o in targets if targets else o.select_get())]
+    elif kw.get("use_selection"):
+        objs = targets or context.selected_objects
+    else:
+        objs = context.view_layer.objects
+    if kw.get("use_visible"):
+        objs = [o for o in objs if o.visible_get()]
+    return sorted(objs, key=lambda o: o.name)
+
+def taken(kw):
+    """The object types the exporter takes: its default only when the option
+    is absent, so an empty list takes nothing."""
+    from io_scene_fbx.fbx_utils import BLENDER_OTHER_OBJECT_TYPES
+    types = kw.get("object_types")
+    types = set(("EMPTY", "CAMERA", "LIGHT", "ARMATURE", "MESH", "OTHER") if types is None else types)
+    if "OTHER" in types:
+        types |= BLENDER_OTHER_OBJECT_TYPES
+    return types
+
+def expect(objs, kw):
+    """(mesh, shape names), (armature, (bone, parent)) and what cannot be
+    compared, for the exported objects."""
+    types = taken(kw)
+    meshes, armatures, unsure = [], [], {}
+    for o in objs:
+        if o.type not in types:
+            continue
+        if o.type == "MESH":
+            names = shapes(o)
+            if names:
+                meshes.append((o, names))
+        elif o.type == "ARMATURE":
+            # As the exporter: the deform bones and all their ancestors.
+            kept = set()
+            for bone in o.data.bones:
+                if kw.get("use_armature_deform_only") and not bone.use_deform:
+                    continue
+                while bone and bone.name not in kept:
+                    kept.add(bone.name)
+                    bone = bone.parent
+            armatures.append((o, [
+                (b.name, b.parent.name if b.parent else None) for b in o.data.bones if b.name in kept
+            ]))
+    instancers = {o for o in objs if o.type in types and o.is_instancer}
+    if instancers:
+        direct = set(objs)
+        for i in bpy.context.evaluated_depsgraph_get().object_instances:
+            if not (i.is_instance and i.parent and i.parent.original in instancers):
+                continue
+            o = i.instance_object.original
+            # The exporter never writes instances of armatures.
+            if o in direct or o.type not in types:
+                continue
+            if o.type == "MESH" and shapes(o):
+                unsure.setdefault(label(o), f"instanced by '{i.parent.name}', and instances are not compared")
+    return meshes, armatures, list(unsure.items())
+
+def read(path):
+    """The models, geometries and deformers of an FBX file, what is linked
+    under each, and whether it holds animation."""
+    from io_scene_fbx import parse_fbx
+    part = {e.id: e.elems for e in parse_fbx.parse(path)[0].elems}
+    nodes, animated = {}, False
+    for e in part[b"Objects"]:
+        if e.id == b"AnimationStack":
+            animated = True
+        elif e.id in (b"Model", b"Geometry", b"Deformer"):
+            uid, name, kind = e.props[:3]
+            nodes[uid] = (e.id, name.split(b"\0")[0].decode("utf-8", "replace"), kind)
+    links = {}
+    for c in part[b"Connections"]:
+        if c.props[0] == b"OO" and c.props[1] in nodes:
+            links.setdefault(c.props[2], []).append(c.props[1])
+    return nodes, links, animated
+
+def listing(records, show):
+    """'Body: Smile, Blink; Head: Jaw; 5 more'"""
+    groups = {}
+    for r in records[:SHOWN]:
+        owner, name = show(r)
+        groups.setdefault(owner, []).append(name)
+    parts = [f"{owner}: {', '.join(names)}" for owner, names in groups.items()]
+    if len(records) > SHOWN:
+        parts.append(f"{len(records) - SHOWN} more")
+    return "; ".join(parts)
+
+def doubts(unsure):
+    """The owners that cannot be compared, together where the reason is one."""
+    groups = {}
+    for owner, reason in unsure[:SHOWN]:
+        groups.setdefault(reason, []).append(owner)
+    parts = [f"{', '.join(owners)} ({reason})" for reason, owners in groups.items()]
+    if len(unsure) > SHOWN:
+        parts.append(f"{len(unsure) - SHOWN} more")
+    return "; ".join(parts)
+
+def check(path, kw, targets):
+    """[the line for the reply or None, the findings or None], as JSON."""
+    kw = json.loads(kw)
+    objs = exported(kw, targets)
+    meshes, armatures, unsure = expect(objs, kw)
+    # The exporter keys an object by the name it writes: two objects of one
+    # written name become a single record.
+    sources = Counter(written(o) for o in objs)
+    nodes, links, animated = read(path)
+    keys = sum(len(names) for _, names in meshes)
+    bones = sum(len(expected) for _, expected in armatures)
+    if not (keys or bones or unsure):
+        return json.dumps([CLIPS if animated or armatures else None, None])
+
+    # An importer builds the scene from the root, id 0: a model that no chain
+    # of parents joins to it is not loaded.
+    reached, stack = set(), [0]
+    while stack:
+        for child in links.get(stack.pop(), ()):
+            if nodes[child][0] == b"Model" and child not in reached:
+                reached.add(child)
+                stack.append(child)
+    # How many parents each model has among the models and the root.
+    parents = Counter(
+        child
+        for parent, children in links.items()
+        if parent == 0 or parent in nodes and nodes[parent][0] == b"Model"
+        for child in children
+    )
+
+    def models(kind):
+        out = {}
+        for uid, (cls, name, sub) in nodes.items():
+            if cls == b"Model" and sub == kind:
+                out.setdefault(name, []).append(uid)
+        return out
+
+    def under(uid, cls, kind):
+        return [c for c in links.get(uid, ()) if nodes[c][0] == cls and nodes[c][2] == kind]
+
+    def doubt(o, found, kind):
+        """Whether the object's record cannot be told from another's."""
+        name = written(o)
+        if sources[name] > 1:
+            unsure.append((label(o), f"{sources[name]} exported objects are written as '{name}'"))
+        elif len(found) > 1:
+            unsure.append((label(o), f"the file holds {len(found)} {kind} named '{name}'"))
+        else:
+            return False
+        return True
+
+    lost_keys, lost_bones, moved = [], [], []
+    by_name = models(b"Mesh")
+    for o, names in meshes:
+        found = by_name.get(written(o), [])
+        if doubt(o, found, "mesh objects"):
+            continue
+        have = {
+            nodes[channel][1]
+            for model in found
+            if model in reached
+            for geometry in under(model, b"Geometry", b"Mesh")
+            for blend in under(geometry, b"Deformer", b"BlendShape")
+            for channel in under(blend, b"Deformer", b"BlendShapeChannel")
+            if under(channel, b"Geometry", b"Shape")
+        }
+        lost_keys += [{"object": label(o), "name": n} for n in names if n not in have]
+    by_name = models(ARMATURE.get(kw.get("armature_nodetype", "NULL")))
+    for o, expected in armatures:
+        if not expected:
+            continue
+        found = by_name.get(written(o), [])
+        if doubt(o, found, "armature or bone records"):
+            continue
+        have, seen, torn = {}, set(), None
+        stack = [(model, None) for model in found if model in reached]
+        while stack:
+            node, parent = stack.pop()
+            for child in under(node, b"Model", b"LimbNode"):
+                if parents[child] > 1:
+                    torn = child
+                if child not in seen:
+                    seen.add(child)
+                    have.setdefault(nodes[child][1], []).append(parent)
+                    stack.append((child, nodes[child][1]))
+        if torn:
+            unsure.append((label(o), f"bone '{nodes[torn][1]}' has {parents[torn]} parent connections"))
+            continue
+        for bone, parent in expected:
+            if bone not in have:
+                lost_bones.append({"armature": label(o), "name": bone})
+            elif parent not in have[bone]:
+                moved.append({"armature": label(o), "name": bone,
+                              "parent": parent, "found_parent": have[bone][0]})
+
+    lost = bool(lost_keys or lost_bones or moved)
+    status = "lost" if lost else "not_verified" if unsure else "match"
+    line = ["Shape keys and bones (read from the FBX records):"]
+    if status == "match":
+        line.append(f"match ({keys} shape key(s), {bones} bone(s)).")
+    else:
+        line.append(f"{'MISMATCH' if lost else 'NOT VERIFIED'}, so parity is false.")
+    if lost_keys:
+        line.append(f"Lost shape keys: {listing(lost_keys, lambda r: (r['object'], r['name']))}.")
+    if lost_bones:
+        line.append(f"Lost bones: {listing(lost_bones, lambda r: (r['armature'], r['name']))}.")
+    if moved:
+        line.append("Bones under another parent: " + listing(moved, lambda r: (
+            r["armature"],
+            f"{r['name']} (under {r['found_parent'] or 'the armature'}, not {r['parent'] or 'the armature'})",
+        )) + ".")
+    if unsure:
+        line.append(f"Not verified: {doubts(unsure)}.")
+    line.append(CLIPS)
+    return json.dumps([" ".join(line), {
+        "status": status,
+        "shape_keys": {"expected": keys, "lost_count": len(lost_keys), "lost": lost_keys[:LISTED]},
+        "bones": {"expected": bones, "lost_count": len(lost_bones), "lost": lost_bones[:LISTED],
+                  "reparented_count": len(moved), "reparented": moved[:LISTED]},
+        "not_verified_count": len(unsure),
+        "not_verified": [{"owner": o, "reason": r} for o, r in unsure[:LISTED]],
+        "animation_clips": "not checked",
+    }])
+"#;
+
+/// The line about shape keys and bones for the reply of a verified FBX
+/// export, and the findings when there was anything to compare. A check that
+/// fails is "not verified", never a pass.
+fn check_rig(
+    py: Python<'_>,
+    path: &str,
+    kw: Map<String, Value>,
+    targets: &[Obj<'_>],
+) -> (Option<String>, Option<Value>) {
+    let checked = (|| -> PyResult<(Option<String>, Option<Value>)> {
+        let helpers = PyDict::new(py);
+        py.run(RIG, Some(&helpers), None)?;
+        let report: String = helpers
+            .as_any()
+            .get_item("check")?
+            .call1((path, Value::Object(kw).to_string(), targets.to_vec()))?
+            .extract()?;
+        serde_json::from_str(&report)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+    })();
+    checked.unwrap_or_else(|e| {
+        let why: String = describe(py, &e).chars().take(500).collect();
+        (
+            Some(format!(
+                "Shape keys and bones (read from the FBX records): NOT VERIFIED, so parity is false. The check failed: {why} \
+                 Animation clips are not checked: use verify_fbx_anim from the blender-export-pipelines skill."
+            )),
+            Some(json!({"status": "not_verified", "reason": why})),
+        )
+    })
+}
+
 /// Reads the vertex colors back from a USD file Blender just wrote. pxr is
 /// USD's own Python module and ships with Blender.
 const USD_COLORS: &CStr = cr##"
@@ -2031,6 +2324,18 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
         if merged && expected["objects"].as_u64().unwrap_or(0) > 1 {
             expected["objects"] = json!(1);
         }
+        // The options as the exporter got them: the caller's win.
+        let (rig_line, rig) = if ext == "fbx" {
+            let mut kw = base.clone();
+            kw.extend(a.options.clone());
+            // In the exporter's context, which its object filters read.
+            let ov = ctx::enter(py)?;
+            let found = check_rig(py, &a.path, kw, &targets);
+            ov.exit();
+            found
+        } else {
+            (None, None)
+        };
         let (imported, left) = reimport(py, &helpers, &a.path, &ext)?;
         let same = |k: &str| expected[k] == imported[k];
         let objects_ok = same("objects");
@@ -2040,7 +2345,7 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
         } else {
             Some(same("materials"))
         };
-        let parity = objects_ok && tris_ok && materials_ok.unwrap_or(true);
+        let geometry = objects_ok && tris_ok && materials_ok.unwrap_or(true);
         let show = |v: &Value| {
             format!(
                 "{} mesh object(s), {} tris{}",
@@ -2057,13 +2362,18 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
             "\nRe-import check: {} (expected {}): {}. {}",
             show(&imported),
             show(&expected),
-            if parity { "match" } else { "MISMATCH" },
+            if geometry { "match" } else { "MISMATCH" },
             if left == 0 {
                 "The scratch import was removed; the scene is unchanged.".to_string()
             } else {
                 format!("{left} datablock(s) from the scratch import could not be removed.")
             }
         ));
+        if let Some(line) = rig_line {
+            text.push('\n');
+            text.push_str(&line);
+        }
+        let parity = geometry && rig.as_ref().is_none_or(|r| r["status"] == "match");
         data["verify"] = json!({
             "expected": expected,
             "imported": imported,
@@ -2071,6 +2381,9 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
             "parity": parity,
             "leftovers": left,
         });
+        if let Some(rig) = rig {
+            data["verify"]["rig"] = rig;
+        }
     }
     if a.preset == Some(ExportPreset::Unreal) {
         lods::report(py, a, &base, &mut text, &mut data);
