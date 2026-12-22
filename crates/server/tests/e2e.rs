@@ -12695,3 +12695,126 @@ bpy.utils.register_class(StandIn)"##,
         "{report}"
     );
 }
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn file_new_can_start_without_any_objects() {
+    /// Sorted names of every object in the file, linked to a scene or not.
+    fn objects(mcp: &mut Mcp) -> Vec<String> {
+        let out = mcp.ok(
+            "exec",
+            json!({"code": "import json\nprint('OBJECTS ' + json.dumps(sorted(o.name for o in D.objects)))",
+                   "read_only": true}),
+        );
+        let line = out
+            .text
+            .lines()
+            .find_map(|l| l.split_once("OBJECTS "))
+            .unwrap_or_else(|| panic!("no object list: {}", out.text));
+        serde_json::from_str(line.1.trim()).unwrap()
+    }
+    let startup = ["Camera", "Cube", "Light"];
+
+    let mut mcp = Mcp::start();
+
+    // The option is in the published schema: a boolean nobody has to pass
+    // (the schema leaves out defaults that are off).
+    let listing = mcp.request("tools/list", json!({}));
+    let file = listing["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "file")
+        .unwrap();
+    let empty = &file["inputSchema"]["properties"]["empty"];
+    assert_eq!(empty["type"], "boolean", "{empty}");
+    assert!(empty.get("default").is_none(), "{empty}");
+    let required = file["inputSchema"]["required"].as_array();
+    assert!(!required.is_some_and(|r| r.contains(&json!("empty"))));
+
+    // Launching, and new without the option or with it off, keep the startup scene.
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    assert_eq!(objects(&mut mcp), startup);
+    for args in [
+        json!({"action": "new"}),
+        json!({"action": "new", "empty": false}),
+    ] {
+        let out = mcp.ok("file", args.clone());
+        assert!(out.text.contains("startup scene"), "{args}: {}", out.text);
+        assert_eq!(objects(&mut mcp), startup, "{args}");
+    }
+
+    // Unsaved changes are refused in the same words with or without the option.
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "Unsaved"}),
+    );
+    let before = objects(&mut mcp);
+    assert_eq!(before, ["Camera", "Cube", "Light", "Unsaved"]);
+    let plain = mcp.call("file", json!({"action": "new"}));
+    let refused = mcp.call("file", json!({"action": "new", "empty": true}));
+    assert!(plain.error && refused.error, "{}", refused.text);
+    assert!(
+        refused.text.contains("unsaved changes") && refused.text.contains("discard_changes=true"),
+        "{}",
+        refused.text
+    );
+    assert_eq!(refused.text, plain.text);
+    assert_eq!(objects(&mut mcp), before);
+    let info = mcp.ok("file", json!({"action": "info"}));
+    assert_eq!(info.data["unsaved_changes"], true, "{}", info.text);
+
+    // Discarding them explicitly leaves no object and none of their data.
+    let out = mcp.ok(
+        "file",
+        json!({"action": "new", "empty": true, "discard_changes": true}),
+    );
+    assert!(out.text.contains("no objects"), "{}", out.text);
+    assert_eq!(objects(&mut mcp), [] as [&str; 0]);
+    let left = mcp.ok(
+        "exec",
+        json!({"code": "print('LEFT', len(D.meshes), len(D.cameras), len(D.lights), len(D.materials), 'SCENES', len(D.scenes))",
+               "read_only": true}),
+    );
+    assert!(left.text.contains("LEFT 0 0 0 0 SCENES 1"), "{}", left.text);
+    let info = mcp.ok("file", json!({"action": "info"}));
+    assert_eq!(info.data["unsaved_changes"], false, "{}", info.text);
+    assert_eq!(info.data["path"], Value::Null, "{}", info.text);
+
+    // Nothing unsaved now, so no discard is needed; the option does not stick.
+    mcp.ok("file", json!({"action": "new"}));
+    assert_eq!(objects(&mut mcp), startup);
+    mcp.ok("file", json!({"action": "new", "empty": true}));
+    assert_eq!(objects(&mut mcp), [] as [&str; 0]);
+
+    // The empty file is a working one: report, build, undo, redo, save, reopen.
+    mcp.ok("scene", json!({}));
+    let made = mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "First"}),
+    );
+    assert!(made.text.contains("First"), "{}", made.text);
+    assert_eq!(objects(&mut mcp), ["First"]);
+    mcp.ok("undo", json!({}));
+    assert_eq!(objects(&mut mcp), [] as [&str; 0]);
+    mcp.ok("undo", json!({"redo": true}));
+    assert_eq!(objects(&mut mcp), ["First"]);
+    mcp.ok("stage", json!({"lighting": "sun"}));
+    let staged = objects(&mut mcp);
+    assert!(staged.len() > 1, "{staged:?}");
+
+    let dir = std::env::temp_dir().join(format!("bmcp_e2e_empty_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let blend = dir.join("from_empty.blend");
+    mcp.ok("file", json!({"action": "save_as", "path": blend}));
+    mcp.ok("file", json!({"action": "new", "empty": true}));
+    assert_eq!(objects(&mut mcp), [] as [&str; 0]);
+    mcp.ok("file", json!({"action": "open", "path": blend}));
+    assert_eq!(objects(&mut mcp), staged);
+
+    mcp.ok("session", json!({"action": "close"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
