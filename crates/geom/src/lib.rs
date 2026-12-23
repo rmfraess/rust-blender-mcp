@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 mod closest;
 mod shading;
+mod solid;
 mod uv_align;
 mod uv_overlap;
 pub use closest::closest_segments;
@@ -14,6 +15,7 @@ pub use shading::{
     Feed, Fix, ImageUse, KELVIN_RANGE, MapRole, NameRole, ambiguity, blackbody, image_role,
     name_role, repair_plan, resolve_role, udim_tile_path,
 };
+pub use solid::{Gaps, Solid, Surface, surface};
 pub use uv_align::{
     IslandDirection, island_directions, rotate_islands, spread, texel_density, uv_islands,
 };
@@ -712,7 +714,7 @@ mod tests {
         build(co, &faces.iter().map(|f| f.to_vec()).collect::<Vec<_>>())
     }
 
-    fn build(co: Vec<f32>, faces: &[Vec<i32>]) -> MeshData {
+    pub(crate) fn build(co: Vec<f32>, faces: &[Vec<i32>]) -> MeshData {
         let mut edges: Vec<i32> = Vec::new();
         let mut index: HashMap<(i32, i32), i32> = HashMap::new();
         let (mut loop_verts, mut loop_edges, mut loop_start) = (Vec::new(), Vec::new(), Vec::new());

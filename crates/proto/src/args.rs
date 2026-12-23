@@ -1739,7 +1739,8 @@ pub struct MeshEditArgs {
     #[serde(default)]
     pub angle: Option<f64>,
     /// For boolean: the cutter object. It is deleted afterwards unless
-    /// keep_other is set.
+    /// keep_other is set, or a target did not change, changed the wrong way
+    /// or could not be judged.
     #[serde(default)]
     pub other: Option<String>,
     #[serde(default)]
@@ -1776,7 +1777,8 @@ pub struct MeshEditArgs {
     /// shown as wire and hidden from renders).
     #[serde(default)]
     pub keep_modifier: bool,
-    /// For boolean: EXACT (default), FAST or MANIFOLD.
+    /// For boolean: EXACT (default), FAST or MANIFOLD (EXACT is used instead
+    /// when only one of target and cutter is mirrored).
     #[serde(default)]
     pub solver: Option<String>,
     /// For set_geometry: vertex positions in object space: [[x, y, z], ...].

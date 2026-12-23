@@ -20028,3 +20028,796 @@ fn export_counts_follow_the_selection_the_options_set() {
     mcp.ok("session", json!({"action": "close"}));
     checks.finish("SCOPE_CHECKS");
 }
+
+/// Defines box, tube, tray and angle: meshes for the boolean tests, linked
+/// into an emptied scene.
+const BOOLEAN_KIT: &str = r##"import bmesh
+from mathutils import Euler, Matrix
+for o in list(D.objects):
+    D.objects.remove(o)
+def link(name, bm, at, place):
+    me = D.meshes.new(name)
+    bm.to_mesh(me)
+    bm.free()
+    o = D.objects.new(name, me)
+    C.scene.collection.objects.link(o)
+    o.matrix_world = place @ Matrix.Translation(at)
+    return o
+def box(name, size, at=(0, 0, 0), place=Matrix(), inside_out=False):
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=size)
+    if inside_out:
+        bmesh.ops.reverse_faces(bm, faces=bm.faces[:])
+    return link(name, bm, at, place)
+def tube(name, depth, at=(0, 0, 0), place=Matrix()):
+    bm = bmesh.new()
+    bmesh.ops.create_cone(bm, cap_ends=True, segments=24, radius1=0.03, radius2=0.03, depth=depth)
+    return link(name, bm, at, place)
+def tray(name, place=Matrix()):
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=0.2)
+    top = [f for f in bm.faces if f.calc_center_median().z > 0.05]
+    bmesh.ops.delete(bm, geom=top, context='FACES')
+    return link(name, bm, (0, 0, 0), place)
+def angle(name, place=Matrix()):
+    bm = bmesh.new()
+    outline = [(-.1, -.1), (.1, -.1), (.1, 0), (0, 0), (0, .1), (-.1, .1)]
+    f = bm.faces.new([bm.verts.new((x, y, -.1)) for x, y in outline])
+    up = bmesh.ops.extrude_face_region(bm, geom=[f])['geom']
+    bmesh.ops.translate(bm, verts=[v for v in up if isinstance(v, bmesh.types.BMVert)], vec=(0, 0, .2))
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    return link(name, bm, (0, 0, 0), place)
+"##;
+
+/// Runs a boolean with E2E_Tool on the targets, after building the scene.
+fn boolean_case(mcp: &mut Mcp, scene: &str, targets: Value, mode: &str, more: Value) -> Outcome {
+    mcp.ok("exec", json!({"code": format!("{BOOLEAN_KIT}{scene}")}));
+    let mut args = json!({"objects": targets, "op": "boolean", "other": "E2E_Tool", "mode": mode});
+    args.as_object_mut()
+        .unwrap()
+        .extend(more.as_object().unwrap().clone());
+    mcp.call("mesh_edit", args)
+}
+
+fn has_object(mcp: &mut Mcp, name: &str) -> bool {
+    let code = format!("D.objects.get('{name}') is not None");
+    let out = mcp.ok("exec", json!({"code": code, "read_only": true}));
+    out.text.contains("True")
+}
+
+/// What one closed target must report after a boolean.
+struct Cut {
+    name: &'static str,
+    scene: &'static str,
+    mode: &'static str,
+    before: f64,
+    after: f64,
+    /// Solid pieces, sealed cavities and through-holes of the result.
+    facts: [u64; 3],
+    /// Part of the warning, or none; with one the cutter is kept.
+    warning: &'static str,
+}
+
+impl Cut {
+    /// The reply has the warning, or none at all when there is none to give.
+    fn warned_in(&self, text: &str) -> bool {
+        text.contains("WARNING") != self.warning.is_empty() && text.contains(self.warning)
+    }
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn mesh_edit_boolean_reports_what_it_did_to_the_solid() {
+    const MISSED: &str = "WARNING: the geometry did not change";
+    let cut = |name, scene, mode, after, facts, warning| Cut {
+        name,
+        scene,
+        mode,
+        before: 0.008,
+        after,
+        facts,
+        warning,
+    };
+    // A 0.2 m cube is 0.008 m3; the 24-sided tube of radius 0.03 takes
+    // 0.000559 m3 out of it over its whole height.
+    let mut cases = vec![
+        cut(
+            "missed_cut",
+            "box('E2E_A', .2, place=P)\nbox('E2E_Tool', .1, (1, 0, 0), P)",
+            "difference",
+            0.008,
+            [1, 0, 0],
+            MISSED,
+        ),
+        cut(
+            "touching_cut",
+            "box('E2E_A', .2, place=P)\nbox('E2E_Tool', .1, (.15, 0, 0), P)",
+            "difference",
+            0.008,
+            [1, 0, 0],
+            MISSED,
+        ),
+        cut(
+            "half_cut",
+            "box('E2E_A', .2, place=P)\nbox('E2E_Tool', .4, (.2, 0, 0), P)",
+            "difference",
+            0.004,
+            [1, 0, 0],
+            "",
+        ),
+        cut(
+            "split_cut",
+            "box('E2E_A', .2, place=P)\nbox('E2E_Tool', .4, (0, 0, 0), P @ Matrix.Diagonal((.25, 1, 1, 1)))",
+            "difference",
+            0.004,
+            [2, 0, 0],
+            "",
+        ),
+        cut(
+            "through_hole",
+            "box('E2E_A', .2, place=P)\ntube('E2E_Tool', .5, place=P)",
+            "difference",
+            0.007441,
+            [1, 0, 1],
+            "",
+        ),
+        cut(
+            "blind_hole",
+            "box('E2E_A', .2, place=P)\ntube('E2E_Tool', .2, (0, 0, .1), P)",
+            "difference",
+            0.00772,
+            [1, 0, 0],
+            "",
+        ),
+        cut(
+            "sealed_cavity",
+            "box('E2E_A', .2, place=P)\nbox('E2E_Tool', .1, place=P)",
+            "difference",
+            0.007,
+            [1, 1, 0],
+            "",
+        ),
+        cut(
+            "missed_union",
+            "box('E2E_A', .2, place=P)\nbox('E2E_Tool', .1, (1, 0, 0), P)",
+            "union",
+            0.009,
+            [2, 0, 0],
+            "WARNING: the union left more solid pieces than before (1 -> 2)",
+        ),
+        cut(
+            "joined_union",
+            "box('E2E_A', .2, place=P)\nbox('E2E_Tool', .1, (.1, 0, 0), P)",
+            "union",
+            0.0085,
+            [1, 0, 0],
+            "",
+        ),
+        cut(
+            "swallowed_union",
+            "box('E2E_A', .2, place=P)\nbox('E2E_Tool', .1, place=P)",
+            "union",
+            0.008,
+            [1, 0, 0],
+            MISSED,
+        ),
+        cut(
+            "kept_overlap",
+            "box('E2E_A', .2, place=P)\nbox('E2E_Tool', .1, (.1, 0, 0), P)",
+            "intersect",
+            0.0005,
+            [1, 0, 0],
+            "",
+        ),
+    ];
+    // The cutter sits in the notch of an L: inside its bounding box, but not
+    // touching it.
+    cases.push(Cut {
+        before: 0.006,
+        ..cut(
+            "cut_in_the_notch",
+            "angle('E2E_A', P)\nbox('E2E_Tool', .05, (.05, .05, 0), P)",
+            "difference",
+            0.006,
+            [1, 0, 0],
+            MISSED,
+        )
+    });
+    // Moved, turned, stretched to 1.5 times the volume, and all of that
+    // mirrored: the verdicts stay the same.
+    let places = [
+        ("at_origin", "P = Matrix()\n", 1.0),
+        (
+            "transformed",
+            "P = Matrix.LocRotScale((3, -2, 1), Euler((.4, .7, -.3)), (1.5, .5, 2))\n",
+            1.5,
+        ),
+        (
+            "mirrored",
+            "P = Matrix.LocRotScale((3, -2, 1), Euler((.4, .7, -.3)), (-1.5, .5, 2))\n",
+            1.5,
+        ),
+    ];
+    let near = |v: &Value, want: f64| v.as_f64().is_some_and(|v| (v - want).abs() < 2e-6);
+
+    let mut checks = Checks::default();
+    let mut mcp = Mcp::start_with(&["--factory-startup"]);
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    for solver in ["EXACT", "MANIFOLD"] {
+        for (place, matrix, grown) in places {
+            for c in &cases {
+                let scene = format!("{matrix}{}", c.scene);
+                let out = boolean_case(
+                    &mut mcp,
+                    &scene,
+                    json!(["E2E_A"]),
+                    c.mode,
+                    json!({"solver": solver}),
+                );
+                let row = &out.data["objects"][0]["boolean"];
+                let kept = has_object(&mut mcp, "E2E_Tool");
+                let failed = !c.warning.is_empty();
+                let ok = !out.error
+                    && row["checked"] == true
+                    && row["solver"] == solver
+                    && row["changed"] == (c.warning != MISSED)
+                    && near(&row["before"]["volume"], c.before * grown)
+                    && near(&row["after"]["volume"], c.after * grown)
+                    && row["after"]["pieces"] == c.facts[0]
+                    && row["after"]["cavities"] == c.facts[1]
+                    && row["after"]["through_holes"] == c.facts[2]
+                    && c.warned_in(&out.text)
+                    && kept == failed
+                    && out.text.contains("Kept the cutter E2E_Tool: check E2E_A") == failed
+                    && out.data["failed_targets"]
+                        == if failed { json!(["E2E_A"]) } else { json!([]) }
+                    && out.data["removed_cutter"]
+                        == if failed {
+                            Value::Null
+                        } else {
+                            json!("E2E_Tool")
+                        };
+                checks.add(
+                    &format!("{}_{solver}_{place}", c.name),
+                    ok,
+                    format!("cutter kept: {kept}; {} {}", out.text, out.data),
+                );
+
+                // As a live modifier the same facts, against the mesh without
+                // it, and the cutter always stays.
+                let live = boolean_case(
+                    &mut mcp,
+                    &scene,
+                    json!(["E2E_A"]),
+                    c.mode,
+                    json!({"solver": solver, "keep_modifier": true}),
+                );
+                let row_live = &live.data["objects"][0];
+                let ok = !live.error
+                    && row_live["modifier"] == "Boolean"
+                    && row_live["before"] == row_live["after"]
+                    && row_live["boolean"]["checked"] == true
+                    && row_live["boolean"] == *row
+                    && live.data["failed_targets"] == out.data["failed_targets"]
+                    && c.warned_in(&live.text)
+                    && has_object(&mut mcp, "E2E_Tool");
+                checks.add(
+                    &format!("{}_{solver}_{place}_modifier", c.name),
+                    ok,
+                    format!("{} {}", live.text, live.data),
+                );
+            }
+        }
+
+        // Two targets, one missed: the cutter stays and only that one is named.
+        let two = boolean_case(
+            &mut mcp,
+            "box('E2E_A', .2)\nbox('E2E_B', .2, (2, 0, 0))\ntube('E2E_Tool', .5)",
+            json!(["E2E_A", "E2E_B"]),
+            "difference",
+            json!({"solver": solver}),
+        );
+        let ok = !two.error
+            && two.data["failed_targets"] == json!(["E2E_B"])
+            && two.data["objects"][0]["boolean"]["changed"] == true
+            && two.data["objects"][1]["boolean"]["changed"] == false
+            && two.data["removed_cutter"].is_null()
+            && two.text.contains("Kept the cutter E2E_Tool: check E2E_B.")
+            && has_object(&mut mcp, "E2E_Tool");
+        checks.add(
+            &format!("two_targets_one_missed_{solver}"),
+            ok,
+            format!("{} {}", two.text, two.data),
+        );
+    }
+
+    // An open target: no volume, but a miss is still seen. MANIFOLD refuses
+    // open meshes, so nothing may change then.
+    const TRAY_CUT: &str = "tray('E2E_A')\ntube('E2E_Tool', .3, (0, 0, -.1))";
+    let open = boolean_case(
+        &mut mcp,
+        TRAY_CUT,
+        json!(["E2E_A"]),
+        "difference",
+        json!({}),
+    );
+    let row = &open.data["objects"][0]["boolean"];
+    let ok = !open.error
+        && row["checked"] == false
+        && row["changed"] == true
+        && row["before"].is_null()
+        && open.text.contains("volume and holes not checked")
+        && !open.text.contains("WARNING")
+        && open.data["removed_cutter"] == "E2E_Tool";
+    checks.add(
+        "open_target_EXACT",
+        ok,
+        format!("{} {}", open.text, open.data),
+    );
+    let missed = boolean_case(
+        &mut mcp,
+        "tray('E2E_A')\ntube('E2E_Tool', .3, (1, 0, 0))",
+        json!(["E2E_A"]),
+        "difference",
+        json!({}),
+    );
+    let ok = !missed.error
+        && missed.data["objects"][0]["boolean"]["changed"] == false
+        && missed.text.contains(MISSED)
+        && missed.text.contains("volume and holes not checked")
+        && missed.data["failed_targets"] == json!(["E2E_A"])
+        && has_object(&mut mcp, "E2E_Tool");
+    checks.add(
+        "open_target_missed_EXACT",
+        ok,
+        format!("{} {}", missed.text, missed.data),
+    );
+    let refused = boolean_case(
+        &mut mcp,
+        TRAY_CUT,
+        json!(["E2E_A"]),
+        "difference",
+        json!({"solver": "MANIFOLD"}),
+    );
+    let left = mcp.ok(
+        "exec",
+        json!({"code": "len(D.objects['E2E_A'].data.polygons)", "read_only": true}),
+    );
+    checks.add(
+        "open_target_MANIFOLD",
+        refused.error && left.text.contains("=> 5") && has_object(&mut mcp, "E2E_Tool"),
+        refused.text,
+    );
+
+    // A cutter with its normals inside out: MANIFOLD adds where it should
+    // remove, and removes where it should add.
+    for (mode, after, warning) in [
+        (
+            "difference",
+            0.0085,
+            "WARNING: the subtraction raised the volume",
+        ),
+        ("union", 0.0075, "WARNING: the union lowered the volume"),
+    ] {
+        let out = boolean_case(
+            &mut mcp,
+            "box('E2E_A', .2)\nbox('E2E_Tool', .1, (.1, 0, 0), inside_out=True)",
+            json!(["E2E_A"]),
+            mode,
+            json!({"solver": "MANIFOLD"}),
+        );
+        let ok = !out.error
+            && near(&out.data["objects"][0]["boolean"]["after"]["volume"], after)
+            && out.text.contains(warning)
+            && out.data["failed_targets"] == json!(["E2E_A"])
+            && has_object(&mut mcp, "E2E_Tool");
+        checks.add(
+            &format!("wrong_way_{mode}"),
+            ok,
+            format!("{} {}", out.text, out.data),
+        );
+    }
+
+    // Blender does not evaluate a target disabled in viewports: a live
+    // modifier on it is not called a miss.
+    let hidden = boolean_case(
+        &mut mcp,
+        "box('E2E_A', .2).hide_viewport = True\ntube('E2E_Tool', .5)",
+        json!(["E2E_A"]),
+        "difference",
+        json!({"keep_modifier": true}),
+    );
+    let row = &hidden.data["objects"][0]["boolean"];
+    let ok = !hidden.error
+        && row["changed"].is_null()
+        && row["checked"] == false
+        && hidden.text.contains("result not checked")
+        && !hidden.text.contains("WARNING");
+    checks.add(
+        "disabled_target_modifier",
+        ok,
+        format!("{} {}", hidden.text, hidden.data),
+    );
+    mcp.ok("session", json!({"action": "close"}));
+    checks.finish("BOOLEAN_CHECKS");
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn mesh_edit_manifold_boolean_is_right_on_mirrored_objects() {
+    let mut checks = Checks::default();
+    let mut mcp = Mcp::start_with(&["--factory-startup"]);
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    for (mode, want) in [("difference", 0.007441), ("union", 0.008559)] {
+        for (who, a, tool) in [
+            ("neither", 1, 1),
+            ("target", -1, 1),
+            ("cutter", 1, -1),
+            ("both", -1, -1),
+        ] {
+            for solver in ["MANIFOLD", "EXACT"] {
+                // As much of the tube sticks out of the cube as is inside.
+                let scene = format!(
+                    "box('E2E_A', .2).scale.x = {a}\ntube('E2E_Tool', .4).scale.x = {tool}"
+                );
+                let out = boolean_case(
+                    &mut mcp,
+                    &scene,
+                    json!(["E2E_A"]),
+                    mode,
+                    json!({"solver": solver}),
+                );
+                // Measured by Blender, not by the reply.
+                let measured = mcp.ok(
+                    "exec",
+                    json!({"code": "import bmesh\nbm = bmesh.new()\nbm.from_mesh(D.objects['E2E_A'].data)\nv = bm.calc_volume()\nbm.free()\nround(v, 6)",
+                           "read_only": true}),
+                );
+                let one_mirrored = a * tool < 0;
+                let switched = solver == "MANIFOLD" && one_mirrored;
+                let row = &out.data["objects"][0]["boolean"];
+                let ok = !out.error
+                    && measured.text.contains(&format!("=> {want}"))
+                    && row["after"]["volume"]
+                        .as_f64()
+                        .is_some_and(|v| (v - want).abs() < 1e-6)
+                    && out.text.contains("used EXACT: MANIFOLD is wrong") == switched
+                    && row["solver"] == if switched { "EXACT" } else { solver }
+                    && row["solver_replaced"]
+                        == if switched {
+                            json!("MANIFOLD")
+                        } else {
+                            Value::Null
+                        }
+                    && !out.text.contains("WARNING");
+                checks.add(
+                    &format!("{mode}_{who}_{solver}"),
+                    ok,
+                    format!(
+                        "measured {}; {} {}",
+                        measured.text.trim(),
+                        out.text,
+                        out.data
+                    ),
+                );
+            }
+        }
+    }
+    // The switch is made per target, and holds for a live modifier.
+    let live = boolean_case(
+        &mut mcp,
+        "box('E2E_A', .2)\nbox('E2E_B', .2).scale.y = -1\ntube('E2E_Tool', .5)",
+        json!(["E2E_A", "E2E_B"]),
+        "difference",
+        json!({"solver": "MANIFOLD", "keep_modifier": true}),
+    );
+    let solvers = mcp.ok(
+        "exec",
+        json!({"code": "[D.objects[n].modifiers['Boolean'].solver for n in ('E2E_A', 'E2E_B')]", "read_only": true}),
+    );
+    checks.add(
+        "per_target_modifier",
+        !live.error
+            && solvers.text.contains("['MANIFOLD', 'EXACT']")
+            && live.text.matches("used EXACT: MANIFOLD is wrong").count() == 1,
+        format!("{} {}", solvers.text, live.text),
+    );
+    mcp.ok("session", json!({"action": "close"}));
+    checks.finish("MIRROR_CHECKS");
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn mesh_edit_boolean_report_holds_in_hard_cases() {
+    const MISSED: &str = "WARNING: the geometry did not change";
+    let mut checks = Checks::default();
+    let mut mcp = Mcp::start_with(&["--factory-startup"]);
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    let near = |v: &Value, want: f64| v.as_f64().is_some_and(|v| (v - want).abs() < 2e-6 * want);
+    let one = || json!(["E2E_A"]);
+
+    for solver in ["EXACT", "MANIFOLD"] {
+        // Every vertex of the hole is there before the cut, and the walls
+        // have the area the two openings lose.
+        let out = boolean_case(
+            &mut mcp,
+            "bm = bmesh.new()
+bmesh.ops.create_cube(bm, size=3)
+bmesh.ops.subdivide_edges(bm, edges=bm.edges[:], cuts=2, use_grid_fill=True)
+for v in bm.verts:
+    v.co.z /= 6
+link('E2E_A', bm, (0, 0, 0), Matrix())
+box('E2E_Tool', 1)",
+            one(),
+            "difference",
+            json!({"solver": solver}),
+        );
+        let row = &out.data["objects"][0]["boolean"];
+        checks.add(
+            &format!("hole_through_existing_vertices_{solver}"),
+            !out.error
+                && row["changed"] == true
+                && near(&row["before"]["volume"], 4.5)
+                && near(&row["after"]["volume"], 4.0)
+                && row["after"]["through_holes"] == 1
+                && !out.text.contains("WARNING")
+                && out.data["removed_cutter"] == "E2E_Tool",
+            format!("{} {}", out.text, out.data),
+        );
+
+        // Faces that are not flat are measured by the triangles Blender
+        // divides them into, and a cut that misses them is still a miss.
+        let out = boolean_case(
+            &mut mcp,
+            "box('E2E_A', 2).data.vertices[7].co.z += 1\nbox('E2E_Tool', 1, (5, 0, 0))",
+            one(),
+            "difference",
+            json!({"solver": solver}),
+        );
+        let row = &out.data["objects"][0]["boolean"];
+        checks.add(
+            &format!("bent_faces_{solver}"),
+            !out.error && near(&row["before"]["volume"], 28.0 / 3.0) && out.text.contains(MISSED),
+            format!("{} {}", out.text, out.data),
+        );
+        let out = boolean_case(
+            &mut mcp,
+            "import random
+random.seed(1)
+bm = bmesh.new()
+bmesh.ops.create_cube(bm, size=2)
+bmesh.ops.subdivide_edges(bm, edges=bm.edges[:], cuts=4, use_grid_fill=True)
+for v in bm.verts:
+    v.co += Matrix.Diagonal([random.uniform(-.1, .1) for _ in range(3)]) @ v.co
+link('E2E_A', bm, (0, 0, 0), Matrix())
+box('E2E_Tool', 1, (5, 0, 0))",
+            one(),
+            "difference",
+            json!({"solver": solver}),
+        );
+        checks.add(
+            &format!("uneven_faces_missed_{solver}"),
+            !out.error && out.text.contains(MISSED) && has_object(&mut mcp, "E2E_Tool"),
+            format!("{} {}", out.text, out.data),
+        );
+
+        // Two boxes in one mesh, the second inside out: no volume to speak of.
+        const TWO: &str = "bm = bmesh.new()
+bmesh.ops.create_cube(bm, size=2)
+bmesh.ops.create_cube(bm, size=2, matrix=Matrix.Translation((4, 0, 0)))
+bmesh.ops.reverse_faces(bm, faces=[f for f in bm.faces if f.calc_center_median().x > 2])
+link('E2E_A', bm, (0, 0, 0), Matrix())
+";
+        for (name, tool, missed) in [("cut", 1, false), ("missed", 9, true)] {
+            let out = boolean_case(
+                &mut mcp,
+                &format!("{TWO}box('E2E_Tool', 1, ({tool}, 0, 0))"),
+                one(),
+                "difference",
+                json!({"solver": solver}),
+            );
+            let row = &out.data["objects"][0]["boolean"];
+            checks.add(
+                &format!("mixed_orientation_{name}_{solver}"),
+                !out.error
+                    && row["checked"] == false
+                    && row["before"].is_null()
+                    && row["changed"] == !missed
+                    && out.text.contains(
+                        "volume and holes not checked: the target has 1 piece(s) facing inward",
+                    )
+                    && !out.text.contains('%')
+                    && out.text.contains("WARNING") == missed
+                    && has_object(&mut mcp, "E2E_Tool") == missed,
+                format!("{} {}", out.text, out.data),
+            );
+        }
+    }
+
+    // Mesh data far from the origin of its object: positions are coarse
+    // there, but a cut that adds half a cubic metre is seen.
+    let out = boolean_case(
+        &mut mcp,
+        "box('E2E_A', 2).data.transform(Matrix.Translation((1000000, 0, 0)))
+box('E2E_Tool', 1, (1000001, 0, 0), inside_out=True)",
+        one(),
+        "difference",
+        json!({"solver": "MANIFOLD"}),
+    );
+    let row = &out.data["objects"][0]["boolean"];
+    checks.add(
+        "wrong_way_far_from_the_origin",
+        !out.error
+            && near(&row["after"]["volume"], 8.5)
+            && out
+                .text
+                .contains("WARNING: the subtraction raised the volume")
+            && has_object(&mut mcp, "E2E_Tool"),
+        format!("{} {}", out.text, out.data),
+    );
+
+    // A cutter with its normals inside out turns part of a sound target
+    // inward: that is a bad result, not one that was merely not checked.
+    for (solver, x) in [("MANIFOLD", 0), ("MANIFOLD", 1000), ("FAST", 0)] {
+        let out = boolean_case(
+            &mut mcp,
+            &format!(
+                "box('E2E_A', 2).data.transform(Matrix.Translation(({x}, 0, 0)))
+box('E2E_Tool', 1, ({x} + 1, 0, 0), inside_out=True)"
+            ),
+            one(),
+            "union",
+            json!({"solver": solver}),
+        );
+        checks.add(
+            &format!("inward_cutter_union_at_{x}_{solver}"),
+            !out.error
+                && out.data["objects"][0]["boolean"]["checked"] == false
+                && out.text.contains("WARNING: the result now has ")
+                && out.text.contains("the cutter probably faces inward")
+                && out.data["failed_targets"] == json!(["E2E_A"])
+                && has_object(&mut mcp, "E2E_Tool"),
+            format!("{} {}", out.text, out.data),
+        );
+    }
+
+    // A narrow hole through a wide plate: turning the plate does not make its
+    // volume less certain, and a small change is not printed as none.
+    for (name, turn, thick, after, says) in [
+        (
+            "thin_plate_upright",
+            "0, 0, 0",
+            0.002,
+            0.001_999_975,
+            "0.002 -> 0.00199998 m3 (-0.0012%)",
+        ),
+        (
+            "thin_plate_turned",
+            ".4, .7, .2",
+            0.002,
+            0.001_999_975,
+            "0.002 -> 0.00199998 m3 (-0.0012%)",
+        ),
+        (
+            "small_hole_text",
+            "0, 0, 0",
+            0.05,
+            0.049_999_38,
+            "0.05 -> 0.049999 m3 (-0.0012%)",
+        ),
+    ] {
+        for solver in ["EXACT", "MANIFOLD"] {
+            let out = boolean_case(
+                &mut mcp,
+                &format!(
+                    "P = Euler(({turn})).to_matrix().to_4x4()
+for v in box('E2E_A', 1, place=P).data.vertices:
+    v.co.z *= {thick}
+bm = bmesh.new()
+bmesh.ops.create_cone(bm, cap_ends=True, segments=24, radius1=.002, radius2=.002, depth=.2)
+link('E2E_Tool', bm, (0, 0, 0), P)"
+                ),
+                one(),
+                "difference",
+                json!({"solver": solver}),
+            );
+            let row = &out.data["objects"][0]["boolean"];
+            checks.add(
+                &format!("{name}_{solver}"),
+                !out.error
+                    && row["changed"] == true
+                    && near(&row["after"]["volume"], after)
+                    && row["after"]["through_holes"] == 1
+                    && out.text.contains(&format!("volume {says}"))
+                    && !out.text.contains("WARNING")
+                    && out.data["removed_cutter"] == "E2E_Tool",
+                format!("{} {}", out.text, out.data),
+            );
+        }
+    }
+
+    // The line from the cavity's first corner leaves through the diagonal of
+    // the outer top face.
+    let out = boolean_case(
+        &mut mcp,
+        "x, y, z, s = 327651, 141592, -1000000, 100000
+bm = bmesh.new()
+bmesh.ops.create_cube(bm, size=2000000, matrix=Matrix.Translation((0, 0, -1000000)))
+v = [bm.verts.new((x + a * s, y + b * s, z + c * s)) for c in (0, 1) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))]
+for f in ((0, 1, 2, 3), (4, 7, 6, 5), (0, 4, 5, 1), (1, 5, 6, 2), (2, 6, 7, 3), (3, 7, 4, 0)):
+    bm.faces.new([v[i] for i in f])
+link('E2E_A', bm, (0, 0, 0), Matrix())
+box('E2E_Tool', 1000, (3000000, 0, 0))",
+        one(),
+        "difference",
+        json!({}),
+    );
+    let row = &out.data["objects"][0]["boolean"];
+    checks.add(
+        "cavity_under_a_diagonal",
+        !out.error && row["before"]["pieces"] == 1 && row["before"]["cavities"] == 1,
+        format!("{} {}", out.text, out.data),
+    );
+
+    // A dent a millimetre deep in a cube of two kilometres.
+    let out = boolean_case(
+        &mut mcp,
+        "box('E2E_A', 2000)\nbox('E2E_Tool', .5, (0, 0, 1000.249))",
+        one(),
+        "difference",
+        json!({}),
+    );
+    checks.add(
+        "small_dent_in_a_large_cube",
+        !out.error
+            && out.data["objects"][0]["after"]["verts"] == 16
+            && out.data["objects"][0]["boolean"]["changed"] == true
+            && !out.text.contains(MISSED),
+        format!("{} {}", out.text, out.data),
+    );
+
+    // Objects that share a mesh each get their own live modifier.
+    let out = boolean_case(
+        &mut mcp,
+        "a = box('E2E_A', .2)
+b = D.objects.new('E2E_B', a.data)
+C.scene.collection.objects.link(b)
+b.location.x = 2
+tube('E2E_Tool', .5)",
+        json!(["E2E_A", "E2E_B"]),
+        "difference",
+        json!({"keep_modifier": true}),
+    );
+    let modifiers = mcp.ok(
+        "exec",
+        json!({"code": "[len(D.objects[n].modifiers) for n in ('E2E_A', 'E2E_B')]", "read_only": true}),
+    );
+    checks.add(
+        "shared_mesh_live_modifiers",
+        !out.error
+            && modifiers.text.contains("[1, 1]")
+            && !out.text.contains("already done")
+            && out.data["failed_targets"] == json!(["E2E_B"]),
+        format!("{} {} {}", modifiers.text, out.text, out.data),
+    );
+
+    // Flattened to nothing: whether the cut worked is not known.
+    let out = boolean_case(
+        &mut mcp,
+        "box('E2E_A', .2).scale.z = 0\ntube('E2E_Tool', .5)",
+        one(),
+        "difference",
+        json!({}),
+    );
+    checks.add(
+        "unknown_result_keeps_the_cutter",
+        !out.error
+            && out.data["objects"][0]["boolean"]["changed"].is_null()
+            && out.text.contains("result not checked: ")
+            && out.text.contains("Kept the cutter E2E_Tool: check E2E_A.")
+            && has_object(&mut mcp, "E2E_Tool"),
+        format!("{} {}", out.text, out.data),
+    );
+    mcp.ok("session", json!({"action": "close"}));
+    checks.finish("HARD_CHECKS");
+}

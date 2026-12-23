@@ -4,12 +4,15 @@
 
 use crate::error::{OpErr, OpResult, describe, invalid};
 use crate::ops::io::call_op;
+use crate::ops::mesh::{Borrowed, read};
 use crate::ops::modifier::apply_one;
 use crate::ops::scene::{evaluated_counts, mesh_counts};
-use crate::ops::util::{object_mode, rad, remove_orphans, select_only, update};
+use crate::ops::util::{matrix, object_mode, rad, remove_orphans, select_only, update};
+use crate::ops::uv::loop_triangles;
 use crate::px::{Obj, Px, bpy, foreach_set_bool};
 use crate::rna::assign;
 use crate::{kwargs, lookup};
+use bmcp_geom::{Gaps, Solid, Surface, surface};
 use bmcp_proto::{MeshEditArgs, MeshEditOp, Reply};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PySet};
@@ -567,6 +570,241 @@ fn boolean_operation(mode: Option<&str>) -> Result<&'static str, OpErr> {
     })
 }
 
+/// The solver for one target, and whether it replaces the one asked for:
+/// Blender 5.3's MANIFOLD adds instead of removing, and the reverse, when
+/// exactly one of the two objects is mirrored.
+fn target_solver(solver: String, o: &Obj<'_>, cutter: &Obj<'_>) -> PyResult<(String, bool)> {
+    if solver == "MANIFOLD" && (determinant(o)? < 0.0) != (determinant(cutter)? < 0.0) {
+        return Ok(("EXACT".into(), true));
+    }
+    Ok((solver, false))
+}
+
+/// The world matrix of o without its translation.
+fn linear(o: &Obj<'_>) -> PyResult<[[f64; 3]; 3]> {
+    let m = matrix(o)?;
+    Ok(std::array::from_fn(|i| std::array::from_fn(|j| m[i][j])))
+}
+
+fn determinant(o: &Obj<'_>) -> PyResult<f64> {
+    let [a, b, c] = linear(o)?;
+    Ok(
+        a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+            + a[2] * (b[0] * c[1] - b[1] * c[0]),
+    )
+}
+
+/// The evaluated surface of o in world space, or why it is not known. With
+/// `live` its modifiers must have been evaluated.
+fn evaluated_surface(py: Python<'_>, o: &Obj<'_>, live: bool) -> Result<Surface, String> {
+    let got = (|| -> Result<Option<Surface>, OpErr> {
+        if live {
+            let depsgraph = bpy(py)?.path("context.evaluated_depsgraph_get")?.call0()?;
+            let evaluated = o.call_method1("evaluated_get", (depsgraph,))?;
+            if !evaluated.b("is_evaluated")? {
+                return Err(invalid(
+                    "Blender does not evaluate it (disabled in viewports or in an excluded collection)",
+                ));
+            }
+        }
+        let borrowed = Borrowed::get(py, o, true)?;
+        let data = read(&borrowed.mesh, false)
+            .and_then(|data| Ok((data, loop_triangles(&borrowed.mesh)?)));
+        borrowed.done();
+        let (data, tris) = data?;
+        Ok(surface(&data, &tris, linear(o)?))
+    })();
+    match got {
+        Ok(Some(s)) => Ok(s),
+        Ok(None) => Err("a position is not finite or the scale is zero".into()),
+        Err(e) => Err(e.message(py)),
+    }
+}
+
+/// What a boolean did to one target.
+struct Verdict {
+    data: Value,
+    text: String,
+    /// The geometry changed; None when that is not known.
+    changed: Option<bool>,
+    /// The target was not changed, or not the way the operation should.
+    failed: bool,
+}
+
+/// A number with so many significant digits.
+fn sig(v: f64, count: i32) -> String {
+    if v == 0.0 {
+        return "0".into();
+    }
+    let digits = count - 1 - v.abs().log10().floor() as i32;
+    if !(0..=count + 5).contains(&digits) {
+        let short = format!("{v:.*e}", count as usize - 1);
+        return format!("{:e}", short.parse().unwrap_or(v));
+    }
+    let s = format!("{v:.*}", digits as usize);
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').into()
+    } else {
+        s
+    }
+}
+
+/// Compares a target before and after a boolean. `unit` is the length of one
+/// Blender unit in metres.
+fn boolean_verdict(
+    operation: &str,
+    before: &Result<Surface, String>,
+    after: &Result<Surface, String>,
+    unit: f64,
+) -> Verdict {
+    let (b, a) = match (before, after) {
+        (Ok(b), Ok(a)) => (b, a),
+        (Err(e), _) | (_, Err(e)) => {
+            return Verdict {
+                data: json!({"changed": null, "checked": false, "reason": e, "before": null, "after": null, "warnings": []}),
+                text: format!("; result not checked: {e}"),
+                changed: None,
+                failed: false,
+            };
+        }
+    };
+    let changed = !b.same_as(a);
+    let mut warnings = Vec::new();
+    if !changed {
+        warnings.push(format!(
+            "the geometry did not change: the cutter {}",
+            match operation {
+                "UNION" => "added nothing",
+                _ => "removed nothing",
+            }
+        ));
+    }
+    let (reason, facts, text) = match (&b.solid, &a.solid) {
+        (Ok(sb), Ok(sa)) if !b.is_empty() => {
+            // A target that was inside out may come back either way round.
+            let (vb, va) = if sb.volume < 0.0 {
+                (-sb.volume, sa.volume.abs())
+            } else {
+                (sb.volume, sa.volume)
+            };
+            let noise = a.volume_noise;
+            let same_volume = (va - vb).abs() <= noise;
+            if changed {
+                if operation == "UNION" && sa.pieces > sb.pieces {
+                    warnings.push(format!(
+                        "the union left more solid pieces than before ({} -> {}): a part is not joined",
+                        sb.pieces, sa.pieces
+                    ));
+                }
+                match operation {
+                    "UNION" | "DIFFERENCE" if same_volume => warnings.push(
+                        "the volume change is too small to judge at this size or distance from the object origin".into(),
+                    ),
+                    "UNION" if va < vb => warnings.push("the union lowered the volume".into()),
+                    "DIFFERENCE" if va > vb => {
+                        warnings.push("the subtraction raised the volume".into());
+                    }
+                    _ => {}
+                }
+                if va < -noise {
+                    warnings.push("the result is inside out".into());
+                }
+            }
+            let cubic = unit.powi(3);
+            let facts = |s: &Solid, v: f64| {
+                json!({
+                    "volume": format!("{:.6e}", v * cubic).parse::<f64>().unwrap_or(v * cubic),
+                    "pieces": s.pieces,
+                    "cavities": s.cavities,
+                    "through_holes": s.holes,
+                })
+            };
+            let mut text = format!("; volume {}", sig(vb * cubic, 4));
+            if !same_volume {
+                // As many digits as it takes to tell the two apart.
+                let (b, a) = (4..=17)
+                    .map(|n| (sig(vb * cubic, n), sig(va * cubic, n)))
+                    .find(|(b, a)| b != a)
+                    .unwrap_or_default();
+                text = format!("; volume {b} -> {a}");
+            }
+            text.push_str(" m3");
+            if !same_volume && vb > 0.0 {
+                let percent = (va - vb) / vb * 1e2;
+                let sign = if va > vb { "+" } else { "" };
+                let short = match (percent * 1e2).round() / 1e2 {
+                    0.0 => sig(percent, 2),
+                    rounded => sig(rounded, 4),
+                };
+                text.push_str(&format!(" ({sign}{short}%)"));
+            }
+            for (what, b, a) in [
+                ("solid pieces", sb.pieces, sa.pieces),
+                ("sealed cavities", sb.cavities, sa.cavities),
+                ("through-holes", sb.holes, sa.holes),
+            ] {
+                if a != b {
+                    text.push_str(&format!(", {what} {b} -> {a}"));
+                } else if a > 0 {
+                    text.push_str(&format!(", {what} {a}"));
+                }
+            }
+            (None, [facts(sb, vb), facts(sa, va)], text)
+        }
+        (sb, sa) => {
+            if let (Ok(sb), Err(g)) = (sb, sa)
+                && g.open_edges + g.crowded_edges == 0
+            {
+                warnings.push(format!(
+                    "the result now {}: the {} probably faces inward",
+                    open_because(g),
+                    if sb.volume < 0.0 { "target" } else { "cutter" }
+                ));
+            }
+            let why = match (sb, sa) {
+                (Err(g), _) => format!("the target {}", open_because(g)),
+                (_, Err(g)) => format!("the result {}", open_because(g)),
+                _ => "the target had no faces".into(),
+            };
+            let text = format!("; volume and holes not checked: {why}");
+            (Some(why), [Value::Null, Value::Null], text)
+        }
+    };
+    let [facts_before, facts_after] = facts;
+    let warned: String = warnings.iter().map(|w| format!("; WARNING: {w}")).collect();
+    Verdict {
+        failed: !warnings.is_empty(),
+        data: json!({
+            "changed": changed,
+            "checked": reason.is_none(),
+            "reason": reason,
+            "before": facts_before,
+            "after": facts_after,
+            "warnings": warnings,
+        }),
+        text: format!("{warned}{text}"),
+        changed: Some(changed),
+    }
+}
+
+fn open_because(g: &Gaps) -> String {
+    if g.open_edges > 0 {
+        format!("is open ({} boundary edge(s))", g.open_edges)
+    } else if g.crowded_edges > 0 {
+        format!(
+            "is not closed ({} edge(s) shared by three or more faces)",
+            g.crowded_edges
+        )
+    } else if g.inward_pieces > 0 {
+        format!("has {} piece(s) facing inward", g.inward_pieces)
+    } else {
+        format!(
+            "has faces pointing opposite ways ({} edge(s))",
+            g.flipped_edges
+        )
+    }
+}
+
 /// What one edit did besides changing counts.
 #[derive(Default)]
 struct Done {
@@ -576,6 +814,8 @@ struct Done {
     normals: Option<bool>,
     /// The modifier left on the object by a non-destructive boolean.
     modifier: Option<String>,
+    /// The solver a boolean used, and whether it replaced the one asked for.
+    solver: Option<(String, bool)>,
     /// Elements changed, for ops that do not change counts.
     changed: Option<usize>,
     /// The mesh had custom normals that the edit rebuilt without being asked
@@ -848,11 +1088,14 @@ fn edit<'py>(
         MeshEditOp::Boolean => {
             let cutter =
                 cutter.ok_or_else(|| invalid("boolean needs other: the object to combine with"))?;
+            let solver = boolean_solver(py, a.solver.as_deref())?;
+            let (solver, replaced) = target_solver(solver, o, cutter)?;
             let props = [
                 ("operation", json!(boolean_operation(a.mode.as_deref())?)),
                 ("object", json!(cutter.string("name")?)),
-                ("solver", json!(boolean_solver(py, a.solver.as_deref())?)),
+                ("solver", json!(solver)),
             ];
+            done.solver = Some((solver, replaced));
             if a.keep_modifier {
                 let m = o
                     .g("modifiers")?
@@ -1619,11 +1862,17 @@ pub fn run(py: Python<'_>, a: &MeshEditArgs) -> OpResult {
     let mut lines = Vec::new();
     let mut report = Vec::new();
     let mut edited_data = std::collections::HashSet::new();
+    // Targets a boolean left unchanged or changed the wrong way, and with
+    // them those where that is not known.
+    let mut failed: Vec<String> = Vec::new();
+    let mut check: Vec<String> = Vec::new();
     for o in &objs {
         let name = o.string("name")?;
         let mesh = o.g("data")?;
-        // Objects that share one mesh are edited once, not once per object.
-        if let Ok(data_name) = mesh.string("name")
+        // Objects that share one mesh are edited once, not once per object. A
+        // modifier belongs to its object.
+        if !a.keep_modifier
+            && let Ok(data_name) = mesh.string("name")
             && !edited_data.insert(data_name.clone())
         {
             lines.push(format!(
@@ -1634,9 +1883,24 @@ pub fn run(py: Python<'_>, a: &MeshEditArgs) -> OpResult {
         let before = mesh_counts(&mesh)?;
         // Read before the edit, so the check never sees its own changes.
         let shape = helper.as_ref().map(|h| shape_before(py, h, o));
+        let solid = cutter
+            .is_some()
+            .then(|| evaluated_surface(py, o, a.keep_modifier));
         let done = one(py, a, o, cutter.as_ref())?;
         let mesh = o.g("data")?;
         let after = mesh_counts(&mesh)?;
+        let verdict = match solid {
+            Some(b) => {
+                update(py);
+                let unit = bpy(py)?
+                    .path("context.scene.unit_settings")?
+                    .f("scale_length")?;
+                let now = evaluated_surface(py, o, a.keep_modifier);
+                let operation = boolean_operation(a.mode.as_deref())?;
+                Some(boolean_verdict(operation, &b, &now, unit))
+            }
+            None => None,
+        };
         let quiet = matches!(
             a.op,
             MeshEditOp::ShadeSmooth
@@ -1653,7 +1917,11 @@ pub fn run(py: Python<'_>, a: &MeshEditArgs) -> OpResult {
                 after.0,
                 after.1,
                 after.2,
-                if quiet { "" } else { " (counts unchanged)" }
+                match &verdict {
+                    _ if quiet => "",
+                    Some(v) if v.changed == Some(true) => " (counts unchanged, geometry changed)",
+                    _ => " (counts unchanged)",
+                }
             )
         } else {
             format!(
@@ -1696,6 +1964,24 @@ pub fn run(py: Python<'_>, a: &MeshEditArgs) -> OpResult {
             ));
             evaluated = json!({"verts": e.0, "faces": e.1, "tris": e.2});
         }
+        let mut boolean = Value::Null;
+        if let (Some(v), Some((solver, replaced))) = (verdict, &done.solver) {
+            line.push_str(&v.text);
+            boolean = v.data;
+            boolean["solver"] = json!(solver);
+            boolean["solver_replaced"] = json!(replaced.then_some("MANIFOLD"));
+            if *replaced {
+                line.push_str(&format!(
+                    "; used {solver}: MANIFOLD is wrong when only one of the two is mirrored"
+                ));
+            }
+            if v.failed {
+                failed.push(name.clone());
+            }
+            if v.failed || v.changed.is_none() {
+                check.push(name.clone());
+            }
+        }
         lines.push(line);
         let mut row = json!({
             "name": name,
@@ -1710,6 +1996,9 @@ pub fn run(py: Python<'_>, a: &MeshEditArgs) -> OpResult {
         if let Some(s) = shape {
             row["shape"] = s;
         }
+        if !boolean.is_null() {
+            row["boolean"] = boolean;
+        }
         report.push(row);
     }
     let mut removed = None;
@@ -1718,6 +2007,11 @@ pub fn run(py: Python<'_>, a: &MeshEditArgs) -> OpResult {
         if a.keep_modifier {
             lines.push(format!(
                 "Kept the cutter {name} (shown as wire, hidden from renders): moving it updates the result."
+            ));
+        } else if !check.is_empty() {
+            lines.push(format!(
+                "Kept the cutter {name}: check {}.",
+                check.join(", ")
             ));
         } else if !a.keep_other {
             let data = c.opt("data")?;
@@ -1732,13 +2026,17 @@ pub fn run(py: Python<'_>, a: &MeshEditArgs) -> OpResult {
         }
     }
     update(py);
+    let mut data = json!({
+        "op": format!("{:?}", a.op),
+        "objects": report,
+        "removed_cutter": removed,
+    });
+    if cutter.is_some() {
+        data["failed_targets"] = json!(failed);
+    }
     Ok(Reply {
         text: format!("{:?}:\n{}", a.op, lines.join("\n")),
-        data: Some(json!({
-            "op": format!("{:?}", a.op),
-            "objects": report,
-            "removed_cutter": removed,
-        })),
+        data: Some(data),
         ..Default::default()
     })
 }
@@ -1981,5 +2279,26 @@ mod shape_tests {
             text.starts_with("; WARNING: shape lost: no faces are left."),
             "{text}"
         );
+    }
+}
+
+#[cfg(test)]
+mod boolean_tests {
+    use super::*;
+
+    #[test]
+    fn numbers_keep_their_significant_digits() {
+        for (v, count, want) in [
+            (0.0, 4, "0"),
+            (0.007_440_95, 4, "0.007441"),
+            (4.188, 4, "4.188"),
+            (1200.0, 4, "1200"),
+            (-50.0, 4, "-50"),
+            (8e-12, 4, "8e-12"),
+            (0.049_999_38, 5, "0.049999"),
+            (-0.001_24, 2, "-0.0012"),
+        ] {
+            assert_eq!(sig(v, count), want);
+        }
     }
 }

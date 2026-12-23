@@ -739,7 +739,7 @@ fn world_unit(py: Python<'_>) -> Result<(f64, &'static str), OpErr> {
 
 /// The corners of the triangles Blender tessellates a mesh's faces into,
 /// three per triangle.
-fn loop_triangles(mesh: &Obj<'_>) -> PyResult<Vec<i32>> {
+pub fn loop_triangles(mesh: &Obj<'_>) -> PyResult<Vec<i32>> {
     let _ = mesh.call_method0("calc_loop_triangles");
     let tris = mesh.g("loop_triangles")?;
     foreach_get_i32(&tris, "loops", tris.len()? * 3)
