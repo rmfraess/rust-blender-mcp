@@ -139,6 +139,59 @@ impl Analysis {
     }
 }
 
+/// A multiply-and-rotate hasher for the integer keys of the mesh tables.
+/// The default SipHash dominates on meshes with millions of corners; these
+/// tables are only looked up, never iterated in an order that shows.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct FastHasher(u64);
+
+impl FastHasher {
+    #[inline]
+    fn add(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+impl std::hash::Hasher for FastHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.add(u64::from_le_bytes(word));
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, v: u32) {
+        self.add(v as u64);
+    }
+    #[inline]
+    fn write_i32(&mut self, v: i32) {
+        self.add(v as u32 as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.add(v);
+    }
+    #[inline]
+    fn write_i64(&mut self, v: i64) {
+        self.add(v as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        // The table reads both the low and the high bits: fold them together.
+        let h = self.0;
+        (h ^ (h >> 32))
+            .wrapping_mul(0xd6e8_feb8_6659_fd93)
+            .rotate_left(29)
+    }
+}
+
+pub(crate) type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
+
+pub(crate) fn fast_map<K, V>(capacity: usize) -> FastMap<K, V> {
+    HashMap::with_capacity_and_hasher(capacity, Default::default())
+}
+
 fn find(parent: &mut [u32], mut x: u32) -> u32 {
     while parent[x as usize] != x {
         parent[x as usize] = parent[parent[x as usize] as usize];
@@ -279,7 +332,7 @@ pub fn analyze(m: &MeshData) -> Analysis {
 
     // Duplicates: snap positions to a fine grid and count shared cells.
     let cell = diag * 1e-6;
-    let mut cells: HashMap<(i64, i64, i64), u32> = HashMap::with_capacity(nv);
+    let mut cells: FastMap<(i64, i64, i64), u32> = fast_map(nv);
     for i in 0..nv {
         let p = m.point(i);
         *cells
@@ -322,10 +375,77 @@ pub struct UvAudit {
 type UvEdge = (i32, i32, (i64, i64), (i64, i64));
 
 fn uv_key(u: f32, v: f32) -> (i64, i64) {
-    (
-        (u as f64 * 1e5).round() as i64,
-        (v as f64 * 1e5).round() as i64,
-    )
+    (round_i64(u as f64 * 1e5), round_i64(v as f64 * 1e5))
+}
+
+/// `x.round() as i64` without the library call `round` is on x86-64: the
+/// largest number below 0.5, added away from zero, then truncated.
+fn round_i64(x: f64) -> i64 {
+    (x + 0.499_999_999_999_999_94_f64.copysign(x)) as i64
+}
+
+/// Union-find parents of the faces, joined through edges whose UVs match on
+/// both sides. The edges seen so far hang in lists from their lower vertex:
+/// a vertex has few edges and neighbouring faces touch neighbouring
+/// vertices, so this stays in cache where a hash map would not. Past
+/// `CROWD` edges on one vertex (the hub of a fan) a hash map takes over.
+pub(crate) fn join_faces(m: &MeshData, uvs: &[f32]) -> Vec<u32> {
+    const NONE: u32 = u32::MAX;
+    const CROWD: usize = 32;
+    let mut crowded: FastMap<UvEdge, u32> = fast_map(0);
+    let nf = m.faces();
+    let mut parent: Vec<u32> = (0..nf as u32).collect();
+    let mut head = vec![NONE; m.verts().max(1)];
+    let mut seen: Vec<(UvEdge, u32, u32)> = Vec::with_capacity(m.corners() / 2 + 16);
+    for f in 0..nf {
+        let r = m.face(f);
+        if r.is_empty() {
+            continue;
+        }
+        let corner = |c: usize| (m.loop_verts[c], uv_key(uvs[c * 2], uvs[c * 2 + 1]));
+        let first = corner(r.start);
+        let mut here = first;
+        for c in r.clone() {
+            let next = if c + 1 == r.end { first } else { corner(c + 1) };
+            let ((a0, k0), (a1, k1)) = (here, next);
+            here = next;
+            let key = if a0 <= a1 {
+                (a0, a1, k0, k1)
+            } else {
+                (a1, a0, k1, k0)
+            };
+            // The whole key is compared, so a stray index only shares a list.
+            let slot = usize::try_from(key.0)
+                .ok()
+                .filter(|v| *v < head.len())
+                .unwrap_or(0);
+            let (mut at, mut steps) = (head[slot], 0);
+            while at != NONE && seen[at as usize].0 != key {
+                at = seen[at as usize].2;
+                steps += 1;
+            }
+            let other = if at != NONE {
+                Some(seen[at as usize].1)
+            } else if steps < CROWD {
+                seen.push((key, f as u32, head[slot]));
+                head[slot] = seen.len() as u32 - 1;
+                None
+            } else {
+                let known = crowded.get(&key).copied();
+                if known.is_none() {
+                    crowded.insert(key, f as u32);
+                }
+                known
+            };
+            if let Some(other) = other {
+                let (x, y) = (find(&mut parent, f as u32), find(&mut parent, other));
+                if x != y {
+                    parent[x as usize] = y;
+                }
+            }
+        }
+    }
+    parent
 }
 
 fn outside(u: f32, v: f32) -> bool {
@@ -337,8 +457,7 @@ pub fn uv_audit(m: &MeshData) -> Option<UvAudit> {
     let uvs = m.uv.as_ref()?;
     let nf = m.faces();
     let mut a = UvAudit::default();
-    let mut parent: Vec<u32> = (0..nf as u32).collect();
-    let mut edges: HashMap<UvEdge, u32> = HashMap::new();
+    let mut parent = join_faces(m, uvs);
     for f in 0..nf {
         let r = m.face(f);
         let mut area = 0.0f64;
@@ -347,24 +466,6 @@ pub fn uv_audit(m: &MeshData) -> Option<UvAudit> {
             let (u0, v0) = (uvs[c * 2], uvs[c * 2 + 1]);
             let (u1, v1) = (uvs[next * 2], uvs[next * 2 + 1]);
             area += u0 as f64 * v1 as f64 - u1 as f64 * v0 as f64;
-            let (a0, a1) = (m.loop_verts[c], m.loop_verts[next]);
-            let (k0, k1) = (uv_key(u0, v0), uv_key(u1, v1));
-            let key = if a0 <= a1 {
-                (a0, a1, k0, k1)
-            } else {
-                (a1, a0, k1, k0)
-            };
-            match edges.get(&key) {
-                Some(&other) => {
-                    let (x, y) = (find(&mut parent, f as u32), find(&mut parent, other));
-                    if x != y {
-                        parent[x as usize] = y;
-                    }
-                }
-                None => {
-                    edges.insert(key, f as u32);
-                }
-            }
         }
         area /= 2.0;
         if area.abs() < 1e-12 {
@@ -380,14 +481,15 @@ pub fn uv_audit(m: &MeshData) -> Option<UvAudit> {
         .iter()
         .filter(|c| outside(c[0], c[1]))
         .count();
-    let mut roots: HashMap<u32, bool> = HashMap::new();
+    // Per root face: 0 not an island, 1 an island, 2 an island reaching outside.
+    let mut roots = vec![0u8; nf];
     for f in 0..nf {
-        let root = find(&mut parent, f as u32);
+        let root = find(&mut parent, f as u32) as usize;
         let out = m.face(f).any(|c| outside(uvs[c * 2], uvs[c * 2 + 1]));
-        *roots.entry(root).or_insert(false) |= out;
+        roots[root] = roots[root].max(1 + u8::from(out));
     }
-    a.islands = roots.len();
-    a.islands_outside = roots.values().filter(|o| **o).count();
+    a.islands = roots.iter().filter(|r| **r > 0).count();
+    a.islands_outside = roots.iter().filter(|r| **r == 2).count();
     Some(a)
 }
 
@@ -635,6 +737,29 @@ mod tests {
             loop_start,
             uv: None,
         }
+    }
+
+    #[test]
+    fn a_fan_around_one_vertex_is_one_island_and_stays_fast() {
+        // 200,000 triangles share vertex 0: a plain list of its edges would
+        // take billions of steps.
+        let n = 200_000;
+        let mut m = MeshData {
+            co: vec![0.0; (n + 1) * 3],
+            ..Default::default()
+        };
+        let mut uv = Vec::new();
+        for i in 0..n {
+            m.loop_start.push(i as i32 * 3);
+            let (a, b) = (i + 1, (i + 1) % n + 1);
+            m.loop_verts.extend([0, a as i32, b as i32]);
+            for v in [0, a, b] {
+                uv.extend([v as f32 / n as f32, (v % 7) as f32 * 0.1]);
+            }
+        }
+        m.uv = Some(uv);
+        assert_eq!(uv_audit(&m).unwrap().islands, 1);
+        assert!(uv_islands(&m).unwrap().iter().all(|i| *i == 0));
     }
 
     #[test]

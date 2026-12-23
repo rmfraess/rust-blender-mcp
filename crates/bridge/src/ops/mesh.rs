@@ -176,7 +176,7 @@ fn get_inner(a: &MeshGetArgs, b: &Borrowed<'_>) -> OpResult {
     }
     let count = a.count.unwrap_or(500).clamp(1, 20_000);
     let page = |total: usize| -> std::ops::Range<usize> {
-        a.start.min(total)..(a.start + count).min(total)
+        a.start.min(total)..a.start.saturating_add(count).min(total)
     };
     let mut section = |name: &str, total: usize, body: String| {
         let r = page(total);
@@ -319,6 +319,12 @@ pub fn set(py: Python<'_>, a: &MeshSetArgs) -> OpResult {
             )));
         }
         let mesh = existing.g("data")?;
+        if mesh.opt("shape_keys")?.is_some() {
+            return Err(invalid(format!(
+                "'{}' has shape keys, which would keep showing the old shape over the new geometry; remove them first",
+                a.object
+            )));
+        }
         mesh.call_method0("clear_geometry")?;
         (existing, mesh, false)
     };
@@ -349,8 +355,8 @@ pub fn set(py: Python<'_>, a: &MeshSetArgs) -> OpResult {
         (),
         Some(&crate::kwargs!(py, "calc_edges" => true)),
     )?;
-    let fixed: bool = mesh.call_method0("validate")?.extract().unwrap_or(false);
-    if !a.uvs.is_empty() && mesh.g("loops")?.len()? == a.uvs.len() {
+    // Before validation, which may drop faces: it keeps the UVs of the rest.
+    if !a.uvs.is_empty() {
         let layers = mesh.g("uv_layers")?;
         let layer = match layers.path("active") {
             Ok(l) if !l.is_none() => l,
@@ -359,15 +365,25 @@ pub fn set(py: Python<'_>, a: &MeshSetArgs) -> OpResult {
         let flat: Vec<f32> = a.uvs.iter().flatten().copied().collect();
         foreach_set_f32(&layer.g("uv")?, "vector", &flat)?;
     }
+    let fixed: bool = mesh.call_method0("validate")?.extract().unwrap_or(false);
     if let Some(name) = &a.material {
         let mat = lookup::by_name(&data.g("materials")?, "material", name)?;
         let mats = mesh.g("materials")?;
-        if !mats
+        let used = mats
             .each()?
             .iter()
-            .any(|m| !m.is_none() && m.string("name").is_ok_and(|n| &n == name))
-        {
-            mats.call_method1("append", (mat,))?;
+            .position(|m| !m.is_none() && m.eq(&mat).unwrap_or(false));
+        let slot = match used {
+            Some(i) => i,
+            None => {
+                mats.call_method1("append", (mat,))?;
+                mats.len()? - 1
+            }
+        };
+        // New faces use the first slot, which may hold another material.
+        let polys = mesh.g("polygons")?;
+        if slot > 0 {
+            foreach_set_i32(&polys, "material_index", &vec![slot as i32; polys.len()?])?;
         }
     }
     let mut text = format!(

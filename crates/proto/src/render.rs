@@ -660,7 +660,11 @@ pub fn check_frames([start, end, _]: [i32; 3]) -> Result<(), String> {
 /// Joins a directory and a file name with a forward slash (Blender accepts
 /// it on every platform), without doubling separators.
 pub fn join(dir: &str, name: &str) -> String {
-    let dir = dir.trim_end_matches(['/', '\\']);
+    let trimmed = dir.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() && !dir.is_empty() {
+        return format!("/{name}");
+    }
+    let dir = trimmed;
     if dir.is_empty() {
         name.to_string()
     } else {
@@ -973,6 +977,10 @@ mod tests {
                 "é_1"
             ]
         );
+        assert_eq!(cell_output("/", "Hall", ".png"), "/Hall.png");
+        assert_eq!(join("/", "Hall_"), "/Hall_");
+        assert_eq!(join("", "Hall_"), "Hall_");
+        assert_eq!(join("C:/", "Hall_"), "C:/Hall_");
         assert_eq!(cell_output("/out/", "Hall", ".png"), "/out/Hall.png");
         assert_eq!(cell_output("C:\\out", "Hall", ".exr"), "C:\\out/Hall.exr");
         assert_eq!(

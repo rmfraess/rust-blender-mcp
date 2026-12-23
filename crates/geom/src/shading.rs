@@ -172,7 +172,15 @@ fn is_noise(w: &str) -> bool {
         || w.strip_prefix('v').is_some_and(digits)
         || matches!(
             w,
-            "gl" | "dx" | "opengl" | "directx" | "udim" | "tiled" | "map" | "tex" | "texture"
+            "gl" | "dx"
+                | "opengl"
+                | "directx"
+                | "udim"
+                | "uvtile"
+                | "tiled"
+                | "map"
+                | "tex"
+                | "texture"
         )
 }
 
@@ -193,6 +201,20 @@ pub fn name_role(name: &str) -> Option<NameRole> {
             s
         }
         _ => file,
+    };
+    // Blender expands <UVTILE> to u1_v1 through u10_vN. A lone u1 is not a tile.
+    let stem = if let Some((base, v)) = stem.rsplit_once('_')
+        && let Some((name, u)) = base.rsplit_once(|c: char| !c.is_ascii_alphanumeric())
+        && u.strip_prefix(['u', 'U'])
+            .and_then(|s| s.parse::<u32>().ok())
+            .is_some_and(|n| (1..=10).contains(&n))
+        && v.strip_prefix(['v', 'V'])
+            .and_then(|s| s.parse::<u32>().ok())
+            .is_some_and(|n| n > 0)
+    {
+        name
+    } else {
+        stem
     };
     // Split on separators and camelCase humps.
     let mut words: Vec<String> = Vec::new();
@@ -215,8 +237,20 @@ pub fn name_role(name: &str) -> Option<NameRole> {
     if !cur.is_empty() {
         words.push(cur);
     }
-    while words.last().is_some_and(|w| is_noise(w)) {
-        words.pop();
+    // CamelCase splits OpenGL and DirectX. Check the pair before stripping GL.
+    while let [.., last] = words.as_slice() {
+        if let [.., prev, _] = words.as_slice()
+            && matches!(
+                (prev.as_str(), last.as_str()),
+                ("open", "gl") | ("direct", "x")
+            )
+        {
+            words.truncate(words.len() - 2);
+        } else if is_noise(last) {
+            words.pop();
+        } else {
+            break;
+        }
     }
     let last = words.last()?.trim_end_matches(|c: char| c.is_ascii_digit());
     let (_, role, solo) = ROLE_TOKENS.iter().find(|(t, _, _)| *t == last)?;
@@ -495,6 +529,13 @@ mod tests {
             // Conventions and sizes after the role do not hide it.
             ("Brick Wall Normal 4K.png", Some(MapRole::Normal)),
             ("brick_normal_gl.png", Some(MapRole::Normal)),
+            ("Brick_Normal_OpenGL.png", Some(MapRole::Normal)),
+            ("Brick_Normal_DirectX.png", Some(MapRole::Normal)),
+            ("Brick_Normal_opengl.png", Some(MapRole::Normal)),
+            ("Brick_Normal_directx.png", Some(MapRole::Normal)),
+            ("BrickNormalDirectX_4K.png", Some(MapRole::Normal)),
+            ("Brick_Normal_Open.png", None),
+            ("Brick_Normal_X.png", None),
             ("brick_normal_map_2k_v3.png", Some(MapRole::Normal)),
             ("Brick_diffuse_v2.png", Some(MapRole::Color)),
             ("wall.<UDIM>.normal.png", Some(MapRole::Normal)),
@@ -791,6 +832,20 @@ mod tests {
         assert!(!u(Some(MapRole::Normal), true, &[Feed::Color]).needs_float());
         assert!(!u(None, true, &[Feed::Color]).needs_float());
         assert!(!u(Some(MapRole::Color), true, &[Feed::Color, Feed::Data]).needs_float());
+    }
+
+    #[test]
+    fn tiled_map_names() {
+        for file in [
+            "Wall_Roughness.<UVTILE>.png",
+            "Wall_Roughness.u1_v1.png",
+            "Wall_Roughness_u10_v23.exr",
+            "Wall_Roughness.<UDIM>.png",
+        ] {
+            assert_eq!(role(file), Some(MapRole::Roughness), "{file}");
+        }
+        assert_eq!(role("Wall_Roughness_u1.png"), None);
+        assert_eq!(role("Wall_Roughness_u11_v1.png"), None);
     }
 
     #[test]

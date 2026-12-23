@@ -2,50 +2,26 @@
 //! the direction a 3D vector takes in UV space, and the rotation that lines
 //! it up with +U.
 
-use super::{MeshData, UvEdge, V3, cross, dot, find, len, sub, uv_key};
-use std::collections::HashMap;
+use super::{MeshData, V3, cross, dot, find, join_faces, len, sub};
 
 /// Island number (0, 1, ...) of every face: faces joined through edges
 /// whose UVs match on both sides. None without a UV layer.
 pub fn uv_islands(m: &MeshData) -> Option<Vec<u32>> {
     let uvs = m.uv.as_ref()?;
     let nf = m.faces();
-    let mut parent: Vec<u32> = (0..nf as u32).collect();
-    let mut edges: HashMap<UvEdge, u32> = HashMap::new();
-    for f in 0..nf {
-        let r = m.face(f);
-        for c in r.clone() {
-            let next = if c + 1 == r.end { r.start } else { c + 1 };
-            let (a0, a1) = (m.loop_verts[c], m.loop_verts[next]);
-            let (k0, k1) = (
-                uv_key(uvs[c * 2], uvs[c * 2 + 1]),
-                uv_key(uvs[next * 2], uvs[next * 2 + 1]),
-            );
-            let key = if a0 <= a1 {
-                (a0, a1, k0, k1)
-            } else {
-                (a1, a0, k1, k0)
-            };
-            match edges.get(&key) {
-                Some(&other) => {
-                    let (x, y) = (find(&mut parent, f as u32), find(&mut parent, other));
-                    if x != y {
-                        parent[x as usize] = y;
-                    }
-                }
-                None => {
-                    edges.insert(key, f as u32);
-                }
-            }
-        }
-    }
-    let mut ids: HashMap<u32, u32> = HashMap::new();
+    let mut parent = join_faces(m, uvs);
+    // Islands are numbered in the order their first face appears.
+    let mut ids = vec![u32::MAX; nf];
+    let mut count = 0u32;
     Some(
         (0..nf)
             .map(|f| {
-                let root = find(&mut parent, f as u32);
-                let next = ids.len() as u32;
-                *ids.entry(root).or_insert(next)
+                let root = find(&mut parent, f as u32) as usize;
+                if ids[root] == u32::MAX {
+                    ids[root] = count;
+                    count += 1;
+                }
+                ids[root]
             })
             .collect(),
     )
@@ -253,6 +229,9 @@ pub fn rotate_islands(m: &MeshData, uv: &mut [f32], islands: &[u32], rotations: 
     let mut hi = vec![[f64::MIN; 2]; n];
     for (f, isl) in islands.iter().enumerate() {
         let i = *isl as usize;
+        if rotations.get(i).copied().flatten().is_none() {
+            continue;
+        }
         for c in m.face(f) {
             for k in 0..2 {
                 let x = uv[c * 2 + k] as f64;
@@ -415,5 +394,26 @@ mod tests {
         apart.uv.as_mut().unwrap()[8] = 5.0;
         apart.uv.as_mut().unwrap()[14] = 5.0;
         assert_eq!(uv_islands(&apart).unwrap(), vec![0, 1]);
+    }
+
+    #[test]
+    fn rotate_islands_ignores_islands_past_rotations_slice() {
+        let m = MeshData {
+            co: vec![
+                0., 0., 0., 1., 0., 0., 1., 1., 0., 0., 1., 0., 2., 0., 0., 2., 1., 0.,
+            ],
+            edges: vec![],
+            loop_verts: vec![0, 1, 2, 3, 1, 4, 5, 2],
+            loop_edges: vec![],
+            loop_start: vec![0, 4],
+            uv: Some(vec![
+                0., 0., 1., 0., 1., 1., 0., 1., 5., 0., 6., 0., 6., 1., 5., 1.,
+            ]),
+        };
+        let islands = uv_islands(&m).unwrap();
+        assert_eq!(islands, vec![0, 1]);
+        let mut uv = m.uv.clone().unwrap();
+        rotate_islands(&m, &mut uv, &islands, &[Some(std::f64::consts::FRAC_PI_2)]);
+        assert_eq!(&uv[8..], &[5., 0., 6., 0., 6., 1., 5., 1.]);
     }
 }

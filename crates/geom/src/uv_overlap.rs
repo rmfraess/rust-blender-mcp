@@ -123,31 +123,45 @@ pub fn uv_overlaps_checked(
         out.unchecked_triangles += 1;
         out.bad_corner_triangles += 1;
     }
-    let mut tri: Vec<[P; 3]> = Vec::new();
-    let mut tri_face: Vec<u32> = Vec::new();
+    // Kept as f32, as the UVs are: a large mesh has millions of these.
+    let mut tri: Vec<[[f32; 2]; 3]> = Vec::with_capacity(chunks.len());
+    let mut tri_face: Vec<u32> = Vec::with_capacity(chunks.len());
+    let mut face = 0;
     for t in chunks {
-        let Some(c) = t
-            .iter()
-            .map(|&i| usize::try_from(i).ok().filter(|i| *i < corners))
-            .collect::<Option<Vec<_>>>()
-        else {
+        let c = t.map(|i| usize::try_from(i).unwrap_or(usize::MAX));
+        if c.iter().any(|i| *i >= corners) {
             out.unchecked_triangles += 1;
             out.bad_corner_triangles += 1;
             continue;
+        }
+        // Triangles come in face order: look at the last face and the one
+        // after it before searching.
+        let holds = |face: usize| {
+            face > 0
+                && m.loop_start
+                    .get(face - 1)
+                    .is_some_and(|s| *s as usize <= c[0])
+                && m.loop_start.get(face).is_none_or(|s| *s as usize > c[0])
         };
-        let face = m.loop_start.partition_point(|s| *s as usize <= c[0]);
+        if !holds(face) {
+            face = if holds(face + 1) {
+                face + 1
+            } else {
+                m.loop_start.partition_point(|s| *s as usize <= c[0])
+            };
+        }
         let Some(f) = face.checked_sub(1).filter(|f| *f < island.len()) else {
             out.unchecked_triangles += 1;
             out.bad_corner_triangles += 1;
             continue;
         };
-        let mut p: [P; 3] = [0, 1, 2].map(|k| [uvs[c[k] * 2] as f64, uvs[c[k] * 2 + 1] as f64]);
+        let mut p = c.map(|c| [uvs[c * 2], uvs[c * 2 + 1]]);
         if !p.iter().flatten().all(|x| x.is_finite()) {
             out.unchecked_triangles += 1;
             continue;
         }
         out.valid_triangles += 1;
-        let area = signed_area(&p);
+        let area = signed_area(&wide(&p));
         if area == 0.0 {
             // Covers nothing: cannot overlap anything.
             continue;
@@ -164,19 +178,21 @@ pub fn uv_overlaps_checked(
     // the whole grid.
     let n = tri.len();
     let budget = budget.unwrap_or_else(|| OverlapBudget::scaled(n));
-    let bbox: Vec<[f64; 4]> = tri.iter().map(bounds).collect();
+    let bbox: Vec<[f32; 4]> = tri.iter().map(bounds).collect();
     // (island, island) -> summed intersection area of their triangle pairs.
     let mut pair_area: HashMap<(u32, u32), f64> = HashMap::new();
     let mut stopped = None;
     if n > 1 {
         let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
         for b in &bbox {
+            let b = b.map(f64::from);
             lo = [lo[0].min(b[0]), lo[1].min(b[1])];
             hi = [hi[0].max(b[2]), hi[1].max(b[3])];
         }
         let (w, h) = ((hi[0] - lo[0]).max(1e-12), (hi[1] - lo[1]).max(1e-12));
         let mut extent: Vec<f64> = bbox
             .iter()
+            .map(|b| b.map(f64::from))
             .map(|b| (b[2] - b[0]).max(b[3] - b[1]))
             .collect();
         let mid = extent.len() / 2;
@@ -184,14 +200,16 @@ pub fn uv_overlaps_checked(
         let side = ((w * h) / n as f64).sqrt().max(median).max(1e-12);
         let gx = ((w / side).ceil() as usize).clamp(1, 2048);
         let gy = ((h / side).ceil() as usize).clamp(1, 2048);
-        let cell = |x: f64, y: f64| {
+        let cell = |x: f32, y: f32| {
+            let (x, y) = (x as f64, y as f64);
             let cx = (((x - lo[0]) / w * gx as f64) as usize).min(gx - 1);
             let cy = (((y - lo[1]) / h * gy as f64) as usize).min(gy - 1);
             (cx, cy)
         };
-        let mut grid: Vec<Vec<u32>> = vec![Vec::new(); gx * gy];
+        // Triangles by cell in one flat list: count, then fill.
+        let mut start = vec![0u32; gx * gy + 1];
         let mut placed = 0usize;
-        'place: for (i, b) in bbox.iter().enumerate() {
+        'place: for b in &bbox {
             let (x0, y0) = cell(b[0], b[1]);
             let (x1, y1) = cell(b[2], b[3]);
             for cy in y0..=y1 {
@@ -210,7 +228,25 @@ pub fn uv_overlaps_checked(
                         stopped = Some(format!("cancelled after placing {placed} triangle cells"));
                         break 'place;
                     }
-                    grid[cy * gx + cx].push(i as u32);
+                    start[cy * gx + cx + 1] += 1;
+                }
+            }
+        }
+        let mut grid = Vec::new();
+        if stopped.is_none() {
+            for k in 0..gx * gy {
+                start[k + 1] += start[k];
+            }
+            grid = vec![0u32; placed];
+            let mut end = start.clone();
+            for (i, b) in bbox.iter().enumerate() {
+                let (x0, y0) = cell(b[0], b[1]);
+                let (x1, y1) = cell(b[2], b[3]);
+                for cy in y0..=y1 {
+                    for e in &mut end[cy * gx + x0..=cy * gx + x1] {
+                        grid[*e as usize] = i as u32;
+                        *e += 1;
+                    }
                 }
             }
         }
@@ -218,7 +254,8 @@ pub fn uv_overlaps_checked(
         if stopped.is_none() {
             'scan: for cy in 0..gy {
                 for cx in 0..gx {
-                    let here = &grid[cy * gx + cx];
+                    let k = cy * gx + cx;
+                    let here = &grid[start[k] as usize..start[k + 1] as usize];
                     for (k, &i) in here.iter().enumerate() {
                         for &j in &here[k + 1..] {
                             candidates += 1;
@@ -256,7 +293,8 @@ pub fn uv_overlaps_checked(
                                 ));
                                 break 'scan;
                             }
-                            let area = common_area(&tri[i as usize], &tri[j as usize]);
+                            let area =
+                                common_area(&wide(&tri[i as usize]), &wide(&tri[j as usize]));
                             if area <= 0.0 {
                                 continue;
                             }
@@ -335,14 +373,17 @@ fn signed_area(p: &[P]) -> f64 {
     s / 2.0
 }
 
-fn bounds(t: &[P; 3]) -> [f64; 4] {
-    let xs = t.map(|p| p[0]);
-    let ys = t.map(|p| p[1]);
+fn wide(t: &[[f32; 2]; 3]) -> [P; 3] {
+    t.map(|p| p.map(f64::from))
+}
+
+fn bounds(t: &[[f32; 2]; 3]) -> [f32; 4] {
+    let [a, b, c] = *t;
     [
-        xs.iter().copied().fold(f64::MAX, f64::min),
-        ys.iter().copied().fold(f64::MAX, f64::min),
-        xs.iter().copied().fold(f64::MIN, f64::max),
-        ys.iter().copied().fold(f64::MIN, f64::max),
+        a[0].min(b[0]).min(c[0]),
+        a[1].min(b[1]).min(c[1]),
+        a[0].max(b[0]).max(c[0]),
+        a[1].max(b[1]).max(c[1]),
     ]
 }
 
@@ -358,10 +399,26 @@ fn width(p: &[P]) -> f64 {
     2.0 * signed_area(p) / perimeter
 }
 
+/// Whether an edge of `a` (counter-clockwise) has all of `b` on its outer
+/// side or exactly on its line.
+fn apart(a: &[P; 3], b: &[P; 3]) -> bool {
+    (0..3).any(|k| {
+        let (e0, e1) = (a[k], a[(k + 1) % 3]);
+        let d = [e1[0] - e0[0], e1[1] - e0[1]];
+        b.iter()
+            .all(|p| d[0] * (p[1] - e0[1]) - d[1] * (p[0] - e0[0]) <= 0.0)
+    })
+}
+
 /// Area two counter-clockwise triangles both cover, or 0 when the common
 /// part is no wider than float noise on UVs stored as f32 (touching or
 /// abutting edges).
 fn common_area(a: &[P; 3], b: &[P; 3]) -> f64 {
+    // Neighbours meet along an edge line with one on each side: most pairs
+    // of a clean layout, answered without clipping.
+    if apart(a, b) || apart(b, a) {
+        return 0.0;
+    }
     // Work relative to a corner of `a`: UVs far from 0 lose precision.
     let o = a[0];
     let rel = |p: P| [p[0] - o[0], p[1] - o[1]];

@@ -726,7 +726,7 @@ fn prepare<'py>(
                     "with cameras or viewpoints, output is a directory (one file per camera), not a file: {o}"
                 )));
             }
-            Some(o) => o.trim_end_matches(['/', '\\']).to_string(),
+            Some(o) => o.clone(),
             None => std::env::temp_dir()
                 .join(format!("bmcp_render_{}_{serial}", std::process::id()))
                 .to_string_lossy()

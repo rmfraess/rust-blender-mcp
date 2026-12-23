@@ -417,11 +417,15 @@ pub fn collection_for(type_id: &str) -> Option<&'static str> {
 pub fn split_path(path: &str) -> (Option<&str>, &str) {
     let path = path.trim();
     let bytes = path.as_bytes();
-    let (mut depth, mut quote) = (0usize, 0u8);
+    let (mut depth, mut quote, mut escaped) = (0usize, 0u8, false);
     let (mut last_dot, mut last_open) = (None, None);
     for (i, b) in bytes.iter().enumerate() {
         if quote != 0 {
-            if *b == quote {
+            if escaped {
+                escaped = false;
+            } else if *b == b'\\' {
+                escaped = true;
+            } else if *b == quote {
                 quote = 0;
             }
             continue;
@@ -578,5 +582,17 @@ mod tests {
             (Some("pose.bones[\"x\"]"), "[\"k\"]")
         );
         assert_eq!(split_path("location[2]"), (Some("location"), "[2]"));
+    }
+
+    #[test]
+    fn paths_with_escaped_quotes_split_correctly() {
+        assert_eq!(
+            split_path(r#"modifiers["24\" Monitor"].width"#),
+            (Some(r#"modifiers["24\" Monitor"]"#), "width")
+        );
+        assert_eq!(
+            split_path(r#"pose.bones["Arm \\\"L\\\""]["k"]"#),
+            (Some(r#"pose.bones["Arm \\\"L\\\""]"#), r#"["k"]"#)
+        );
     }
 }

@@ -67,6 +67,44 @@ fn exporter(ext: &str) -> Option<Exporter> {
     }
 }
 
+/// Objects an exporter leaves out on its own: those hidden in the viewport
+/// or from renders, depending on what it evaluates (OBJ follows the
+/// viewport; STL, PLY, USD and Alembic follow renders), and, in every
+/// format but glTF, those in collections the view layer excludes. Measured
+/// on Blender 5.3 with each exporter's evaluation mode.
+fn skips(ext: &str, kw: &Map<String, Value>) -> (Option<&'static str>, bool) {
+    let mode = |k: &str| kw.get(k).and_then(Value::as_str).unwrap_or_default();
+    match ext {
+        "glb" | "gltf" => (None, false),
+        "fbx" => (None, true),
+        "obj" if mode("export_eval_mode") == "DAG_EVAL_RENDER" => (Some("render"), true),
+        "obj" => (Some("viewport"), true),
+        "usd" | "usdc" | "usda" | "usdz" | "abc" if mode("evaluation_mode") == "VIEWPORT" => {
+            (Some("viewport"), true)
+        }
+        _ => (Some("render"), true),
+    }
+}
+
+/// "OBJ leaves out 2 object(s): A (hidden in the viewport), B (...)."
+fn left_out_note(ext: &str, left_out: &[(String, String)]) -> String {
+    const SHOWN: usize = 10;
+    let mut names: Vec<String> = left_out
+        .iter()
+        .take(SHOWN)
+        .map(|(name, why)| format!("{name} ({why})"))
+        .collect();
+    if left_out.len() > SHOWN {
+        names.push(format!("{} more", left_out.len() - SHOWN));
+    }
+    format!(
+        "{} leaves out {} object(s): {}.",
+        ext.to_uppercase(),
+        left_out.len(),
+        names.join(", ")
+    )
+}
+
 fn importer(ext: &str) -> Option<&'static str> {
     Some(match ext {
         "glb" | "gltf" => "import_scene.gltf",
@@ -1506,6 +1544,22 @@ fn typed_options(
     Ok(out)
 }
 
+/// The object types a format writes as meshes, and what an object needs to
+/// be written: glTF skips objects without faces, OBJ those without vertices,
+/// the others write even an empty mesh. Text and surfaces become meshes in
+/// every format but Alembic, curves in all but USD and Alembic (which keep
+/// them as curves), metaballs in all but glTF.
+fn mesh_kinds(ext: &str) -> (&'static [&'static str], &'static str) {
+    const ALL: &[&str] = &["MESH", "CURVE", "FONT", "SURFACE", "META"];
+    match ext {
+        "glb" | "gltf" => (&["MESH", "CURVE", "FONT", "SURFACE"], "faces"),
+        "obj" => (ALL, "vertices"),
+        "usd" | "usdc" | "usda" | "usdz" => (&["MESH", "FONT", "SURFACE", "META"], "any"),
+        "abc" => (&["MESH", "META"], "any"),
+        _ => (ALL, "any"),
+    }
+}
+
 /// The FBX exporter's own choice of objects, shared by the geometry an
 /// export should hold and the shape key and bone check.
 const FBX_CHOICE: &CStr = cr#"
@@ -1586,27 +1640,35 @@ def ids():
                 out[i.as_pointer()] = i
     return out
 
-def geometry(objs, evaluated, fbx=False):
-    """Mesh objects, triangles and materials used by faces. For FBX, objs
-    holds an object once per record, and those of other types count as the
-    meshes the exporter converts them to."""
-    dg = bpy.context.evaluated_depsgraph_get() if evaluated else None
+def geometry(objs, evaluated, kinds=("MESH",), needs="any", fbx=False):
+    """Objects written as meshes, their triangles and the materials their
+    faces use. kinds are the object types the format writes as meshes;
+    curves, text, surfaces and metaballs have no mesh of their own, so they
+    are always measured evaluated. needs is what an object must have to be
+    written: "faces", "vertices" or "any". For FBX, objs holds an object
+    once per record, and only evaluated tells whether modifiers are applied."""
+    live = evaluated or not fbx and any(o.type in kinds and o.type != "MESH" for o in objs)
+    dg = bpy.context.evaluated_depsgraph_get() if live else None
     count = tris = 0
     mats = set()
     seen = {}
     for o in objs:
-        if o.type != "MESH" and not fbx:
+        if o.type not in kinds:
             continue
         if o not in seen:
-            seen[o] = measured(o, dg, fbx)
+            seen[o] = measured(o, dg if evaluated or o.type != "MESH" else None, needs, fbx)
+        if seen[o] is None:
+            continue
         count += 1
         tris += seen[o][0]
         mats |= seen[o][1]
     return count, tris, len(mats)
 
-def measured(o, dg, fbx):
-    """(triangles, materials) of one object's mesh. FBX tells materials apart
-    by datablock, since a linked and a local one can share a name."""
+def measured(o, dg, needs, fbx):
+    """(triangles, materials) of one object's mesh, or None when the format
+    writes no mesh for it. FBX writes one for every object, and tells
+    materials apart by datablock, since a linked and a local one can share a
+    name."""
     src = o.evaluated_get(dg) if dg else o
     if fbx and dg and (o.type != "MESH" or not o.visible_get()):
         # As the exporter evaluates it: what the view layer does not show can
@@ -1617,7 +1679,11 @@ def measured(o, dg, fbx):
     else:
         me = o.data
     if me is None:
-        return 0, set()
+        return (0, set()) if fbx else None
+    if needs == "faces" and not me.polygons or needs == "vertices" and not me.vertices:
+        if dg or o.type != "MESH":
+            src.to_mesh_clear()
+        return None
     tris = len(me.loops) - 2 * len(me.polygons)
     idx = [0] * len(me.polygons)
     me.polygons.foreach_get("material_index", idx)
@@ -1636,7 +1702,7 @@ def fbx_geometry(kw, targets, evaluated):
     types = taken(kw)
     records = objs + [o for o, _ in instanced(objs, types)]
     meshlike = types & BLENDER_OBJECT_TYPES_MESHLIKE
-    return geometry([o for o in records if o.type in meshlike], evaluated, True)
+    return geometry(records, evaluated, meshlike, fbx=True)
 
 def gltf_taken(kw, targets):
     """The scene objects the glTF exporter takes, by the filters of its
@@ -1666,6 +1732,10 @@ def gltf_taken(kw, targets):
         if kw.get("use_renderable") and (
             o.hide_render or all(c.hide_render for c in o.users_collection)
         ):
+            return False
+        if o.type == "CAMERA" and not kw.get("export_cameras"):
+            return False
+        if o.type == "LIGHT" and not kw.get("export_lights"):
             return False
         return True
 
@@ -1777,6 +1847,62 @@ def finish(state):
             pass
     vl.objects.active = state["active"]
     return len([p for p in ids() if p not in state["before"]])
+
+def written(objs, visibility, layer_only):
+    """The objects an exporter writes, and (name, reason) for those it
+    leaves out. visibility "viewport" keeps what the viewport shows,
+    "render" what renders show; layer_only leaves out objects of
+    collections the view layer excludes."""
+    layer = set()
+    def walk(lc):
+        # A child can be kept in the view layer when its parent is excluded.
+        if not lc.exclude:
+            layer.update(lc.collection.objects)
+        for child in lc.children:
+            walk(child)
+    walk(bpy.context.view_layer.layer_collection)
+    shown = rendered = None
+    if visibility == "viewport":
+        shown = {o.original for o in bpy.context.evaluated_depsgraph_get().objects}
+    elif visibility == "render":
+        rendered = set()
+        def mark(c):
+            if not c.hide_render:
+                rendered.add(c)
+                for child in c.children:
+                    mark(child)
+        mark(bpy.context.scene.collection)
+    keep, left = [], []
+    for o in objs:
+        if layer_only and o not in layer:
+            left.append((o.name, "in an excluded collection"))
+        elif shown is not None and o not in shown:
+            left.append((o.name, "hidden in the viewport"))
+        elif rendered is not None and (o.hide_render or not any(c in rendered for c in o.users_collection)):
+            left.append((o.name, "hidden from renders"))
+        else:
+            keep.append(o)
+    return keep, left
+
+def choice(fmt, kw, targets, asked, visibility, layer_only):
+    """written() for every format. FBX and glTF choose by filters of their
+    own, the ones their checks use, so what those keep is what counts."""
+    kw = json.loads(kw)
+    if fmt in {"glb", "gltf"}:
+        return gltf_taken(kw, targets), []
+    if fmt != "fbx":
+        return written(asked, visibility, layer_only)
+    types = taken(kw)
+    objs = [o for o in exported(kw, targets) if o.type in types]
+    if kw.get("use_active_collection") or kw.get("collection"):
+        # A collection's objects are written in the view layer or not.
+        return objs, []
+    # The options can override the selection asked for.
+    scene = bpy.context.scene.objects
+    asked = (targets or [o for o in scene if o.select_get()]) if kw.get("use_selection") else scene
+    keep, left = written([o for o in asked if o.type in types], visibility, layer_only)
+    kept = set(keep)
+    return [o for o in objs if o in kept], left
 "#;
 
 /// Imports the written file into a scratch collection, measures it and
@@ -1806,6 +1932,10 @@ fn reimport<'py>(
         let op = bpy(py)?.g("ops")?.path(op_path)?;
         let mut base = Map::new();
         base.insert("filepath".into(), json!(path));
+        if matches!(ext, "glb" | "gltf") {
+            // The mesh it draws bones with is not in the file.
+            base.insert("disable_bone_shape".into(), json!(true));
+        }
         let kw = op_kwargs(py, &op, &base, &Map::new())?;
         let ov = ctx::enter(py)?;
         let result = call_op(py, op_path, &kw);
@@ -2345,16 +2475,9 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
         lookup::objects(py, &a.objects)?
     };
     let use_selection = !targets.is_empty() || a.selected;
-    let count = if !targets.is_empty() {
-        targets.len()
-    } else if a.selected {
-        if selected_count == 0 {
-            return Err(invalid("selected=true but nothing is selected"));
-        }
-        selected_count
-    } else {
-        all.len()
-    };
+    if targets.is_empty() && a.selected && selected_count == 0 {
+        return Err(invalid("selected=true but nothing is selected"));
+    }
 
     let mut base = exp.base.as_object().cloned().unwrap_or_default();
     base.extend(preset_kw.as_object().cloned().unwrap_or_default());
@@ -2377,15 +2500,55 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
         kw.extend(a.options.clone());
         kw
     };
+    // The exporter skips some of what was asked for on its own (hidden
+    // objects, excluded collections): count and check what it writes.
+    let helpers = PyDict::new(py);
+    py.run(FBX_CHOICE, Some(&helpers), None)?;
+    py.run(VERIFY, Some(&helpers), None)?;
+    let helper = |name: &str| -> Result<Obj<'_>, OpErr> {
+        helpers
+            .get_item(name)?
+            .ok_or_else(|| invalid("the export helper is missing"))
+    };
+    let asked: Vec<Obj<'_>> = if !targets.is_empty() {
+        targets.clone()
+    } else if a.selected {
+        all.iter()
+            .filter(|o| {
+                o.call_method0("select_get")
+                    .and_then(|s| s.is_truthy())
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect()
+    } else {
+        all.clone()
+    };
+    update(py);
+    let (visibility, layer_only) = skips(&ext, &given());
+    let choice = helper("choice")?;
+    // In the exporter's context, which its object filters read.
+    let ov = ctx::enter(py)?;
+    let chosen = choice.call1((
+        ext.as_str(),
+        Value::Object(given()).to_string(),
+        targets.clone(),
+        asked,
+        visibility,
+        layer_only,
+    ));
+    ov.exit();
+    let (exported, left_out): (Vec<Obj<'_>>, Vec<(String, String)>) = chosen
+        .map_err(|e| invalid(format!("export failed: {}", describe(py, &e))))?
+        .extract()?;
+    let count = exported.len();
+    if count == 0 && !left_out.is_empty() {
+        return Err(invalid(format!(
+            "nothing to export: {}",
+            left_out_note(&ext, &left_out)
+        )));
+    }
     let verify = if a.verify_reimport {
-        let helpers = PyDict::new(py);
-        py.run(FBX_CHOICE, Some(&helpers), None)?;
-        py.run(VERIFY, Some(&helpers), None)?;
-        let helper = |name: &str| -> Result<Obj<'_>, OpErr> {
-            helpers
-                .get_item(name)?
-                .ok_or_else(|| invalid("the verify helper is missing"))
-        };
         let failed = |e: PyErr| invalid(format!("verify_reimport failed: {}", describe(py, &e)));
         update(py);
         let expected = if ext == "fbx" {
@@ -2397,22 +2560,9 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
             ov.exit();
             counted.map_err(failed)?
         } else {
-            let exported: Vec<Obj<'_>> = if !targets.is_empty() {
-                targets.clone()
-            } else if a.selected {
-                all.iter()
-                    .filter(|o| {
-                        o.call_method0("select_get")
-                            .and_then(|s| s.is_truthy())
-                            .unwrap_or(false)
-                    })
-                    .cloned()
-                    .collect()
-            } else {
-                all.clone()
-            };
+            let (kinds, needs) = mesh_kinds(&ext);
             helper("geometry")?
-                .call1((exported, applied))
+                .call1((exported, applied, kinds.to_vec(), needs))
                 .map_err(failed)?
         };
         // FBX and glTF write an object the view layer does not evaluate from
@@ -2482,6 +2632,10 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
         text.push(' ');
         text.push_str(note);
     }
+    if !left_out.is_empty() {
+        text.push(' ');
+        text.push_str(&left_out_note(&ext, &left_out));
+    }
     let mut data = json!({
         "path": a.path,
         "format": ext,
@@ -2490,6 +2644,10 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
         "whole_scene": !use_selection,
         "options": typed,
         "object_count": count,
+        "left_out": left_out
+            .iter()
+            .map(|(name, reason)| json!({"name": name, "reason": reason}))
+            .collect::<Vec<_>>(),
         "size_bytes": size,
         "sha256": sha,
     });

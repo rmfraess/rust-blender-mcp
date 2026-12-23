@@ -346,8 +346,7 @@ pub fn expand(patterns: &[String]) -> anyhow::Result<Vec<(PathBuf, bool)>> {
 
 /// The name part of an exposure variant: +1, -0.5, +0.
 pub fn ev_label(ev: f32) -> String {
-    let ev = if ev == 0.0 { 0.0 } else { ev };
-    let rounded = (ev * 1000.0).round() / 1000.0;
+    let rounded = (ev * 1000.0).round() / 1000.0 + 0.0;
     if rounded >= 0.0 {
         format!("+{rounded}")
     } else {
@@ -1500,5 +1499,13 @@ mod tests {
         ] {
             assert!(WORKER.contains(needle), "{needle}");
         }
+    }
+
+    #[test]
+    fn tiny_negative_ev_rounds_to_plus_zero_and_is_deduplicated() {
+        assert_eq!(ev_label(-0.0), "+0");
+        assert_eq!(ev_label(-0.0004), "+0");
+        let msg = err(serde_json::json!({"exposures": [0.0, -0.0004]}));
+        assert!(msg.contains("twice"), "{msg}");
     }
 }

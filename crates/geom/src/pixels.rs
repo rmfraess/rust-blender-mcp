@@ -641,12 +641,42 @@ const fn crc_table() -> [u32; 256] {
     t
 }
 
-static CRC: [u32; 256] = crc_table();
+/// Slicing-by-8 tables: table k advances a byte through k more zero bytes,
+/// so eight input bytes fold into the checksum in one step.
+const fn crc_tables() -> [[u32; 256]; 8] {
+    let mut t = [[0u32; 256]; 8];
+    t[0] = crc_table();
+    let mut k = 1;
+    while k < 8 {
+        let mut n = 0;
+        while n < 256 {
+            let prev = t[k - 1][n];
+            t[k][n] = t[0][(prev & 0xff) as usize] ^ (prev >> 8);
+            n += 1;
+        }
+        k += 1;
+    }
+    t
+}
+
+static CRC: [[u32; 256]; 8] = crc_tables();
 
 pub fn crc32(data: &[u8]) -> u32 {
     let mut c = 0xffff_ffffu32;
-    for &b in data {
-        c = CRC[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
+    let (words, tail) = data.as_chunks::<8>();
+    for w in words {
+        let lo = u32::from_le_bytes([w[0], w[1], w[2], w[3]]) ^ c;
+        c = CRC[7][(lo & 0xff) as usize]
+            ^ CRC[6][((lo >> 8) & 0xff) as usize]
+            ^ CRC[5][((lo >> 16) & 0xff) as usize]
+            ^ CRC[4][(lo >> 24) as usize]
+            ^ CRC[3][w[4] as usize]
+            ^ CRC[2][w[5] as usize]
+            ^ CRC[1][w[6] as usize]
+            ^ CRC[0][w[7] as usize];
+    }
+    for &b in tail {
+        c = CRC[0][((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
     }
     c ^ 0xffff_ffff
 }

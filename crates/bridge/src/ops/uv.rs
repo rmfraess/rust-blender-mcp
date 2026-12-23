@@ -82,7 +82,7 @@ fn write_uvs(mesh: &Obj<'_>, uv: &[f32]) -> PyResult<()> {
 
 /// Flat projection along an axis, in world space so neighbouring objects
 /// with the same physical scale line up.
-fn planar(a: &UvArgs, o: &Obj<'_>) -> Result<String, OpErr> {
+fn planar(py: Python<'_>, a: &UvArgs, o: &Obj<'_>) -> Result<String, OpErr> {
     if let Some([u, v]) = a.physical_scale
         && !(u > 0.0 && v > 0.0)
     {
@@ -138,7 +138,13 @@ fn planar(a: &UvArgs, o: &Obj<'_>) -> Result<String, OpErr> {
         }
     };
     let (u, v) = planar_basis(normal);
-    let uv = planar_uvs(&co, &m.loop_verts, u, v, a.physical_scale).ok_or_else(|| {
+    let tile = if let Some(size) = a.physical_scale {
+        let (meters_per_unit, _) = world_unit(py)?;
+        Some(size.map(|meters| meters / meters_per_unit))
+    } else {
+        None
+    };
+    let uv = planar_uvs(&co, &m.loop_verts, u, v, tile).ok_or_else(|| {
         invalid(format!(
             "'{}' is flat along {said}: the projection has no extent; pick another axis",
             o.string("name").unwrap_or_default()
@@ -247,6 +253,12 @@ fn prepare_layer(py: Python<'_>, a: &UvArgs, o: &Obj<'_>) -> Result<(), OpErr> {
                 "'{name}' cannot take another UV layer (the limit is 8)"
             )));
         }
+        if found.string("name")? != *layer {
+            layers.call_method1("remove", (&found,))?;
+            return Err(invalid(format!(
+                "'{name}' cannot create UV layer '{layer}' with that exact name. Check for an attribute conflict or a long name."
+            )));
+        }
         layers.setattr("active", &found)?;
     } else if layers.len()? == 0 {
         if keeps {
@@ -315,7 +327,7 @@ pub fn run(py: Python<'_>, a: &UvArgs) -> OpResult {
         }
         prepare_layer(py, a, o)?;
         let how = match a.method {
-            UvMethod::Planar => Some(planar(a, o)?),
+            UvMethod::Planar => Some(planar(py, a, o)?),
             UvMethod::Transform => Some(transform(a, o)?),
             UvMethod::Transfer => Some(transfer(py, source.as_ref().unwrap(), o)?),
             _ => {

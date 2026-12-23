@@ -185,6 +185,40 @@ fn render_reports_the_written_file_and_cropped_preview() {
 
 #[test]
 #[ignore = "needs Blender installed"]
+fn animation_actions_and_key_values() {
+    let mut m = Mcp::start_with(&["--factory-startup"]);
+    m.ok("session", json!({"action":"launch","headless":true}));
+    m.ok("exec",json!({"code":"o=D.objects['Cube']\no.shape_key_add(name='Basis')\nk=o.shape_key_add(name='Smile')\nk.keyframe_insert('value',frame=7)"}));
+    let get = json!({"action":"get","target":"object:Cube"});
+    assert!(m.ok("animate", get.clone()).text.contains("Smile"));
+    let bad=m.call("animate",json!({"action":"key","target":"object:Cube","keys":[{"path":"location","index":0,"frame":7,"value":[3,4,5]}]}));
+    assert!(bad.error);
+    m.ok(
+        "exec",
+        json!({"code":"assert tuple(D.objects['Cube'].location)==(0,0,0)"}),
+    );
+    let key = |name: &str, frame: f64, value: i32, mode: &str| json!({"action":"key","target":format!("object:{name}"),"keys":[{"path":"location","index":0,"frame":frame,"value":value}],"interpolation":mode});
+    let far = m.ok("animate", key("Cube", 100000.1, 3, "CONSTANT"));
+    assert!(far.text.contains("(CONSTANT)"), "{}", far.text);
+    let mixed = m.ok("animate", key("Cube", 1.0, 2, "LINEAR"));
+    assert!(mixed.text.contains("(MIXED)"), "{}", mixed.text);
+    m.ok(
+        "object",
+        json!({"action":"duplicate","objects":["Cube"],"linked":false,"name":"Copy"}),
+    );
+    m.ok("animate", key("Copy", 1.0, 9, "LINEAR"));
+    m.ok("exec",json!({"code":"C.scene.frame_set(1)\nassert D.objects['Cube'].location.x==2 and D.objects['Copy'].location.x==9"}));
+    m.ok(
+        "animate",
+        json!({"action":"clear","target":"object:Copy","path":"location"}),
+    );
+    let original = m.ok("animate", get);
+    m.ok("session", json!({"action":"close"}));
+    assert!(original.text.contains("1:2,"), "{}", original.text);
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
 fn full_workflow() {
     let mut mcp = Mcp::start();
 
@@ -655,6 +689,21 @@ fn policies(pid: u32) {
 
 #[test]
 #[ignore = "needs Blender installed"]
+fn animation_range_reports_stored_bounds() {
+    let mut mcp = Mcp::start_with(&["--factory-startup"]);
+    mcp.ok("session", json!({"action":"launch","headless":true}));
+    let updated = mcp.ok(
+        "animate",
+        json!({"action":"range","frame_start":-10,"frame_end":20,"fps":24}),
+    );
+    let actual = mcp.ok("animate", json!({"action":"range"}));
+    mcp.ok("session", json!({"action":"close"}));
+    assert!(updated.text.contains("Frames 0-20 at 24 fps (0.875 s)"));
+    assert_eq!(updated.text.lines().next(), actual.text.lines().next());
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
 fn headless_launch_supports_factory_startup() {
     let mut mcp = Mcp::start();
     let launched = mcp.ok(
@@ -670,6 +719,180 @@ fn headless_launch_supports_factory_startup() {
     let launched = flagged.ok("session", json!({"action": "launch", "headless": true}));
     assert!(launched.text.contains("headless"), "{}", launched.text);
     flagged.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn mesh_selection_change_counts_and_uv_units() {
+    let mut m = Mcp::start_with(&["--factory-startup"]);
+    m.ok("session", json!({"action":"launch","headless":true}));
+    let empty = m.call(
+        "mesh_edit",
+        json!({"objects":["Cube"],"op":"bevel","distance":0.1,"select":{"indices":[]}}),
+    );
+    assert!(
+        empty.error && empty.text.contains("indices"),
+        "{}",
+        empty.text
+    );
+    m.ok("exec",json!({"code":"import bpy\nassert len(D.objects['Cube'].data.polygons)==6\nD.materials.new('Paint')\nbpy.ops.mesh.primitive_plane_add()\nC.scene.unit_settings.system='METRIC'\nC.scene.unit_settings.scale_length=0.01"}));
+    for args in [
+        json!({"objects":["Cube"],"op":"set_sharp","select":{"indices":[0]}}),
+        json!({"objects":["Cube"],"op":"set_face_material","material":"Paint","select":{"indices":[0]}}),
+    ] {
+        for count in [1, 0] {
+            let r = m.ok("mesh_edit", args.clone());
+            assert_eq!(r.data["objects"][0]["changed"], count, "{}", r.text);
+        }
+    }
+    m.ok(
+        "uv",
+        json!({"method":"planar","axis":"Z","objects":["Plane"],"physical_scale":[1,1]}),
+    );
+    m.ok("exec",json!({"code":"u=[v.vector.x for v in D.objects['Plane'].data.uv_layers.active.uv]\nassert abs(max(u)-min(u)-0.02)<1e-6"}));
+    let clash = m.call(
+        "uv",
+        json!({"method":"planar","objects":["Plane"],"layer":"position"}),
+    );
+    assert!(clash.error, "{}", clash.text);
+    m.ok(
+        "exec",
+        json!({"code":"assert len(D.objects['Plane'].data.uv_layers)==1"}),
+    );
+    m.ok("session", json!({"action":"close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn file_new_can_start_without_any_objects() {
+    /// Sorted names of every object in the file, linked to a scene or not.
+    fn objects(mcp: &mut Mcp) -> Vec<String> {
+        let out = mcp.ok(
+            "exec",
+            json!({"code": "import json\nprint('OBJECTS ' + json.dumps(sorted(o.name for o in D.objects)))",
+                   "read_only": true}),
+        );
+        let line = out
+            .text
+            .lines()
+            .find_map(|l| l.split_once("OBJECTS "))
+            .unwrap_or_else(|| panic!("no object list: {}", out.text));
+        serde_json::from_str(line.1.trim()).unwrap()
+    }
+    let startup = ["Camera", "Cube", "Light"];
+
+    let mut mcp = Mcp::start();
+
+    // The option is in the published schema: a boolean nobody has to pass
+    // (the schema leaves out defaults that are off).
+    let listing = mcp.request("tools/list", json!({}));
+    let file = listing["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "file")
+        .unwrap();
+    let empty = &file["inputSchema"]["properties"]["empty"];
+    assert_eq!(empty["type"], "boolean", "{empty}");
+    assert!(empty.get("default").is_none(), "{empty}");
+    let required = file["inputSchema"]["required"].as_array();
+    assert!(!required.is_some_and(|r| r.contains(&json!("empty"))));
+
+    // Launching, and new without the option or with it off, keep the startup scene.
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    assert_eq!(objects(&mut mcp), startup);
+    for args in [
+        json!({"action": "new"}),
+        json!({"action": "new", "empty": false}),
+    ] {
+        let out = mcp.ok("file", args.clone());
+        assert!(out.text.contains("startup scene"), "{args}: {}", out.text);
+        assert_eq!(objects(&mut mcp), startup, "{args}");
+    }
+
+    // Unsaved changes are refused in the same words with or without the option.
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "Unsaved"}),
+    );
+    let before = objects(&mut mcp);
+    assert_eq!(before, ["Camera", "Cube", "Light", "Unsaved"]);
+    let plain = mcp.call("file", json!({"action": "new"}));
+    let refused = mcp.call("file", json!({"action": "new", "empty": true}));
+    assert!(plain.error && refused.error, "{}", refused.text);
+    assert!(
+        refused.text.contains("unsaved changes") && refused.text.contains("discard_changes=true"),
+        "{}",
+        refused.text
+    );
+    assert_eq!(refused.text, plain.text);
+    assert_eq!(objects(&mut mcp), before);
+    let info = mcp.ok("file", json!({"action": "info"}));
+    assert_eq!(info.data["unsaved_changes"], true, "{}", info.text);
+
+    // Discarding them explicitly leaves no object and none of their data.
+    let out = mcp.ok(
+        "file",
+        json!({"action": "new", "empty": true, "discard_changes": true}),
+    );
+    assert!(out.text.contains("no objects"), "{}", out.text);
+    assert_eq!(objects(&mut mcp), [] as [&str; 0]);
+    let left = mcp.ok(
+        "exec",
+        json!({"code": "print('LEFT', len(D.meshes), len(D.cameras), len(D.lights), len(D.materials), 'SCENES', len(D.scenes))",
+               "read_only": true}),
+    );
+    assert!(left.text.contains("LEFT 0 0 0 0 SCENES 1"), "{}", left.text);
+    let info = mcp.ok("file", json!({"action": "info"}));
+    assert_eq!(info.data["unsaved_changes"], false, "{}", info.text);
+    assert_eq!(info.data.get("path"), Some(&Value::Null), "{}", info.text);
+
+    // Nothing unsaved now, so no discard is needed; the option does not stick.
+    mcp.ok("file", json!({"action": "new"}));
+    assert_eq!(objects(&mut mcp), startup);
+    mcp.ok("file", json!({"action": "new", "empty": true}));
+    assert_eq!(objects(&mut mcp), [] as [&str; 0]);
+
+    // The empty file is a working one: report, build, undo, redo, save, reopen.
+    mcp.ok("scene", json!({}));
+    let made = mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "First"}),
+    );
+    assert!(made.text.contains("First"), "{}", made.text);
+    assert_eq!(objects(&mut mcp), ["First"]);
+    mcp.ok("undo", json!({}));
+    assert_eq!(objects(&mut mcp), [] as [&str; 0]);
+    mcp.ok("undo", json!({"redo": true}));
+    assert_eq!(objects(&mut mcp), ["First"]);
+    mcp.ok("stage", json!({"lighting": "sun"}));
+    let staged = objects(&mut mcp);
+    assert!(staged.len() > 1, "{staged:?}");
+
+    // Exclusive: an existing directory fails here, before anything is written or removed.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("bmcp_e2e_empty_{}_{stamp}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let blend = dir.join("from_empty.blend");
+    mcp.ok("file", json!({"action": "save_as", "path": blend}));
+    let info = mcp.ok("file", json!({"action": "info"}));
+    let saved = info.data["path"].as_str().map(std::path::Path::new);
+    assert_eq!(saved, Some(blend.as_path()), "{}", info.text);
+    mcp.ok("file", json!({"action": "new", "empty": true}));
+    assert_eq!(objects(&mut mcp), [] as [&str; 0]);
+    let info = mcp.ok("file", json!({"action": "info"}));
+    assert_eq!(info.data.get("path"), Some(&Value::Null), "{}", info.text);
+    mcp.ok("file", json!({"action": "open", "path": blend}));
+    assert_eq!(objects(&mut mcp), staged);
+
+    mcp.ok("session", json!({"action": "close"}));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -737,6 +960,221 @@ fn file_checkpoint_deps_relink_and_purge() {
     assert!(saved.data["size_bytes"].as_u64().unwrap_or(0) > 1000);
 
     let _ = std::fs::remove_dir_all(&dir);
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+/// Names of the objects a mesh check reported, in report order.
+fn checked_objects(text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|l| !l.starts_with(' '))
+        .filter_map(|l| {
+            let (name, rest) = l.rsplit_once(": ")?;
+            let verts = rest.split_once('v')?.0;
+            (!verts.is_empty() && verts.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| name.to_owned())
+        })
+        .collect()
+}
+
+/// measure check takes names and globs in objects, like every other measure
+/// action: exact names first, case-insensitive * and ?, no duplicates, and a
+/// clear error when a pattern matches nothing, directly and inside a batch.
+#[test]
+#[ignore = "needs Blender installed"]
+fn check_objects_accept_names_and_globs() {
+    let mut mcp = Mcp::start();
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    for (name, kind, x) in [
+        ("GlobProp_LOD0", "cube", 0),
+        ("GlobProp_LOD1", "cube", 3),
+        ("GlobOther", "cube", 6),
+        ("GlobStar*", "cube", 9),
+        ("GlobStar_B", "cube", 12),
+        ("GlobRig_Root", "empty", 15),
+    ] {
+        mcp.ok(
+            "object",
+            json!({"action": "create", "kind": kind, "name": name, "location": [x, 0, 0]}),
+        );
+    }
+    let names = mcp.ok(
+        "exec",
+        json!({"code": "sorted(o.name for o in C.scene.objects if o.name.startswith('Glob'))", "read_only": true}),
+    );
+    assert!(
+        names.text.contains("=> ['GlobOther', 'GlobProp_LOD0', 'GlobProp_LOD1', 'GlobRig_Root', 'GlobStar*', 'GlobStar_B']"),
+        "fixture: {}",
+        names.text
+    );
+
+    // (check name, passed, detail); every case runs so a base run reports
+    // which ones fail instead of stopping at the first.
+    let mut checks: Vec<(&str, bool, String)> = Vec::new();
+    let sorted = |text: &str| {
+        let mut v = checked_objects(text);
+        v.sort();
+        v
+    };
+    let check =
+        |objects: Value| json!({"action": "check", "profile": "general", "objects": objects});
+
+    let exact = mcp.call("measure", check(json!(["GlobProp_LOD0"])));
+    checks.push((
+        "exact_name_checks_one",
+        !exact.error
+            && sorted(&exact.text) == ["GlobProp_LOD0"]
+            && exact.text.contains("1 object(s)"),
+        exact.text.clone(),
+    ));
+
+    let glob = mcp.call("measure", check(json!(["GlobProp_LOD*"])));
+    checks.push((
+        "star_glob_checks_matches_only",
+        !glob.error
+            && sorted(&glob.text) == ["GlobProp_LOD0", "GlobProp_LOD1"]
+            && glob.text.contains("2 object(s)"),
+        glob.text.clone(),
+    ));
+
+    let mixed = mcp.call(
+        "measure",
+        check(json!(["GlobProp_LOD0", "globprop_lod?", "GlobProp_LOD1"])),
+    );
+    checks.push((
+        "overlapping_patterns_dedupe_case_insensitive",
+        !mixed.error
+            && checked_objects(&mixed.text) == ["GlobProp_LOD0", "GlobProp_LOD1"]
+            && mixed.text.contains("2 object(s)"),
+        mixed.text.clone(),
+    ));
+
+    let literal = mcp.call("measure", check(json!(["GlobStar*"])));
+    checks.push((
+        "exact_name_wins_over_glob_characters",
+        !literal.error
+            && sorted(&literal.text) == ["GlobStar*"]
+            && literal.text.contains("1 object(s)"),
+        literal.text.clone(),
+    ));
+
+    let none = mcp.call("measure", check(json!(["GlobMissing_*"])));
+    checks.push((
+        "zero_match_glob_is_an_error",
+        none.error
+            && none
+                .text
+                .contains("no object in the scene matches 'GlobMissing_*'"),
+        none.text.clone(),
+    ));
+
+    let missing = mcp.call("measure", check(json!(["GlobMissing"])));
+    checks.push((
+        "unknown_exact_name_is_an_error",
+        missing.error && missing.text.contains("no object named 'GlobMissing'"),
+        missing.text.clone(),
+    ));
+
+    let empty = mcp.call("measure", check(json!(["GlobRig*"])));
+    checks.push((
+        "glob_matching_a_non_mesh_names_it",
+        empty.error
+            && empty
+                .text
+                .contains("'GlobRig_Root' (EMPTY) has no mesh representation"),
+        empty.text.clone(),
+    ));
+
+    // The same globs inside a batch.
+    let batch = mcp.call(
+        "batch",
+        json!({"steps": [{"id": "lods", "op": "measure", "args": check(json!(["GlobProp_LOD*"]))}]}),
+    );
+    let step = batch.data["results"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    checks.push((
+        "batch_star_glob_checks_matches_only",
+        !batch.error
+            && batch.data["results"][0]["ok"] == true
+            && sorted(&step) == ["GlobProp_LOD0", "GlobProp_LOD1"]
+            && step.contains("2 object(s)"),
+        format!("{}\n{step}", batch.text),
+    ));
+
+    // Exact names in a batch: a plain name, and a name that contains '*'
+    // checks only itself, not every object the glob would match.
+    let exact_batch = mcp.call(
+        "batch",
+        json!({"steps": [
+            {"id": "one", "op": "measure", "args": check(json!(["GlobProp_LOD0"]))},
+            {"id": "star", "op": "measure", "args": check(json!(["GlobStar*"]))}
+        ]}),
+    );
+    let one = exact_batch.data["results"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let star = exact_batch.data["results"][1]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    checks.push((
+        "batch_exact_name_checks_one",
+        !exact_batch.error
+            && exact_batch.data["results"][0]["ok"] == true
+            && sorted(&one) == ["GlobProp_LOD0"]
+            && one.contains("1 object(s)"),
+        format!("{}\n{one}", exact_batch.text),
+    ));
+    checks.push((
+        "batch_exact_name_wins_over_glob_characters",
+        !exact_batch.error
+            && exact_batch.data["results"][1]["ok"] == true
+            && sorted(&star) == ["GlobStar*"]
+            && star.contains("1 object(s)"),
+        format!("{}\n{star}", exact_batch.text),
+    ));
+
+    let rolled = mcp.call(
+        "batch",
+        json!({"steps": [
+            {"id": "make", "op": "object", "args": {"action": "create", "kind": "cube", "name": "GlobBatchCube"}},
+            {"id": "lods", "op": "measure", "args": check(json!(["GlobMissing_*"]))}
+        ]}),
+    );
+    let left = mcp.ok(
+        "exec",
+        json!({"code": "'GlobBatchCube' in D.objects", "read_only": true}),
+    );
+    checks.push((
+        "batch_zero_match_glob_rolls_back",
+        rolled.error
+            && rolled
+                .text
+                .contains("Batch step [1] measure (lods) of 2 failed")
+            && rolled
+                .text
+                .contains("no object in the scene matches 'GlobMissing_*'")
+            && rolled.text.contains("The whole batch was rolled back")
+            && left.text.contains("=> False"),
+        format!("{}\n{}", rolled.text, left.text),
+    ));
+
+    let report = json!({
+        "passed": checks.iter().filter(|c| c.1).map(|c| c.0).collect::<Vec<_>>(),
+        "failed": checks.iter().filter(|c| !c.1).map(|c| c.0).collect::<Vec<_>>(),
+    });
+    println!("CHECK_GLOB_CHECKS {report}");
+    for (name, ok, detail) in &checks {
+        if !ok {
+            eprintln!("FAILED {name}:\n{detail}\n");
+        }
+    }
+    assert!(checks.iter().all(|c| c.1), "{report}");
     mcp.ok("session", json!({"action": "close"}));
 }
 
@@ -1015,6 +1453,1578 @@ fn async_render_job_start_poll_and_cropped_image() {
     let _ = std::fs::remove_file(&out_path);
     let _ = std::fs::remove_file(&adjacent);
     mcp.ok("session", json!({"action": "close"}));
+}
+
+/// A new private folder under the temp folder, removed with its contents when
+/// dropped. Creating it fails if the name is taken, so nothing that was there
+/// before is used or removed.
+struct TestDir(std::path::PathBuf);
+
+impl TestDir {
+    fn new(tag: &str) -> Self {
+        use std::hash::{BuildHasher, Hasher};
+        let nonce = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        let dir = std::env::temp_dir().join(format!(
+            "bmcp_e2e_{tag}_{}_{nonce:016x}",
+            std::process::id()
+        ));
+        #[allow(unused_mut)]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&dir).expect("a new test folder");
+        TestDir(dir)
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Named checks that are all recorded, so one run lists every failure.
+#[derive(Default)]
+struct Checks {
+    passed: Vec<String>,
+    failed: Vec<Value>,
+}
+
+impl Checks {
+    fn add(&mut self, name: &str, ok: bool, detail: String) {
+        if ok {
+            self.passed.push(name.into());
+        } else {
+            self.failed.push(json!({"check": name, "detail": detail}));
+        }
+    }
+
+    fn finish(self, tag: &str) {
+        let total = self.passed.len() + self.failed.len();
+        let report = json!({"total": total, "passed": self.passed, "failed": self.failed});
+        println!("{tag} {report}");
+        assert!(self.failed.is_empty(), "{report}");
+    }
+}
+
+/// Memberships by identity: whether an object or collection is in the scene is
+/// reachability from the active scene's collection, not a name. `active_path`
+/// tells apart the places of a collection that is linked more than once.
+fn import_state(mcp: &mut Mcp) -> Value {
+    let out = mcp.ok(
+        "exec",
+        json!({"code": r##"import json
+sc = C.scene
+vl = C.view_layer
+objs_in = {o.as_pointer() for o in sc.collection.all_objects}
+colls_in = {c.as_pointer() for c in sc.collection.children_recursive}
+def names(xs): return sorted(x.name for x in xs)
+def active_path():
+    stack = [(vl.layer_collection, [])]
+    while stack:
+        lc, path = stack.pop()
+        if lc.as_pointer() == vl.active_layer_collection.as_pointer(): return path
+        stack.extend((k, path + [k.name]) for k in lc.children)
+print('STATE', json.dumps({
+    'scene': sc.name,
+    'objects': {o.name: [names(o.users_collection), o.parent.name if o.parent else None,
+                         o.as_pointer() in objs_in] for o in D.objects},
+    'collections': {c.name: [names(c.children), names(c.objects), c.as_pointer() in colls_in]
+                    for c in D.collections},
+    'root': [names(sc.collection.children), names(sc.collection.objects)],
+    'scenes': {s.name: [names(s.collection.all_objects), names(s.collection.children_recursive)]
+               for s in D.scenes},
+    'selected': sorted(o.name for o in vl.objects if o.select_get()),
+    'active': vl.objects.active.name if vl.objects.active else None,
+    'active_coll': vl.active_layer_collection.name,
+    'active_path': active_path(),
+}))"##}),
+    );
+    let line = out.text.lines().find_map(|l| l.split_once("STATE "));
+    serde_json::from_str(line.map_or("null", |(_, j)| j)).unwrap_or(Value::Null)
+}
+
+fn import_reset(mcp: &mut Mcp) {
+    mcp.ok("file", json!({"action": "new", "discard_changes": true}));
+    mcp.ok(
+        "exec",
+        json!({"code": "for o in list(D.objects): D.objects.remove(o)\n\
+                        for c in list(D.collections): D.collections.remove(c)"}),
+    );
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn import_puts_other_formats_into_the_requested_collection() {
+    let dir = TestDir::new("import");
+    let path = |name: &str| dir.0.join(name).to_string_lossy().replace('\\', "/");
+    let mut mcp = Mcp::start();
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    let mut checks = Checks::default();
+    let exec = |mcp: &mut Mcp, code: &str| mcp.ok("exec", json!({"code": code})).text;
+    // Objects (collections, parent), collections (children | objects) and the
+    // scene's top-level collections, as one JSON line.
+    let state = |mcp: &mut Mcp| -> Value {
+        let out = exec(
+            mcp,
+            "import json\n\
+             def names(xs): return sorted(x.name for x in xs)\n\
+             print('STATE', json.dumps({\
+             'objects': {o.name: [names(o.users_collection), o.parent.name if o.parent else None] for o in D.objects},\
+             'collections': {c.name: [names(c.children), names(c.objects)] for c in D.collections},\
+             'scene': [names(C.scene.collection.children), names(C.scene.collection.objects)]}))",
+        );
+        let line = out
+            .lines()
+            .find_map(|l| l.split_once("STATE "))
+            .map(|(_, j)| j);
+        serde_json::from_str(line.unwrap_or("null")).unwrap_or(Value::Null)
+    };
+    let users = |st: &Value, obj: &str| st["objects"][obj][0].clone();
+    let parent = |st: &Value, obj: &str| st["objects"][obj][1].clone();
+
+    // Fixture: a parent empty with a child mesh, and a library .blend with a
+    // collection that is later linked (not editable).
+    exec(
+        &mut mcp,
+        "for o in list(D.objects): D.objects.remove(o)\n\
+         root = D.objects.new('Imp_Root', None)\n\
+         C.scene.collection.objects.link(root)\n\
+         m = D.meshes.new('Imp_Mesh')\n\
+         m.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])\n\
+         child = D.objects.new('Imp_Child', m)\n\
+         C.scene.collection.objects.link(child)\n\
+         child.parent = root\n\
+         shelf = D.collections.new('Shelf')\n\
+         C.scene.collection.children.link(shelf)",
+    );
+    mcp.ok(
+        "file",
+        json!({"action": "save_as", "path": path("lib.blend")}),
+    );
+    for ext in ["glb", "fbx", "obj", "usda"] {
+        mcp.ok(
+            "file",
+            json!({"action": "export", "path": path(&format!("fx.{ext}")), "objects": ["Imp_*"]}),
+        );
+    }
+    std::fs::write(
+        dir.0.join("fx.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\">\
+         <rect x=\"1\" y=\"1\" width=\"3\" height=\"3\"/><circle cx=\"7\" cy=\"7\" r=\"2\"/></svg>",
+    )
+    .unwrap();
+    std::fs::write(dir.0.join("bad.glb"), b"not a gltf file").unwrap();
+    std::fs::write(dir.0.join("fx.xyz"), b"unknown").unwrap();
+
+    // A fresh scene with an object in an existing collection and an existing
+    // destination that already holds an object.
+    mcp.ok("file", json!({"action": "new", "discard_changes": true}));
+    exec(
+        &mut mcp,
+        "for o in list(D.objects): D.objects.remove(o)\n\
+         for c in list(D.collections): D.collections.remove(c)\n\
+         ex = D.collections.new('Existing')\n\
+         C.scene.collection.children.link(ex)\n\
+         ex.objects.link(D.objects.new('Keep', None))\n\
+         props = D.collections.new('Props')\n\
+         C.scene.collection.children.link(props)\n\
+         props.objects.link(D.objects.new('Old_Prop', None))",
+    );
+
+    // Engine behaviour this change builds on: the SVG importer always makes a
+    // collection of its own, and an import without `collection` keeps the
+    // importer's placement and reply.
+    let svg_default = mcp.call("file", json!({"action": "import", "path": path("fx.svg")}));
+    let st = state(&mut mcp);
+    let svg_coll = st["collections"]["fx.svg"].clone();
+    checks.add(
+        "engine_svg_import_makes_its_own_collection",
+        !svg_default.error
+            && st["scene"][0]
+                .as_array()
+                .is_some_and(|s| s.contains(&json!("fx.svg")))
+            && svg_coll[1].as_array().is_some_and(|o| o.len() == 2),
+        format!("{} {st}", svg_default.text),
+    );
+    checks.add(
+        "default_import_reply_unchanged",
+        // The server appends a list of scene changes after the bridge's line.
+        svg_default.text.lines().next() == Some(format!("Imported {}.", path("fx.svg")).as_str()),
+        svg_default.text.clone(),
+    );
+    exec(
+        &mut mcp,
+        "c = D.collections['fx.svg']\n\
+         for o in list(c.objects): D.objects.remove(o)\n\
+         D.collections.remove(c)",
+    );
+
+    // glTF into a new collection: both objects there only, hierarchy kept,
+    // existing objects untouched.
+    let glb = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.glb"), "collection": "Imported"}),
+    );
+    let st = state(&mut mcp);
+    checks.add(
+        "glb_into_new_collection",
+        !glb.error
+            && users(&st, "Imp_Root") == json!(["Imported"])
+            && users(&st, "Imp_Child") == json!(["Imported"]),
+        format!("{} {st}", glb.text),
+    );
+    checks.add(
+        "glb_new_collection_linked_in_scene",
+        st["scene"][0]
+            .as_array()
+            .is_some_and(|s| s.contains(&json!("Imported"))),
+        st["scene"].to_string(),
+    );
+    checks.add(
+        "glb_hierarchy_kept",
+        parent(&st, "Imp_Child") == json!("Imp_Root") && parent(&st, "Imp_Root").is_null(),
+        st["objects"].to_string(),
+    );
+    checks.add(
+        "glb_existing_objects_untouched",
+        users(&st, "Keep") == json!(["Existing"]) && users(&st, "Old_Prop") == json!(["Props"]),
+        st["objects"].to_string(),
+    );
+    checks.add(
+        "glb_reply_names_objects_and_collection",
+        glb.data["collection"] == json!("Imported")
+            && glb.data["created"] == json!(true)
+            && glb.data["objects"] == json!(["Imp_Child", "Imp_Root"])
+            && glb.text.contains("Imported 2 object(s)"),
+        format!("{} {}", glb.text, glb.data),
+    );
+
+    // FBX into an existing collection: added next to what it holds, no
+    // second collection of that name.
+    let fbx = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.fbx"), "collection": "Props"}),
+    );
+    let st = state(&mut mcp);
+    let fbx_new: Vec<String> = st["objects"]
+        .as_object()
+        .map(|m| {
+            m.keys()
+                .filter(|k| k.starts_with("Imp_") && k.contains('.'))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    checks.add(
+        "fbx_into_existing_collection",
+        !fbx.error
+            && fbx_new.len() == 2
+            && fbx_new.iter().all(|o| users(&st, o) == json!(["Props"]))
+            && st["collections"]["Props"][1]
+                .as_array()
+                .is_some_and(|o| o.contains(&json!("Old_Prop")) && o.len() == 3),
+        format!("{} {fbx_new:?} {st}", fbx.text),
+    );
+    checks.add(
+        "fbx_reply_lists_the_new_objects",
+        fbx.data["objects"].as_array().is_some_and(|o| {
+            let mut got: Vec<String> = o
+                .iter()
+                .filter_map(|n| n.as_str().map(String::from))
+                .collect();
+            got.sort();
+            let mut want = fbx_new.clone();
+            want.sort();
+            got == want
+        }),
+        format!("{} {fbx_new:?}", fbx.data),
+    );
+    checks.add(
+        "fbx_hierarchy_kept",
+        fbx_new.len() == 2
+            && fbx_new.iter().any(|o| {
+                let p = parent(&st, o);
+                p.as_str().is_some_and(|p| fbx_new.contains(&p.to_string()))
+            }),
+        st["objects"].to_string(),
+    );
+    checks.add(
+        "fbx_no_duplicate_collection",
+        st["collections"]
+            .as_object()
+            .is_some_and(|m| m.keys().filter(|k| k.starts_with("Props")).count() == 1)
+            && fbx.data["created"] == json!(false),
+        format!("{} {}", fbx.data, st["collections"]),
+    );
+    checks.add(
+        "earlier_import_untouched",
+        users(&st, "Imp_Root") == json!(["Imported"])
+            && users(&st, "Imp_Child") == json!(["Imported"]),
+        st["objects"].to_string(),
+    );
+
+    // SVG: the importer's own collection moves under the requested one, with
+    // its curves inside it.
+    let svg = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.svg"), "collection": "Vectors"}),
+    );
+    let st = state(&mut mcp);
+    let vectors = st["collections"]["Vectors"].clone();
+    let inner = vectors[0][0].as_str().unwrap_or("").to_string();
+    checks.add(
+        "svg_collection_nested_in_requested",
+        !svg.error
+            && vectors[0].as_array().is_some_and(|c| c.len() == 1)
+            && vectors[1].as_array().is_some_and(|o| o.is_empty())
+            && inner.starts_with("fx.svg")
+            && st["collections"][&inner][1]
+                .as_array()
+                .is_some_and(|o| o.len() == 2)
+            && !st["scene"][0]
+                .as_array()
+                .is_some_and(|s| s.contains(&json!(inner))),
+        format!("{} {st}", svg.text),
+    );
+    checks.add(
+        "svg_reply_counts_nested_objects",
+        svg.data["objects"].as_array().is_some_and(|o| o.len() == 2)
+            && svg.data["collections"] == json!([inner]),
+        svg.data.to_string(),
+    );
+
+    // USD with the importer's own collection option: that collection moves
+    // under the requested one, object parents kept.
+    let usd = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.usda"), "collection": "Stage",
+               "options": {"create_collection": true}}),
+    );
+    let st = state(&mut mcp);
+    let stage = st["collections"]["Stage"].clone();
+    let inner = stage[0][0].as_str().unwrap_or("").to_string();
+    let usd_objs: Vec<String> = usd.data["objects"]
+        .as_array()
+        .map(|o| {
+            o.iter()
+                .filter_map(|n| n.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    checks.add(
+        "usd_option_collection_nested_in_requested",
+        !usd.error
+            && stage[0].as_array().is_some_and(|c| c.len() == 1)
+            && stage[1].as_array().is_some_and(|o| o.is_empty())
+            && !inner.is_empty()
+            && !st["scene"][0]
+                .as_array()
+                .is_some_and(|s| s.contains(&json!(inner)))
+            && usd_objs.len() == 2
+            && usd_objs.iter().all(|o| users(&st, o) == json!([inner])),
+        format!("{} {} {st}", usd.text, usd.data),
+    );
+    checks.add(
+        "usd_hierarchy_kept",
+        usd_objs.iter().any(|o| {
+            parent(&st, o)
+                .as_str()
+                .is_some_and(|p| usd_objs.contains(&p.to_string()))
+        }),
+        st["objects"].to_string(),
+    );
+
+    // OBJ into the scene's own collection.
+    let obj = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.obj"), "collection": "Scene Collection"}),
+    );
+    let st = state(&mut mcp);
+    checks.add(
+        "obj_into_scene_collection",
+        !obj.error
+            && obj.data["created"] == json!(false)
+            && obj.data["objects"].as_array().is_some_and(|o| {
+                o.len() == 1
+                    && o.iter().all(|n| {
+                        users(&st, n.as_str().unwrap_or("")) == json!(["Scene Collection"])
+                    })
+            }),
+        format!("{} {} {st}", obj.text, obj.data),
+    );
+
+    // Link the library collection, then refusals: each leaves the scene as it was.
+    mcp.ok(
+        "file",
+        json!({"action": "import", "path": path("lib.blend"), "link": true, "collections": ["Shelf"]}),
+    );
+    let long = "c".repeat(256);
+    for (name, args, why) in [
+        ("refuse_link_for_fbx", json!({"link": true}), ".blend"),
+        (
+            "refuse_objects_for_fbx",
+            json!({"objects": ["Imp_Root"]}),
+            ".blend",
+        ),
+        (
+            "refuse_collections_for_fbx",
+            json!({"collections": ["Shelf"]}),
+            ".blend",
+        ),
+        (
+            "refuse_blank_collection",
+            json!({"collection": "  "}),
+            "must name",
+        ),
+        ("refuse_long_collection", json!({"collection": long}), "255"),
+        (
+            "refuse_linked_collection",
+            json!({"collection": "Shelf"}),
+            "linked from a library",
+        ),
+        (
+            "refuse_unknown_option",
+            json!({"collection": "NoOpt", "options": {"bogus": 1}}),
+            "bogus",
+        ),
+    ] {
+        let mut a = json!({"action": "import", "path": path("fx.fbx")});
+        a.as_object_mut()
+            .unwrap()
+            .extend(args.as_object().unwrap().clone());
+        let before = state(&mut mcp);
+        let out = mcp.call("file", a);
+        let after = state(&mut mcp);
+        checks.add(
+            name,
+            out.error && out.text.contains(why) && after == before && !after.is_null(),
+            format!("{} | changed: {}", out.text, after != before),
+        );
+    }
+    let before = state(&mut mcp);
+    let bad = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("bad.glb"), "collection": "ShouldNotExist"}),
+    );
+    let after = state(&mut mcp);
+    checks.add(
+        "failed_import_creates_no_collection",
+        bad.error && after["collections"].get("ShouldNotExist").is_none() && after == before,
+        format!("{} {}", bad.text, after["collections"]),
+    );
+    let ext = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.xyz"), "collection": "Nope"}),
+    );
+    checks.add(
+        "unknown_file_refused",
+        ext.error && state(&mut mcp) == before,
+        ext.text.clone(),
+    );
+
+    // The defaults of the .blend-only arguments, written out, are not refused.
+    for (name, args) in [
+        ("default_blend_arguments_accepted", json!({})),
+        (
+            "default_blend_arguments_accepted_with_collection",
+            json!({"collection": "Imported"}),
+        ),
+    ] {
+        let mut a = json!({"action": "import", "path": path("fx.obj"),
+                           "link": false, "objects": [], "collections": []});
+        a.as_object_mut()
+            .unwrap()
+            .extend(args.as_object().unwrap().clone());
+        let count = |st: &Value| st["objects"].as_object().map_or(0, |o| o.len());
+        let before = state(&mut mcp);
+        let out = mcp.call("file", a);
+        let after = state(&mut mcp);
+        checks.add(
+            name,
+            !out.error && count(&after) == count(&before) + 1,
+            out.text.clone(),
+        );
+    }
+
+    mcp.ok("session", json!({"action": "close"}));
+    checks.finish("IMPORT_CHECKS");
+}
+
+/// Destinations a non-.blend import with `collection` accepts or refuses, and
+/// the memberships, selection and active collection it leaves.
+#[test]
+#[ignore = "needs Blender installed"]
+fn import_collection_refusals_and_memberships() {
+    let dir = TestDir::new("import_dest");
+    let path = |name: &str| dir.0.join(name).to_string_lossy().replace('\\', "/");
+    let mut mcp = Mcp::start();
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    let mut checks = Checks::default();
+    let exec = |mcp: &mut Mcp, code: &str| mcp.ok("exec", json!({"code": code})).text;
+    let users = |st: &Value, o: &str| st["objects"][o][0].clone();
+    let in_scene = |st: &Value, o: &str| st["objects"][o][2] == json!(true);
+    let coll = |st: &Value, c: &str| st["collections"][c].clone();
+    let added = |before: &Value, after: &Value| -> Vec<String> {
+        let mut v: Vec<String> = after["objects"]
+            .as_object()
+            .map(|m| {
+                m.keys()
+                    .filter(|k| before["objects"].get(k.as_str()).is_none())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    };
+    // The importer's own selection: what it selects, and whether the active
+    // object is one it made, as a plain import shows it.
+    let selection = |after: &Value, new: &[String]| -> (bool, bool) {
+        let sel = after["selected"].as_array().cloned().unwrap_or_default();
+        let sel: Vec<String> = sel
+            .iter()
+            .filter_map(|s| s.as_str().map(String::from))
+            .collect();
+        let active_new = after["active"]
+            .as_str()
+            .is_some_and(|a| new.iter().any(|n| n == a));
+        (sel == new, active_new)
+    };
+
+    // Fixtures: a parent empty with a child mesh as glb and obj, a library
+    // with a collection, and the stand-in scripts.
+    import_reset(&mut mcp);
+    exec(
+        &mut mcp,
+        "root = D.objects.new('Imp_Root', None)\n\
+         C.scene.collection.objects.link(root)\n\
+         m = D.meshes.new('Imp_Mesh')\n\
+         m.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])\n\
+         child = D.objects.new('Imp_Child', m)\n\
+         C.scene.collection.objects.link(child)\n\
+         child.parent = root\n\
+         shelf = D.collections.new('Shelf')\n\
+         C.scene.collection.children.link(shelf)",
+    );
+    mcp.ok(
+        "file",
+        json!({"action": "save_as", "path": path("lib.blend")}),
+    );
+    for ext in ["glb", "obj"] {
+        mcp.ok(
+            "file",
+            json!({"action": "export", "path": path(&format!("fx.{ext}")), "objects": ["Imp_*"]}),
+        );
+    }
+    std::fs::write(dir.0.join("bad.glb"), b"not a gltf file").unwrap();
+    std::fs::write(
+        dir.0.join("fx.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\">\
+         <rect x=\"1\" y=\"1\" width=\"3\" height=\"3\"/><circle cx=\"7\" cy=\"7\" r=\"2\"/></svg>",
+    )
+    .unwrap();
+    // Plain imports set the reference for selection and active object.
+    import_reset(&mut mcp);
+    let before = import_state(&mut mcp);
+    mcp.ok("file", json!({"action": "import", "path": path("fx.glb")}));
+    let after = import_state(&mut mcp);
+    let glb_ref = selection(&after, &added(&before, &after));
+    import_reset(&mut mcp);
+    let before = import_state(&mut mcp);
+    mcp.ok("file", json!({"action": "import", "path": path("fx.obj")}));
+    let after = import_state(&mut mcp);
+    let obj_ref = selection(&after, &added(&before, &after));
+    checks.add(
+        "engine_glb_import_selects_its_objects",
+        glb_ref == (true, true),
+        format!("{glb_ref:?}"),
+    );
+    checks.add(
+        "engine_obj_import_selects_its_objects",
+        obj_ref.0,
+        format!("{obj_ref:?}"),
+    );
+
+    // Destinations outside the active scene, physics collections and NUL
+    // names are refused before anything changes.
+    let refusals: [(&str, &str, &str, &[&str]); 6] = [
+        (
+            "refuse_orphan_destination",
+            "o = D.collections.new('Orphan_Dest')\n\
+             o.objects.link(D.objects.new('Orphan_Old', None))",
+            "Orphan_Dest",
+            &["scene"],
+        ),
+        (
+            "refuse_other_scene_destination",
+            "s = D.scenes.new('Elsewhere')\n\
+             c = D.collections.new('Other_Props')\n\
+             s.collection.children.link(c)\n\
+             c.objects.link(D.objects.new('Other_Obj', None))",
+            "Other_Props",
+            &["'Elsewhere'"],
+        ),
+        (
+            "refuse_other_scene_nested_destination",
+            "s = D.scenes.new('Elsewhere')\n\
+             p = D.collections.new('Other_Parent')\n\
+             s.collection.children.link(p)\n\
+             c = D.collections.new('Other_Child')\n\
+             p.children.link(c)",
+            "Other_Child",
+            &["'Elsewhere'"],
+        ),
+        (
+            "refuse_rigid_body_collection",
+            "bpy.ops.rigidbody.world_add()\n\
+             c = D.collections.new('RBW_Coll')\n\
+             C.scene.collection.children.link(c)\n\
+             c.objects.link(D.objects.new('RBW_Obj', None))\n\
+             C.scene.rigidbody_world.collection = c",
+            "RBW_Coll",
+            &["rigid body", "physics"],
+        ),
+        (
+            "refuse_rigid_body_constraints_collection",
+            "bpy.ops.rigidbody.world_add()\n\
+             c = D.collections.new('RBW_Cons')\n\
+             C.scene.collection.children.link(c)\n\
+             C.scene.rigidbody_world.constraints = c",
+            "RBW_Cons",
+            &["rigid body", "physics"],
+        ),
+        ("refuse_nul_in_name", "pass", "Nul\u{0}Dest", &["NUL"]),
+    ];
+    for (name, setup, dest, why) in refusals {
+        import_reset(&mut mcp);
+        let set = mcp.call("exec", json!({"code": setup}));
+        if set.error {
+            checks.add(name, false, format!("fixture failed: {}", set.text));
+            continue;
+        }
+        let before = import_state(&mut mcp);
+        let out = mcp.call(
+            "file",
+            json!({"action": "import", "path": path("fx.glb"), "collection": dest}),
+        );
+        let after = import_state(&mut mcp);
+        checks.add(
+            name,
+            out.error
+                && why.iter().any(|w| out.text.contains(w))
+                && !out.text.contains("Error:")
+                && after == before
+                && !after.is_null(),
+            format!("{} | unchanged: {}", out.text, after == before),
+        );
+    }
+
+    // An existing nested destination stays where it is.
+    import_reset(&mut mcp);
+    exec(
+        &mut mcp,
+        "p = D.collections.new('Nest_Parent')\n\
+         C.scene.collection.children.link(p)\n\
+         c = D.collections.new('Nest_Child')\n\
+         p.children.link(c)",
+    );
+    let before = import_state(&mut mcp);
+    let out = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.glb"), "collection": "Nest_Child"}),
+    );
+    let after = import_state(&mut mcp);
+    let new = added(&before, &after);
+    checks.add(
+        "nested_destination_keeps_its_parent",
+        !out.error
+            && new.len() == 2
+            && new
+                .iter()
+                .all(|o| users(&after, o) == json!(["Nest_Child"]) && in_scene(&after, o))
+            && coll(&after, "Nest_Parent")[0] == json!(["Nest_Child"])
+            && after["root"] == json!([["Nest_Parent"], []])
+            && out.data["created"] == json!(false)
+            && after["active_coll"] == before["active_coll"],
+        format!("{} {after}", out.text),
+    );
+    checks.add(
+        "nested_destination_selection_as_plain_import",
+        selection(&after, &new) == glb_ref,
+        format!("{:?} vs {glb_ref:?} {after}", selection(&after, &new)),
+    );
+
+    // The active collection, nested, as destination: no unlink/relink, so the
+    // importer's selection and active object survive.
+    import_reset(&mut mcp);
+    exec(
+        &mut mcp,
+        "p = D.collections.new('Act_Parent')\n\
+         C.scene.collection.children.link(p)\n\
+         c = D.collections.new('Act_Dest')\n\
+         p.children.link(c)\n\
+         c.objects.link(D.objects.new('Act_Old', None))\n\
+         C.view_layer.active_layer_collection = \
+         C.view_layer.layer_collection.children['Act_Parent'].children['Act_Dest']",
+    );
+    let before = import_state(&mut mcp);
+    let out = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.glb"), "collection": "Act_Dest"}),
+    );
+    let after = import_state(&mut mcp);
+    let new = added(&before, &after);
+    checks.add(
+        "active_nested_destination_membership",
+        !out.error
+            && new.len() == 2
+            && new
+                .iter()
+                .all(|o| users(&after, o) == json!(["Act_Dest"]) && in_scene(&after, o))
+            && coll(&after, "Act_Parent")[0] == json!(["Act_Dest"])
+            && after["root"] == json!([["Act_Parent"], []])
+            && users(&after, "Act_Old") == json!(["Act_Dest"])
+            && after["active_coll"] == json!("Act_Dest"),
+        format!("{} {after}", out.text),
+    );
+    checks.add(
+        "active_destination_selection_as_plain_import",
+        selection(&after, &new) == glb_ref,
+        format!("{:?} vs {glb_ref:?} {after}", selection(&after, &new)),
+    );
+
+    // The scene collection while it is active, with obj.
+    import_reset(&mut mcp);
+    let before = import_state(&mut mcp);
+    let out = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.obj"), "collection": "Scene Collection"}),
+    );
+    let after = import_state(&mut mcp);
+    let new = added(&before, &after);
+    checks.add(
+        "scene_collection_selection_as_plain_import",
+        !out.error && !new.is_empty() && selection(&after, &new) == obj_ref,
+        format!(
+            "{} {:?} vs {obj_ref:?} {after}",
+            out.text,
+            selection(&after, &new)
+        ),
+    );
+
+    // A new destination other than the active collection: linked before the
+    // old link goes, so the objects never leave the view layer.
+    for (name, file, reference) in [
+        (
+            "new_destination_selection_as_plain_import_glb",
+            "fx.glb",
+            glb_ref,
+        ),
+        (
+            "new_destination_selection_as_plain_import_obj",
+            "fx.obj",
+            obj_ref,
+        ),
+    ] {
+        import_reset(&mut mcp);
+        let before = import_state(&mut mcp);
+        let out = mcp.call(
+            "file",
+            json!({"action": "import", "path": path(file), "collection": "Sel_Dest"}),
+        );
+        let after = import_state(&mut mcp);
+        let new = added(&before, &after);
+        checks.add(
+            name,
+            !out.error
+                && !new.is_empty()
+                && new.iter().all(|o| users(&after, o) == json!(["Sel_Dest"]))
+                && selection(&after, &new) == reference
+                && after["active_coll"] == before["active_coll"],
+            format!(
+                "{} {:?} vs {reference:?} {after}",
+                out.text,
+                selection(&after, &new)
+            ),
+        );
+    }
+
+    // An excluded active collection does not stop an import into a valid
+    // destination.
+    import_reset(&mut mcp);
+    exec(
+        &mut mcp,
+        "x = D.collections.new('Excl')\n\
+         C.scene.collection.children.link(x)\n\
+         lc = C.view_layer.layer_collection.children['Excl']\n\
+         C.view_layer.active_layer_collection = lc\n\
+         lc.exclude = True",
+    );
+    let before = import_state(&mut mcp);
+    let out = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.glb"), "collection": "Excl_Good"}),
+    );
+    let after = import_state(&mut mcp);
+    let new = added(&before, &after);
+    checks.add(
+        "excluded_active_collection_still_imports",
+        !out.error
+            && new.len() == 2
+            && new
+                .iter()
+                .all(|o| users(&after, o) == json!(["Excl_Good"]) && in_scene(&after, o))
+            && coll(&after, "Excl")[1] == json!([])
+            && after["active_coll"] == before["active_coll"],
+        format!("{} {after}", out.text),
+    );
+
+    // A library-linked active collection does not stop it either.
+    import_reset(&mut mcp);
+    mcp.ok(
+        "file",
+        json!({"action": "import", "path": path("lib.blend"), "link": true, "collections": ["Shelf"]}),
+    );
+    let set = mcp.call(
+        "exec",
+        json!({"code": "C.view_layer.active_layer_collection = C.view_layer.layer_collection.children['Shelf']"}),
+    );
+    let before = import_state(&mut mcp);
+    let out = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.glb"), "collection": "Lib_Good"}),
+    );
+    let after = import_state(&mut mcp);
+    let new = added(&before, &after);
+    checks.add(
+        "linked_active_collection_still_imports",
+        !set.error
+            && before["active_coll"] == json!("Shelf")
+            && !out.error
+            && new.len() == 2
+            && new
+                .iter()
+                .all(|o| users(&after, o) == json!(["Lib_Good"]) && in_scene(&after, o))
+            && after["active_coll"] == json!("Shelf"),
+        format!("{} | {} {after}", set.text, out.text),
+    );
+
+    // An excluded destination: the importer cannot use it as the active
+    // collection, nor the linked one, so it imports into the scene collection.
+    exec(
+        &mut mcp,
+        "x = D.collections.new('Excl_Dest')\n\
+         C.scene.collection.children.link(x)\n\
+         C.view_layer.layer_collection.children['Excl_Dest'].exclude = True\n\
+         C.view_layer.active_layer_collection = C.view_layer.layer_collection.children['Shelf']",
+    );
+    let before = import_state(&mut mcp);
+    let out = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.glb"), "collection": "Excl_Dest"}),
+    );
+    let after = import_state(&mut mcp);
+    let new = added(&before, &after);
+    checks.add(
+        "excluded_destination_with_linked_active_collection",
+        before["active_coll"] == json!("Shelf")
+            && !out.error
+            && new.len() == 2
+            && new.iter().all(|o| users(&after, o) == json!(["Excl_Dest"]))
+            && after["root"][1] == json!([])
+            && after["active_coll"] == json!("Shelf"),
+        format!("{} {after}", out.text),
+    );
+
+    let before = import_state(&mut mcp);
+    let out = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("bad.glb"), "collection": "Lib_Bad"}),
+    );
+    let after = import_state(&mut mcp);
+    checks.add(
+        "linked_active_collection_restored_after_failed_import",
+        out.error && after == before && after["active_coll"] == json!("Shelf"),
+        format!("{} | {after}", out.text),
+    );
+
+    // SVG: the requested name is the importer's own collection name.
+    for (name, existing) in [
+        ("svg_name_collision_new", false),
+        ("svg_name_collision_existing", true),
+    ] {
+        import_reset(&mut mcp);
+        if existing {
+            mcp.ok("file", json!({"action": "import", "path": path("fx.svg")}));
+        }
+        let before = import_state(&mut mcp);
+        let out = mcp.call(
+            "file",
+            json!({"action": "import", "path": path("fx.svg"), "collection": "fx.svg"}),
+        );
+        let after = import_state(&mut mcp);
+        let new = added(&before, &after);
+        let inner = out.data["collections"][0]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let old_kept =
+            !existing || before["collections"]["fx.svg"][1] == after["collections"]["fx.svg"][1];
+        checks.add(
+            name,
+            !out.error
+                && out.data["collection"] == json!("fx.svg")
+                && out.data["created"] == json!(!existing)
+                && inner.starts_with("fx.svg.")
+                && coll(&after, "fx.svg")[0] == json!([inner])
+                && after["root"][0] == json!(["fx.svg"])
+                && new.len() == 2
+                && new.iter().all(|o| users(&after, o) == json!([inner]))
+                && old_kept,
+            format!("{} {} {after}", out.text, out.data),
+        );
+    }
+
+    // A collection that the active scene and another scene both hold, or that
+    // is a rigid body world's: what an importer links into it stays there too.
+    import_reset(&mut mcp);
+    exec(
+        &mut mcp,
+        "both = D.collections.new('Both')\n\
+         C.scene.collection.children.link(both)\n\
+         D.scenes.new('Elsewhere').collection.children.link(both)\n\
+         C.view_layer.active_layer_collection = C.view_layer.layer_collection.children['Both']",
+    );
+    let before = import_state(&mut mcp);
+    let out = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("fx.obj"), "collection": "Here_Only"}),
+    );
+    let after = import_state(&mut mcp);
+    let new = added(&before, &after);
+    checks.add(
+        "object_in_a_collection_shared_by_two_scenes_stays_in_both",
+        !out.error
+            && new.len() == 1
+            && users(&after, &new[0]) == json!(["Both", "Here_Only"])
+            && in_scene(&after, &new[0])
+            && after["scenes"]["Elsewhere"] == json!([new, ["Both"]]),
+        format!("{} {after}", out.text),
+    );
+    for attr in ["collection", "constraints"] {
+        import_reset(&mut mcp);
+        exec(
+            &mut mcp,
+            &format!(
+                "bpy.ops.rigidbody.world_add()\n\
+                 sim = D.collections.new('Sim')\n\
+                 C.scene.collection.children.link(sim)\n\
+                 C.scene.rigidbody_world.{attr} = sim\n\
+                 C.view_layer.active_layer_collection = C.view_layer.layer_collection.children['Sim']"
+            ),
+        );
+        let before = import_state(&mut mcp);
+        let out = mcp.call(
+            "file",
+            json!({"action": "import", "path": path("fx.obj"), "collection": "Sim_Dest"}),
+        );
+        let after = import_state(&mut mcp);
+        let new = added(&before, &after);
+        checks.add(
+            &format!("object_in_a_rigid_body_{attr}_collection_stays_in_it"),
+            !out.error
+                && new.len() == 1
+                && users(&after, &new[0]) == json!(["Sim", "Sim_Dest"])
+                && in_scene(&after, &new[0]),
+            format!("{} {after}", out.text),
+        );
+    }
+
+    // A linked collection in two places of the layer tree: the one that was
+    // active is active again, not the other.
+    for (name, active, exclude, file) in [
+        (
+            "first_of_two_active_places_restored",
+            "Place_A",
+            "",
+            "fx.glb",
+        ),
+        (
+            "second_of_two_active_places_restored",
+            "Place_B",
+            "",
+            "fx.glb",
+        ),
+        (
+            "active_place_restored_beside_an_excluded_one",
+            "Place_A",
+            "Place_B",
+            "fx.glb",
+        ),
+        (
+            "active_place_restored_after_failed_import",
+            "Place_A",
+            "",
+            "bad.glb",
+        ),
+    ] {
+        import_reset(&mut mcp);
+        mcp.ok(
+            "file",
+            json!({"action": "import", "path": path("lib.blend"), "link": true, "collections": ["Shelf"]}),
+        );
+        exec(
+            &mut mcp,
+            &format!(
+                "shelf = D.collections['Shelf']\n\
+                 for n in ('Place_A', 'Place_B'):\n    \
+                     p = D.collections.new(n)\n    \
+                     C.scene.collection.children.link(p)\n    \
+                     p.children.link(shelf)\n\
+                 C.scene.collection.children.unlink(shelf)\n\
+                 top = C.view_layer.layer_collection.children\n\
+                 if '{exclude}': top['{exclude}'].children['Shelf'].exclude = True\n\
+                 C.view_layer.active_layer_collection = top['{active}'].children['Shelf']"
+            ),
+        );
+        let before = import_state(&mut mcp);
+        let out = mcp.call(
+            "file",
+            json!({"action": "import", "path": path(file), "collection": "Place_Dest"}),
+        );
+        let after = import_state(&mut mcp);
+        let fails = file == "bad.glb";
+        checks.add(
+            name,
+            before["active_path"] == json!([active, "Shelf"])
+                && after["active_path"] == before["active_path"]
+                && out.error == fails
+                && added(&before, &after).len() == if fails { 0 } else { 2 },
+            format!(
+                "{} {} -> {}",
+                out.text, before["active_path"], after["active_path"]
+            ),
+        );
+    }
+
+    mcp.ok("session", json!({"action": "close"}));
+    checks.finish("IMPORT_DESTINATION_CHECKS");
+}
+
+/// Stands in for the SVG importer. Each file name picks one fixed scenario;
+/// nothing is read from the file. `sys.standin_runs` records what each run
+/// added and the order of all collections, also when the scenario fails.
+const STAND_IN_IMPORTER: &str = r#"
+import os, sys
+sys.standin_runs = []
+def new_coll(name, *parents):
+    c = bpy.data.collections.new(name)
+    for p in parents: p.children.link(c)
+    return c
+def new_obj(name, *holders):
+    o = bpy.data.objects.new(name, None)
+    for h in holders: h.objects.link(o)
+    return o
+def nest(sc):
+    outer = new_coll('Nest_Outer', sc)
+    inner = new_coll('Nest_Inner', outer, sc)
+    new_obj('Nest_A', inner, sc)
+    new_obj('Nest_InLoose', new_coll('Nest_Loose'))
+    new_obj('Nest_Orphan')
+def dual(sc):
+    loose = new_coll('Dual_Loose')
+    a = new_obj('Dual_A', loose, sc)
+    new_obj('Dual_B', new_coll('Dual_Sub', loose, sc)).parent = a
+def many(sc):
+    for i in range(300): new_obj(f'NewObj_{i}', new_coll(f'New_{i}', sc))
+def deep(sc):
+    outer = new_coll('Deep_Outer', sc)
+    new_coll('Deep_Leaf', new_coll('Deep_Mid', outer), sc)
+    new_obj('Deep_Far', bpy.data.collections['Far_Coll'], sc)
+    shared = bpy.data.collections['Shared_Old']
+    outer.children.link(shared)
+    new_obj('Deep_Shared', shared, sc)
+    new_obj('Deep_GrandObj', new_coll('Deep_Grand', shared))
+    new_obj('Deep_Grand2Obj', new_coll('Deep_Grand2', shared, sc))
+def held(sc):
+    olds = [bpy.data.collections[n] for n in ('Held_A', 'Held_B') if n in bpy.data.collections]
+    new_obj('Held_Obj', sc, *olds)
+    new_obj('Held_SubObj', new_coll('Held_Sub', sc, *olds))
+def switch(sc):
+    new_obj('Switch_Obj', sc)
+    vl = bpy.context.view_layer
+    vl.active_layer_collection = vl.layer_collection.children['Place_B'].children['Twice']
+def partial_raise(sc):
+    new_obj('Partial_Obj', new_coll('Partial_Coll', sc))
+    new_obj('Partial_Loose', sc)
+    raise RuntimeError('stand-in importer failed halfway')
+def partial_cancel(sc):
+    new_obj('Partial_Obj', new_coll('Partial_Coll', sc))
+    return 'CANCELLED'
+def place_fail(sc):
+    new_obj('Fail_Obj', new_coll('Fail_A', sc))
+    new_coll('Fail_Z', sc).children.link(bpy.data.collections['Fail_Dest'])
+def drop_active(sc):
+    new_obj('Drop_Obj', sc)
+    bpy.data.collections['Drop_Parent'].children.unlink(bpy.data.collections['Drop_Active'])
+def drop_active_raise(sc):
+    drop_active(sc)
+    raise RuntimeError('stand-in importer failed halfway')
+SCENARIOS = {f.__name__ + '.svg': f for f in
+             (nest, dual, many, deep, held, switch, partial_raise, partial_cancel, place_fail,
+              drop_active, drop_active_raise)}
+class StandIn(bpy.types.Operator):
+    bl_idname = 'import_curve.svg'
+    bl_label = 'Stand-in importer'
+    filepath: bpy.props.StringProperty()
+    def execute(self, context):
+        name = os.path.basename(self.filepath)
+        old = set(bpy.data.objects.keys())
+        try:
+            return {SCENARIOS[name](context.scene.collection) or 'FINISHED'}
+        finally:
+            sys.standin_runs.append([name, sorted(set(bpy.data.objects.keys()) - old),
+                                     bpy.data.collections.keys()])
+bpy.utils.register_class(StandIn)
+"#;
+
+/// Placement after importers that link things in ways no importer of this
+/// Blender does, and imports that fail halfway.
+#[test]
+#[ignore = "needs Blender installed"]
+fn import_collection_places_what_unusual_importers_add() {
+    let dir = TestDir::new("import_standin");
+    let path = |name: &str| dir.0.join(name).to_string_lossy().replace('\\', "/");
+    // Full exec: the stand-in importer registers an operator.
+    let mut mcp = Mcp::start_with(&["--exec", "full"]);
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    let mut checks = Checks::default();
+    let exec = |mcp: &mut Mcp, code: &str| mcp.ok("exec", json!({"code": code})).text;
+    let users = |st: &Value, o: &str| st["objects"][o][0].clone();
+    let in_scene = |st: &Value, o: &str| st["objects"][o][2] == json!(true);
+    let coll = |st: &Value, c: &str| st["collections"][c].clone();
+    for name in [
+        "nest",
+        "dual",
+        "many",
+        "deep",
+        "held",
+        "switch",
+        "partial_raise",
+        "partial_cancel",
+        "place_fail",
+        "drop_active",
+        "drop_active_raise",
+    ] {
+        std::fs::write(dir.0.join(format!("{name}.svg")), "<svg/>").unwrap();
+    }
+    exec(&mut mcp, STAND_IN_IMPORTER);
+
+    // A new collection nested in another and also linked in the scene, an
+    // object in a new collection and the scene, a new collection linked
+    // nowhere, and an object in no collection.
+    import_reset(&mut mcp);
+    let nest = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("nest.svg"), "collection": "Nest_Dest"}),
+    );
+    let st = import_state(&mut mcp);
+    checks.add(
+        "nested_collections_keep_their_nesting",
+        !nest.error
+            && coll(&st, "Nest_Dest") == json!([["Nest_Outer"], [], true])
+            && coll(&st, "Nest_Outer") == json!([["Nest_Inner"], [], true])
+            && !st["root"][0].as_array().is_some_and(|s| {
+                s.contains(&json!("Nest_Outer")) || s.contains(&json!("Nest_Inner"))
+            }),
+        format!("{} {st}", nest.text),
+    );
+    checks.add(
+        "object_in_new_and_old_collection_stays_in_new_only",
+        users(&st, "Nest_A") == json!(["Nest_Inner"]),
+        st["objects"].to_string(),
+    );
+    checks.add(
+        "unlinked_collection_and_orphan_left_alone",
+        users(&st, "Nest_Orphan") == json!([])
+            && users(&st, "Nest_InLoose") == json!(["Nest_Loose"])
+            && st["collections"]["Nest_Dest"][0] == json!(["Nest_Outer"]),
+        st["objects"].to_string(),
+    );
+    checks.add(
+        "nested_reply_lists_placed_and_left_out",
+        nest.data["objects"] == json!(["Nest_A"])
+            && nest.data["collections"] == json!(["Nest_Outer"])
+            && nest.data["left_out"] == json!(["Nest_InLoose", "Nest_Orphan"]),
+        nest.data.to_string(),
+    );
+
+    // Loose memberships: what the importer linked into the scene moves into
+    // the destination and stays reachable; links to the loose collection stay.
+    import_reset(&mut mcp);
+    let before = import_state(&mut mcp);
+    let out = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("dual.svg"), "collection": "Dual_Dest"}),
+    );
+    let after = import_state(&mut mcp);
+    checks.add(
+        "dual_linked_object_stays_in_scene_via_destination",
+        !out.error
+            && users(&after, "Dual_A") == json!(["Dual_Dest", "Dual_Loose"])
+            && in_scene(&after, "Dual_A"),
+        format!("{} {after}", out.text),
+    );
+    checks.add(
+        "dual_linked_subcollection_stays_in_scene_via_destination",
+        coll(&after, "Dual_Dest")[0] == json!(["Dual_Sub"])
+            && coll(&after, "Dual_Loose")[0] == json!(["Dual_Sub"])
+            && coll(&after, "Dual_Sub")[2] == json!(true)
+            && users(&after, "Dual_B") == json!(["Dual_Sub"])
+            && in_scene(&after, "Dual_B"),
+        after["collections"].to_string(),
+    );
+    checks.add(
+        "dual_linked_hierarchy_and_scene_identity_kept",
+        after["objects"]["Dual_B"][1] == json!("Dual_A")
+            && after["scene"] == before["scene"]
+            && coll(&after, "Dual_Loose")[2] == json!(false)
+            && coll(&after, "Dual_Loose")[1] == json!(["Dual_A"])
+            && after["root"] == json!([["Dual_Dest"], []]),
+        after.to_string(),
+    );
+    checks.add(
+        "dual_linked_reply_places_both",
+        out.data["objects"] == json!(["Dual_A", "Dual_B"])
+            && out.data["left_out"] == json!([])
+            && out.data["collections"] == json!(["Dual_Sub"]),
+        out.data.to_string(),
+    );
+
+    // Many new top-level collections next to many old ones: every new one
+    // moves, no old one does (correctness of the one-pass index).
+    import_reset(&mut mcp);
+    exec(
+        &mut mcp,
+        "for i in range(300):\n    c = D.collections.new(f'Old_{i}')\n    C.scene.collection.children.link(c)\n    \
+         c.objects.link(D.objects.new(f'OldObj_{i}', None))",
+    );
+    let out = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("many.svg"), "collection": "Many_Dest"}),
+    );
+    // The full state is too large for one exec reply here; count instead.
+    let summary = exec(
+        &mut mcp,
+        "import json\n\
+         root = [c.name for c in C.scene.collection.children]\n\
+         dest = D.collections.get('Many_Dest') or C.scene.collection\n\
+         bad_old = [i for i in range(300) if [c.name for c in D.objects[f'OldObj_{i}'].users_collection] != [f'Old_{i}']]\n\
+         bad_new = [i for i in range(300) if [c.name for c in D.objects[f'NewObj_{i}'].users_collection] != [f'New_{i}']]\n\
+         print('MANY', json.dumps({'root': len(root), 'root_ok': all(n == 'Many_Dest' or n.startswith('Old_') for n in root),\n\
+         'dest_children': len(dest.children), 'dest_all': len(dest.all_objects), 'bad_old': bad_old, 'bad_new': bad_new}))",
+    );
+    let many: Value = summary
+        .lines()
+        .find_map(|l| l.split_once("MANY "))
+        .and_then(|(_, j)| serde_json::from_str(j).ok())
+        .unwrap_or(Value::Null);
+    checks.add(
+        "many_new_collections_all_placed_old_ones_kept",
+        !out.error
+            && out.data["collections"]
+                .as_array()
+                .is_some_and(|c| c.len() == 300)
+            && out.data["objects"]
+                .as_array()
+                .is_some_and(|o| o.len() == 300)
+            && many
+                == json!({"root": 301, "root_ok": true, "dest_children": 300, "dest_all": 300,
+                              "bad_old": [], "bad_new": []}),
+        format!(
+            "{} {many}",
+            out.text
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(200)
+                .collect::<String>()
+        ),
+    );
+
+    import_reset(&mut mcp);
+    exec(
+        &mut mcp,
+        "s = D.scenes.new('Elsewhere')\n\
+         far = D.collections.new('Far_Coll')\n\
+         s.collection.children.link(far)\n\
+         far.objects.link(D.objects.new('Far_Old', None))\n\
+         shared = D.collections.new('Shared_Old')\n\
+         C.scene.collection.children.link(shared)",
+    );
+    let out = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("deep.svg"), "collection": "Deep_Dest"}),
+    );
+    let after = import_state(&mut mcp);
+    checks.add(
+        "deep_nesting_kept_below_the_top_collection",
+        !out.error
+            && coll(&after, "Deep_Dest")[0] == json!(["Deep_Outer"])
+            && coll(&after, "Deep_Outer")[0] == json!(["Deep_Mid", "Shared_Old"])
+            && coll(&after, "Deep_Mid")[0] == json!(["Deep_Leaf"])
+            && coll(&after, "Deep_Leaf")[2] == json!(true)
+            && after["root"][0] == json!(["Deep_Dest", "Shared_Old"]),
+        format!("{} {}", out.text, after["collections"]),
+    );
+    checks.add(
+        "other_scene_links_of_new_objects_kept",
+        users(&after, "Deep_Far") == json!(["Deep_Dest", "Far_Coll"])
+            && in_scene(&after, "Deep_Far")
+            && coll(&after, "Far_Coll")[1] == json!(["Deep_Far", "Far_Old"])
+            && coll(&after, "Far_Coll")[2] == json!(false),
+        after["objects"].to_string(),
+    );
+    checks.add(
+        "old_collection_inside_a_placed_one_keeps_its_objects",
+        users(&after, "Deep_Shared") == json!(["Shared_Old"])
+            && in_scene(&after, "Deep_Shared")
+            && after["root"][1] == json!([]),
+        after["objects"].to_string(),
+    );
+    checks.add(
+        "new_collection_linked_only_under_an_old_one_inside_a_placed_one_kept",
+        coll(&after, "Shared_Old")[0] == json!(["Deep_Grand", "Deep_Grand2"])
+            && coll(&after, "Deep_Grand")[2] == json!(true)
+            && users(&after, "Deep_GrandObj") == json!(["Deep_Grand"])
+            && in_scene(&after, "Deep_GrandObj"),
+        format!("{} {}", after["collections"], after["objects"]),
+    );
+    checks.add(
+        "new_collection_under_an_old_one_inside_a_placed_one_loses_its_root_link",
+        coll(&after, "Deep_Grand2")[2] == json!(true)
+            && users(&after, "Deep_Grand2Obj") == json!(["Deep_Grand2"])
+            && in_scene(&after, "Deep_Grand2Obj")
+            && after["root"][0] == json!(["Deep_Dest", "Shared_Old"]),
+        format!("{} {}", after["root"], after["collections"]),
+    );
+    checks.add(
+        "deep_reply_places_everything",
+        out.data["objects"]
+            == json!(["Deep_Far", "Deep_Grand2Obj", "Deep_GrandObj", "Deep_Shared"])
+            && out.data["collections"] == json!(["Deep_Outer"])
+            && out.data["left_out"] == json!([]),
+        out.data.to_string(),
+    );
+
+    // The old collections that also hold the new object and collection belong
+    // to another scene too, or to the rigid body world: those links stay.
+    for (name, setup, other) in [
+        (
+            "links_in_collections_shared_with_another_scene_kept",
+            "s = D.scenes.new('Elsewhere')\n\
+             a = D.collections.new('Held_A')\n\
+             C.scene.collection.children.link(a)\n\
+             s.collection.children.link(a)\n\
+             p = D.collections.new('Elsewhere_Parent')\n\
+             s.collection.children.link(p)\n\
+             b = D.collections.new('Held_B')\n\
+             C.scene.collection.children.link(b)\n\
+             p.children.link(b)",
+            Some("Elsewhere"),
+        ),
+        (
+            "links_in_rigid_body_collections_kept",
+            "bpy.ops.rigidbody.world_add()\n\
+             a = D.collections.new('Held_A')\n\
+             b = D.collections.new('Held_B')\n\
+             C.scene.collection.children.link(a)\n\
+             C.scene.collection.children.link(b)\n\
+             C.scene.rigidbody_world.collection = a\n\
+             C.scene.rigidbody_world.constraints = b",
+            None,
+        ),
+    ] {
+        import_reset(&mut mcp);
+        exec(&mut mcp, setup);
+        let out = mcp.call(
+            "file",
+            json!({"action": "import", "path": path("held.svg"), "collection": "Held_Dest"}),
+        );
+        let after = import_state(&mut mcp);
+        let sub = json!(["Held_Sub"]);
+        checks.add(
+            name,
+            !out.error
+                && users(&after, "Held_Obj") == json!(["Held_A", "Held_B", "Held_Dest"])
+                && ["Held_A", "Held_B", "Held_Dest"]
+                    .iter()
+                    .all(|c| coll(&after, c)[0] == sub)
+                && users(&after, "Held_SubObj") == sub
+                && in_scene(&after, "Held_SubObj")
+                && after["root"] == json!([["Held_A", "Held_B", "Held_Dest"], []])
+                && other
+                    .is_none_or(|s| after["scenes"][s][0] == json!(["Held_Obj", "Held_SubObj"])),
+            format!("{} {after}", out.text),
+        );
+    }
+
+    // An importer that activates another place of the same collection.
+    import_reset(&mut mcp);
+    exec(
+        &mut mcp,
+        "twice = D.collections.new('Twice')\n\
+         for n in ('Place_A', 'Place_B'):\n    \
+             p = D.collections.new(n)\n    \
+             C.scene.collection.children.link(p)\n    \
+             p.children.link(twice)\n\
+         C.view_layer.active_layer_collection = \
+         C.view_layer.layer_collection.children['Place_A'].children['Twice']",
+    );
+    let before = import_state(&mut mcp);
+    let out = mcp.call(
+        "file",
+        json!({"action": "import", "path": path("switch.svg"), "collection": "Switch_Dest"}),
+    );
+    let after = import_state(&mut mcp);
+    checks.add(
+        "active_place_restored_after_the_importer_changed_it",
+        !out.error
+            && before["active_path"] == json!(["Place_A", "Twice"])
+            && after["active_path"] == before["active_path"]
+            && users(&after, "Switch_Obj") == json!(["Switch_Dest"]),
+        format!("{} {after}", out.text),
+    );
+
+    // Failures after the importer added data, by raising, by cancelling and
+    // while placing it. `runs` proves that the importer got that far.
+    type Failure<'a> = (&'a str, &'a str, &'a str, &'a str, Value, &'a [&'a str]);
+    let failures: [Failure; 6] = [
+        (
+            "partial_raise_new_destination_rolled_back",
+            "partial_raise.svg",
+            "Partial_Dest",
+            "pass",
+            json!(["Partial_Loose", "Partial_Obj"]),
+            &["stand-in importer failed halfway"],
+        ),
+        (
+            "partial_raise_existing_destination_rolled_back",
+            "partial_raise.svg",
+            "Partial_Keep",
+            "k = D.collections.new('Partial_Keep')\n\
+             C.scene.collection.children.link(k)\n\
+             k.objects.link(D.objects.new('Partial_Old', None))",
+            json!(["Partial_Loose", "Partial_Obj"]),
+            &["stand-in importer failed halfway"],
+        ),
+        (
+            "partial_cancel_new_destination_rolled_back",
+            "partial_cancel.svg",
+            "Partial_Dest",
+            "pass",
+            json!(["Partial_Obj"]),
+            &["did not finish (returned {'CANCELLED'})"],
+        ),
+        // Fail_A is placed first; Fail_Z holds the destination, so linking it
+        // there would make a loop, which Blender refuses.
+        (
+            "failed_placement_rolled_back",
+            "place_fail.svg",
+            "Fail_Dest",
+            "C.scene.collection.children.link(D.collections.new('Fail_Dest'))",
+            json!(["Fail_Obj"]),
+            &[
+                "moving it into collection 'Fail_Dest' failed: RuntimeError: Error: Collection 'Fail_Z'",
+            ],
+        ),
+        // The importer takes the active collection away, so it cannot be
+        // made active again.
+        (
+            "active_collection_removed_by_the_importer_rolled_back",
+            "drop_active.svg",
+            "Drop_Dest",
+            "p = D.collections.new('Drop_Parent')\n\
+             C.scene.collection.children.link(p)\n\
+             p.children.link(D.collections.new('Drop_Active'))\n\
+             C.view_layer.active_layer_collection = \
+             C.view_layer.layer_collection.children['Drop_Parent'].children['Drop_Active']",
+            json!(["Drop_Obj"]),
+            &[
+                "but restoring the active collection failed: RuntimeError: it is no longer in the view layer",
+            ],
+        ),
+        (
+            "active_collection_removed_by_a_failing_importer_rolled_back",
+            "drop_active_raise.svg",
+            "Drop_Dest",
+            "p = D.collections.new('Drop_Parent')\n\
+             C.scene.collection.children.link(p)\n\
+             p.children.link(D.collections.new('Drop_Active'))\n\
+             C.view_layer.active_layer_collection = \
+             C.view_layer.layer_collection.children['Drop_Parent'].children['Drop_Active']",
+            json!(["Drop_Obj"]),
+            &[
+                "stand-in importer failed halfway",
+                "; restoring the active collection also failed: RuntimeError: it is no longer in the view layer",
+            ],
+        ),
+    ];
+    for (name, file, dest, setup, adds, why) in failures {
+        import_reset(&mut mcp);
+        exec(&mut mcp, setup);
+        exec(&mut mcp, "import sys\nsys.standin_runs.clear()");
+        let before = import_state(&mut mcp);
+        let out = mcp.call(
+            "file",
+            json!({"action": "import", "path": path(file), "collection": dest}),
+        );
+        let after = import_state(&mut mcp);
+        let runs = exec(
+            &mut mcp,
+            "import json, sys\nprint('RUNS', json.dumps(sys.standin_runs))",
+        );
+        let runs: Value = runs
+            .lines()
+            .find_map(|l| l.split_once("RUNS "))
+            .and_then(|(_, j)| serde_json::from_str(j).ok())
+            .unwrap_or(Value::Null);
+        let at = |c: &str| {
+            runs[0][2]
+                .as_array()
+                .and_then(|all| all.iter().position(|n| n == c))
+        };
+        checks.add(
+            name,
+            out.error
+                && why.iter().all(|w| out.text.contains(w))
+                && out.text.contains("The scene was rolled back.")
+                && runs.as_array().is_some_and(|r| r.len() == 1)
+                && runs[0][0] == json!(file)
+                && runs[0][1] == adds
+                && (file != "place_fail.svg"
+                    || (at("Fail_A").is_some() && at("Fail_A") < at("Fail_Z")))
+                && after == before
+                && !after.is_null(),
+            format!("{} | {runs} | {after}", out.text),
+        );
+    }
+
+    mcp.ok("session", json!({"action": "close"}));
+    checks.finish("IMPORT_STAND_IN_CHECKS");
 }
 
 #[test]
@@ -1802,6 +3812,1039 @@ fn object_shared_policy_curves_custom_props_and_gn_sockets() {
     );
     drop(read_only);
 
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+/// Runs look and returns its reply and its first picture.
+fn look_picture(mcp: &mut Mcp, args: Value) -> (Value, image::RgbImage) {
+    use base64::Engine;
+
+    let reply = mcp.request(
+        "tools/call",
+        json!({"name": "look", "arguments": args, "_meta": {}}),
+    );
+    let result = reply["result"].clone();
+    assert!(
+        !result["isError"].as_bool().unwrap_or(false),
+        "look failed: {result}"
+    );
+    let content = result["content"].as_array().cloned().unwrap_or_default();
+    let image = content
+        .iter()
+        .find(|c| c["type"] == "image")
+        .expect("look returns a picture");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(image["data"].as_str().unwrap())
+        .unwrap();
+    (result, image::load_from_memory(&bytes).unwrap().to_rgb8())
+}
+
+fn reply_text(result: &Value) -> String {
+    result["content"]
+        .as_array()
+        .map(|c| {
+            c.iter()
+                .filter_map(|c| c["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// The middle pixel, wide enough to compare multiples of a channel.
+fn centre_pixel(img: &image::RgbImage) -> [u32; 3] {
+    img.get_pixel(img.width() / 2, img.height() / 2)
+        .0
+        .map(u32::from)
+}
+
+/// Pixels where one channel clearly dominates: [red, green, blue].
+fn dominant_pixels(img: &image::RgbImage) -> [usize; 3] {
+    let mut n = [0; 3];
+    for p in img.pixels() {
+        let c = p.0.map(u32::from);
+        for i in 0..3 {
+            let (a, b) = (c[(i + 1) % 3], c[(i + 2) % 3]);
+            if c[i] > 90 && c[i] > 2 * a && c[i] > 2 * b {
+                n[i] += 1;
+            }
+        }
+    }
+    n
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn look_pose_and_camera_isolate_hide_unrelated_objects() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    // A red subject at the origin, a blue box in front of it and a green box
+    // beside it, seen from 10 m along +Y by the scene camera and by a pose.
+    mcp.ok(
+        "exec",
+        json!({"code": ([
+            "def mat(name, rgba):",
+            "    m = D.materials.new(name)",
+            "    m.use_nodes = True",
+            "    m.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = rgba",
+            "    return m",
+            "D.objects['Cube'].material_slots[0].material = mat('IsoRed', (0.8, 0.02, 0.02, 1))",
+            "boxes = (('IsoFront', (0, -3, 0), (0.02, 0.02, 0.8, 1)),",
+            "         ('IsoSide', (2.5, 0, 0), (0.02, 0.8, 0.02, 1)))",
+            "for name, loc, rgba in boxes:",
+            "    me = D.meshes.new(name)",
+            "    v = [(x, y, z) for x in (-0.5, 0.5) for y in (-0.5, 0.5) for z in (-0.5, 0.5)]",
+            "    f = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]",
+            "    me.from_pydata(v, [], f)",
+            "    me.materials.append(mat(name + 'Mat', rgba))",
+            "    o = D.objects.new(name, me)",
+            "    o.location = loc",
+            "    C.scene.collection.objects.link(o)",
+            "cam = D.objects['Camera']",
+            "cam.location = (0, -10, 0)",
+            "cam.rotation_euler = (1.5707963, 0, 0)",
+            "cam.data.lens = 50",
+        ].join("\n"))}),
+    );
+    // Yellow boxes in view that were hidden before look: isolation must
+    // leave their flags exactly as they were.
+    mcp.ok(
+        "exec",
+        json!({"code": ([
+            "for i, (name, render, viewport) in enumerate((('PreHidRender', True, False),",
+            "        ('PreHidBoth', True, True), ('PreHidViewport', False, True))):",
+            "    o = D.objects['IsoSide'].copy()",
+            "    o.name = name",
+            "    o.location = (-2.5, 0, 1.2 * (i - 1))",
+            "    m = D.materials.new(name + 'Mat')",
+            "    m.use_nodes = True",
+            "    m.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = (0.8, 0.8, 0.02, 1)",
+            "    o.data = o.data.copy()",
+            "    o.data.materials[0] = m",
+            "    C.scene.collection.objects.link(o)",
+            "    o.hide_render = render",
+            "    o.hide_viewport = viewport",
+        ].join("\n"))}),
+    );
+    let flags = json!({"read_only": true, "code": ([
+        "names = ('Cube', 'IsoFront', 'IsoSide', 'PreHidRender', 'PreHidBoth', 'PreHidViewport')",
+        "[(n, D.objects[n].hide_render, D.objects[n].hide_viewport) for n in names]",
+    ].join("\n"))});
+    let before = mcp.ok("exec", flags.clone()).text;
+    for expected in [
+        "('IsoFront', False, False)",
+        "('PreHidRender', True, False)",
+        "('PreHidBoth', True, True)",
+        "('PreHidViewport', False, True)",
+    ] {
+        assert!(before.contains(expected), "{before}");
+    }
+
+    let pose = json!({"eye": [0, -10, 0], "target": [0, 0, 0], "lens": 50});
+    for view in ["camera", "pose"] {
+        let mut args = json!({"view": view, "shading": "solid", "size": 160});
+        if view == "pose" {
+            args["pose"] = pose.clone();
+        }
+        // engine: without isolate the front box hides the subject's centre
+        // and the side box is in the picture.
+        let (_, plain) = look_picture(&mut mcp, args.clone());
+        let [_, green, blue] = dominant_pixels(&plain);
+        let [r, g, b] = centre_pixel(&plain);
+        assert!(
+            b > 90 && b > 2 * r && b > 2 * g,
+            "{view}: the blue box covers the centre without isolate, got {:?}",
+            [r, g, b]
+        );
+        assert!(
+            green > 50 && blue > 50,
+            "{view}: control {green} green, {blue} blue"
+        );
+
+        args["isolate"] = json!(true);
+        args["targets"] = json!(["Cube"]);
+        let (reply, alone) = look_picture(&mut mcp, args.clone());
+        let [red, green, blue] = dominant_pixels(&alone);
+        let [r, g, b] = centre_pixel(&alone);
+        assert!(
+            r > 90 && r > 2 * g && r > 2 * b,
+            "{view}: isolate shows the red subject at the centre, got {:?}: {}",
+            [r, g, b],
+            reply_text(&reply)
+        );
+        assert!(
+            green == 0 && blue == 0 && red > 200,
+            "{view}: isolate leaves only the subject: {red} red, {green} green, {blue} blue pixels"
+        );
+        assert_eq!(
+            mcp.ok("exec", flags.clone()).text,
+            before,
+            "{view}: look restores every object's visibility"
+        );
+
+        // A failure after the objects were hidden still shows them again.
+        args["overlay"] = json!("no_such_overlay_photo.png");
+        let failed = mcp.call("look", args);
+        assert!(
+            failed.error && failed.text.contains("overlay file not found"),
+            "{view}: {}",
+            failed.text
+        );
+        assert_eq!(
+            mcp.ok("exec", flags.clone()).text,
+            before,
+            "{view}: a failed look restores visibility"
+        );
+    }
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn look_material_names_the_active_image_it_shows_instead_of_base_color() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    // The startup cube's Base Color is set on the node only (unlinked).
+    mcp.ok(
+        "exec",
+        json!({"code": "D.objects['Cube'].material_slots[0].material.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = (0.8, 0.02, 0.02, 1)"}),
+    );
+    let material = json!({"view": "camera", "shading": "material", "size": 128});
+    let centre = centre_pixel;
+    let previews = |reply: &Value| reply["structuredContent"]["material_preview"].clone();
+
+    // Control: no image node, so the unlinked Base Color shows (#36).
+    let (reply, img) = look_picture(&mut mcp, material.clone());
+    let [r, g, b] = centre(&img);
+    assert!(
+        r > 60 && r > 3 * g && r > 3 * b,
+        "the unlinked red Base Color shows, got {:?}",
+        [r, g, b]
+    );
+    assert!(previews(&reply).is_null(), "{reply}");
+    assert!(!reply_text(&reply).contains("Image Texture"), "{reply}");
+
+    // A real bake leaves its image node active in the material.
+    mcp.ok(
+        "bake",
+        json!({"object": "Cube", "kind": "normal", "size": 32, "samples": 1, "image": "BakedNormal", "preview_size": 0}),
+    );
+    let (reply, baked) = look_picture(&mut mcp, material.clone());
+    let text = reply_text(&reply);
+    let [r, g, b] = centre(&baked);
+    // engine: Workbench draws the baked normal map (blue-violet), not the
+    // red Base Color the shader uses.
+    assert!(
+        b > r + 15 && b > g + 15 && r < 120,
+        "the bake image shows, not the red Base Color, got {:?}",
+        [r, g, b]
+    );
+    assert!(
+        text.contains("active Image Texture")
+            && text.contains("Material shows image 'BakedNormal' (Base Color: unlinked colour)"),
+        "look names the image it shows instead of the Base Color: {text}"
+    );
+    assert_eq!(
+        previews(&reply),
+        json!([{"material": "Material", "shows": "image", "image": "BakedNormal", "base_color": "colour"}]),
+        "{reply}"
+    );
+
+    // Control: the Base Color is wired to the image the preview shows.
+    let wire = |node: &str| {
+        format!(
+            "t = D.materials['Material'].node_tree\nt.links.new(t.nodes['{node}'].outputs['Color'], t.nodes['Principled BSDF'].inputs['Base Color'])"
+        )
+    };
+    mcp.ok("exec", json!({"code": wire("Bake BakedNormal")}));
+    let (reply, wired) = look_picture(&mut mcp, material.clone());
+    // engine: the same picture as before wiring: the bake image was drawn.
+    assert_eq!(
+        (wired.width(), wired.height()),
+        (baked.width(), baked.height())
+    );
+    let diff = wired
+        .pixels()
+        .zip(baked.pixels())
+        .map(|(x, y)| {
+            (0..3)
+                .map(|i| u64::from(x.0[i].abs_diff(y.0[i])))
+                .sum::<u64>()
+        })
+        .sum::<u64>() as f64
+        / (3 * wired.width() * wired.height()) as f64;
+    assert!(
+        diff < 2.0,
+        "wiring the bake image changes nothing drawn: mean difference {diff}"
+    );
+    assert!(previews(&reply).is_null(), "{reply}");
+    assert!(!reply_text(&reply).contains("Image Texture"), "{reply}");
+
+    // Base Color wired to another image: the preview still shows the bake.
+    mcp.ok(
+        "exec",
+        json!({"code": ([
+            "img = D.images.new('GreenAlbedo', 8, 8)",
+            "img.pixels = [0.02, 0.8, 0.02, 1.0] * 64",
+            "n = D.materials['Material'].node_tree.nodes.new('ShaderNodeTexImage')",
+            "n.name = 'Albedo'",
+            "n.image = img",
+        ].join("\n"))}),
+    );
+    mcp.ok("exec", json!({"code": wire("Albedo")}));
+    let (reply, img) = look_picture(&mut mcp, material.clone());
+    let [r, g, b] = centre(&img);
+    assert!(
+        b > g + 15 && b > r + 15,
+        "the bake image, not the green Base Color image, got {:?}",
+        [r, g, b]
+    );
+    assert!(
+        reply_text(&reply)
+            .contains("Material shows image 'BakedNormal' (Base Color: image 'GreenAlbedo')"),
+        "{reply}"
+    );
+
+    // A procedural texture node made active: no image is drawn, so the
+    // preview falls back to the viewport colour (default grey here).
+    mcp.ok(
+        "exec",
+        json!({"code": "t = D.materials['Material'].node_tree\nn = t.nodes.new('ShaderNodeTexNoise')\nt.nodes.active = n"}),
+    );
+    let (reply, img) = look_picture(&mut mcp, material.clone());
+    let [r, g, b] = centre(&img);
+    assert!(
+        r.abs_diff(g) < 25 && g.abs_diff(b) < 25 && r > 60,
+        "the grey viewport colour shows, got {:?}",
+        [r, g, b]
+    );
+    let text = reply_text(&reply);
+    assert!(
+        text.contains("Shown in their viewport colour (their Base Color image is not the active Image Texture node): Material"),
+        "{text}"
+    );
+    assert_eq!(
+        previews(&reply),
+        json!([{"material": "Material", "shows": "viewport_colour", "base_color": "image", "base_image": "GreenAlbedo"}]),
+        "{reply}"
+    );
+
+    // Two nodes marked for display and neither active: which one Blender
+    // draws depends on internal node order, so look does not guess.
+    mcp.ok(
+        "exec",
+        json!({"code": "t = D.materials['Material'].node_tree\nt.nodes.active = t.nodes['Principled BSDF']\nt.nodes['Albedo'].show_texture = True\nt.nodes['Bake BakedNormal'].show_texture = True\nt.nodes['Noise Texture'].show_texture = False"}),
+    );
+    let (reply, _) = look_picture(&mut mcp, material.clone());
+    assert!(
+        reply_text(&reply).contains("could not tell which image, if any, it shows: Material"),
+        "{reply}"
+    );
+    assert_eq!(
+        previews(&reply),
+        json!([{"material": "Material", "shows": "unknown", "base_color": "image", "base_image": "GreenAlbedo", "reason": "node_order"}]),
+        "{reply}"
+    );
+
+    // Two marked, one of them active: that one draws.
+    mcp.ok(
+        "exec",
+        json!({"code": "t = D.materials['Material'].node_tree\nt.nodes.active = t.nodes['Bake BakedNormal']\nt.nodes['Albedo'].show_texture = True"}),
+    );
+    let (reply, img) = look_picture(&mut mcp, material.clone());
+    let [r, g, b] = centre(&img);
+    assert!(
+        b > g + 15 && b > r + 15,
+        "the active bake image, got {:?}",
+        [r, g, b]
+    );
+    assert!(
+        reply_text(&reply)
+            .contains("Material shows image 'BakedNormal' (Base Color: image 'GreenAlbedo')"),
+        "{reply}"
+    );
+
+    // Isolated views leave out the materials of the objects they hide.
+    mcp.ok(
+        "exec",
+        json!({"code": ([
+            "t = D.materials['Material'].node_tree",
+            "t.nodes.active = t.nodes['Albedo']",
+            "m = D.materials.new('HiddenMix')",
+            "m.use_nodes = True",
+            "r = m.node_tree.nodes.new('ShaderNodeRGB')",
+            "m.node_tree.links.new(r.outputs[0], m.node_tree.nodes['Principled BSDF'].inputs['Base Color'])",
+            "me = D.meshes.new('Hidden')",
+            "me.from_pydata([(3, 0, 0), (4, 0, 0), (3, 1, 0)], [], [(0, 1, 2)])",
+            "me.materials.append(m)",
+            "C.scene.collection.objects.link(D.objects.new('Hidden', me))",
+        ].join("\n"))}),
+    );
+    let plain = mcp.ok(
+        "look",
+        json!({"view": "camera", "shading": "material", "size": 64}),
+    );
+    assert!(plain.text.contains("HiddenMix"), "control: {}", plain.text);
+    for args in [
+        json!({"view": "camera"}),
+        json!({"view": "pose", "pose": {"eye": [7, -7, 5], "target": [0, 0, 0]}}),
+        json!({"view": "angles", "angles": ["front"]}),
+    ] {
+        let mut args = args;
+        args["shading"] = json!("material");
+        args["size"] = json!(64);
+        args["isolate"] = json!(true);
+        args["targets"] = json!(["Cube"]);
+        let o = mcp.ok("look", args.clone());
+        assert!(!o.text.contains("HiddenMix"), "{args}: {}", o.text);
+    }
+
+    // Which node is drawn follows Blender's own pick (node_get_active):
+    // each case below is checked against the picture.
+    let step = |mcp: &mut Mcp, code: &[&str], colour: usize, shown: Option<&str>| {
+        mcp.ok("exec", json!({"code": code.join("\n")}));
+        let (reply, img) = look_picture(mcp, material.clone());
+        let c = centre(&img);
+        let (a, b) = (c[(colour + 1) % 3], c[(colour + 2) % 3]);
+        assert!(
+            c[colour] > a + 15 && c[colour] > b + 15,
+            "{code:?}: channel {colour} dominates, got {c:?}"
+        );
+        let text = reply_text(&reply);
+        match shown {
+            Some(image) => assert!(
+                text.contains(&format!(
+                    "Material shows image '{image}' (Base Color: image 'GreenAlbedo')"
+                )),
+                "{code:?}: {text}"
+            ),
+            None => assert!(
+                !text.contains("Image Texture") && !text.contains("could not tell"),
+                "{code:?}: {text}"
+            ),
+        }
+    };
+    // No node marked: the first texture node draws; a Texture Coordinate
+    // node is not one.
+    step(
+        &mut mcp,
+        &[
+            "t = D.materials['Material'].node_tree",
+            "t.nodes.remove(t.nodes['Bake BakedNormal'])",
+            "t.nodes.remove(t.nodes['Noise Texture'])",
+            "t.nodes.new('ShaderNodeTexCoord')",
+            "for n in t.nodes: n.show_texture = False",
+            "t.nodes.active = t.nodes['Principled BSDF']",
+        ],
+        1,
+        None,
+    );
+    // An active group node: its own active image wins over a marked node
+    // outside it.
+    step(
+        &mut mcp,
+        &[
+            "g = D.node_groups.new('ImageGroup', 'ShaderNodeTree')",
+            "g.interface.new_socket('Color', in_out='OUTPUT', socket_type='NodeSocketColor')",
+            "img = D.images.new('GroupBlue', 8, 8)",
+            "img.pixels = [0.02, 0.02, 0.8, 1.0] * 64",
+            "i = g.nodes.new('ShaderNodeTexImage')",
+            "i.image = img",
+            "o = g.nodes.new('NodeGroupOutput')",
+            "g.links.new(i.outputs[0], o.inputs[0])",
+            "g.nodes.active = i",
+            "t = D.materials['Material'].node_tree",
+            "gn = t.nodes.new('ShaderNodeGroup')",
+            "gn.name = 'Group'",
+            "gn.node_tree = g",
+            "t.nodes.active = t.nodes['Albedo']",
+            "t.nodes.active = gn",
+        ],
+        2,
+        Some("GroupBlue"),
+    );
+    // A marked image inside an inactive group wins over an unmarked one.
+    step(
+        &mut mcp,
+        &[
+            "t = D.materials['Material'].node_tree",
+            "t.nodes.active = t.nodes['Principled BSDF']",
+            "t.nodes['Albedo'].show_texture = False",
+        ],
+        2,
+        Some("GroupBlue"),
+    );
+    // A marked image outside the group wins over it.
+    step(
+        &mut mcp,
+        &["D.materials['Material'].node_tree.nodes['Albedo'].show_texture = True"],
+        1,
+        None,
+    );
+    // An unmarked image inside the group loses to an unmarked one outside.
+    step(
+        &mut mcp,
+        &[
+            "D.materials['Material'].node_tree.nodes['Albedo'].show_texture = False",
+            "D.node_groups['ImageGroup'].nodes['Image Texture'].show_texture = False",
+        ],
+        1,
+        None,
+    );
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn look_material_preview_names_an_empty_base_color_image() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    let material = json!({"view": "camera", "shading": "material", "size": 96});
+    let centre = centre_pixel;
+    let previews = |reply: &Value| reply["structuredContent"]["material_preview"].clone();
+    // Base Color wired to an Image Texture node that is active but has no
+    // image: the viewport colour shows, and look says why.
+    mcp.ok(
+        "exec",
+        json!({"code": ([
+            "t = D.materials['Material'].node_tree",
+            "n = t.nodes.new('ShaderNodeTexImage')",
+            "n.name = 'Empty'",
+            "t.links.new(n.outputs['Color'], t.nodes['Principled BSDF'].inputs['Base Color'])",
+            "t.nodes.active = n",
+            "assert n.show_texture and n.image is None",
+        ].join("\n"))}),
+    );
+    let (reply, img) = look_picture(&mut mcp, material.clone());
+    let [r, g, b] = centre(&img);
+    assert!(
+        r.abs_diff(g) < 25 && g.abs_diff(b) < 25 && r > 60,
+        "engine: the grey viewport colour shows, got {:?}",
+        [r, g, b]
+    );
+    let text = reply_text(&reply);
+    assert!(
+        text.contains(
+            "Shown in their viewport colour (their Base Color Image Texture node has no image): Material."
+        ) && !text.contains("is not the active"),
+        "{text}"
+    );
+    assert_eq!(
+        previews(&reply),
+        json!([{"material": "Material", "shows": "viewport_colour", "base_color": "empty_image"}]),
+        "{reply}"
+    );
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn look_material_preview_reads_shared_groups_once_and_says_when_it_cannot_tell() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    mcp.ok(
+        "exec",
+        json!({"code": "D.materials['Material'].node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = (0.8, 0.02, 0.02, 1)"}),
+    );
+    let material = json!({"view": "camera", "shading": "material", "size": 96});
+    let centre = centre_pixel;
+    let previews = |reply: &Value| reply["structuredContent"]["material_preview"].clone();
+    let blue = |c: [u32; 3]| c[2] > 60 && c[2] > c[0] + 40 && c[2] > c[1] + 40;
+    let red = |c: [u32; 3]| c[0] > 60 && c[0] > 3 * c[1] && c[0] > 3 * c[2];
+
+    // An image node marked for display at the bottom of nested groups,
+    // `fan` group nodes per level all using the level below.
+    let nest = |depth: usize, fan: usize| {
+        json!({"code": ([
+            "for g in list(D.node_groups): D.node_groups.remove(g)",
+            "img = D.images.get('DeepBlue') or D.images.new('DeepBlue', 8, 8)",
+            "img.pixels = [0.02, 0.02, 0.8, 1.0] * 64",
+            "g = D.node_groups.new('Level0', 'ShaderNodeTree')",
+            "i = g.nodes.new('ShaderNodeTexImage')",
+            "i.image = img",
+            "g.nodes.active = i",
+            "for k in range(1, DEPTH + 1):",
+            "    h = D.node_groups.new('Level%d' % k, 'ShaderNodeTree')",
+            "    for _ in range(FAN):",
+            "        h.nodes.new('ShaderNodeGroup').node_tree = g",
+            "    assert h.nodes.active is None",
+            "    g = h",
+            "t = D.materials['Material'].node_tree",
+            "old = t.nodes.get('Deep')",
+            "if old: t.nodes.remove(old)",
+            "n = t.nodes.new('ShaderNodeGroup')",
+            "n.name = 'Deep'",
+            "n.node_tree = g",
+            "t.nodes.active = t.nodes['Principled BSDF']",
+            "len(D.node_groups)",
+        ]
+        .join("\n")
+        .replace("DEPTH", &depth.to_string())
+        .replace("FAN", &fan.to_string()))})
+    };
+    let deep_blue = "Material shows image 'DeepBlue' (Base Color: unlinked colour)";
+
+    // 40 levels: deeper than any fixed cut-off of a few dozen, and Blender
+    // still draws the image.
+    mcp.ok("exec", nest(40, 1));
+    let (reply, img) = look_picture(&mut mcp, material.clone());
+    assert!(
+        blue(centre(&img)),
+        "engine: the deep image shows, got {:?}",
+        centre(&img)
+    );
+    assert!(reply_text(&reply).contains(deep_blue), "{reply}");
+
+    // Two group nodes per level over 20 levels: 2^20 paths through 21
+    // distinct groups. Each group is read once, so the answer stays exact
+    // within the limit of 1024 group reads (a walk of every path would
+    // exceed it). Deeper fan-outs are not built: Blender's own node tree
+    // updates take twice as long per level.
+    let made = mcp.ok("exec", nest(20, 2)).text;
+    assert!(made.contains("21"), "{made}");
+    let (reply, img) = look_picture(&mut mcp, material.clone());
+    assert!(
+        blue(centre(&img)),
+        "engine: the deep image shows, got {:?}",
+        centre(&img)
+    );
+    assert!(reply_text(&reply).contains(deep_blue), "{reply}");
+    assert_eq!(
+        previews(&reply),
+        json!([{"material": "Material", "shows": "image", "image": "DeepBlue", "base_color": "colour"}]),
+        "{reply}"
+    );
+
+    let too_complex = "Too complex to tell which image node, if any, material shading draws (node groups \
+                       nested over 100 deep, or over 64 possible outcomes): Material.";
+    let unknown = json!([{"material": "Material", "shows": "unknown", "base_color": "colour", "reason": "too_complex"}]);
+    // Past the nesting limit look says it cannot tell instead of guessing,
+    // although Blender draws the image.
+    mcp.ok("exec", nest(110, 1));
+    let (reply, img) = look_picture(&mut mcp, material.clone());
+    assert!(
+        blue(centre(&img)),
+        "engine: the deep image shows, got {:?}",
+        centre(&img)
+    );
+    assert!(reply_text(&reply).contains(too_complex), "{reply}");
+    assert!(!reply_text(&reply).contains("DeepBlue"), "{reply}");
+    assert_eq!(previews(&reply), unknown, "{reply}");
+
+    // Past the request's limit on distinct groups: unknown, said as such,
+    // here where Blender finds no image and draws the Base Color.
+    mcp.ok(
+        "exec",
+        json!({"code": ([
+            "for g in list(D.node_groups): D.node_groups.remove(g)",
+            "t = D.materials['Material'].node_tree",
+            "for k in range(1100):",
+            "    t.nodes.new('ShaderNodeGroup').node_tree = D.node_groups.new('Wide%d' % k, 'ShaderNodeTree')",
+            "t.nodes.active = t.nodes['Principled BSDF']",
+        ].join("\n"))}),
+    );
+    let (reply, img) = look_picture(&mut mcp, material.clone());
+    assert!(
+        red(centre(&img)),
+        "engine: the red Base Color shows, got {:?}",
+        centre(&img)
+    );
+    assert!(
+        reply_text(&reply).contains(
+            "Not checked which image node, if any, material shading draws: this look already read its \
+             limit of 1024 node groups: Material."
+        ),
+        "{reply}"
+    );
+    assert_eq!(
+        previews(&reply),
+        json!([{"material": "Material", "shows": "unknown", "base_color": "colour", "reason": "group_budget"}]),
+        "{reply}"
+    );
+
+    // More candidate images than the outcome limit: unknown as well.
+    mcp.ok(
+        "exec",
+        json!({"code": ([
+            "t = D.materials['Material'].node_tree",
+            "for n in [n for n in t.nodes if n.type == 'GROUP']: t.nodes.remove(n)",
+            "for k in range(70):",
+            "    i = t.nodes.new('ShaderNodeTexImage')",
+            "    i.image = D.images.new('Many%d' % k, 1, 1)",
+            "t.nodes.active = t.nodes['Principled BSDF']",
+        ].join("\n"))}),
+    );
+    let (reply, _) = look_picture(&mut mcp, material.clone());
+    assert!(reply_text(&reply).contains(too_complex), "{reply}");
+    assert_eq!(previews(&reply), unknown, "{reply}");
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn look_material_preview_limits_of_one_material_do_not_spill_onto_the_next() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    let material = json!({"view": "camera", "shading": "material", "size": 96});
+    let centre = centre_pixel;
+    let previews = |reply: &Value| reply["structuredContent"]["material_preview"].clone();
+    let blue = |c: [u32; 3]| c[2] > 60 && c[2] > c[0] + 40 && c[2] > c[1] + 40;
+    // A group 'Shared' holding a group whose active image is blue. 'Deep'
+    // reaches Shared through 99 more levels (the image sits 101 deep), the
+    // cube's 'Material' reaches it directly (2 deep). Deep is read first.
+    let order = mcp
+        .ok(
+            "exec",
+            json!({"code": ([
+                "D.materials['Material'].node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = (0.8, 0.02, 0.02, 1)",
+                "img = D.images.new('LeafBlue', 8, 8)",
+                "img.pixels = [0.02, 0.02, 0.8, 1.0] * 64",
+                "leaf = D.node_groups.new('Leaf', 'ShaderNodeTree')",
+                "i = leaf.nodes.new('ShaderNodeTexImage')",
+                "i.image = img",
+                "leaf.nodes.active = i",
+                "g = D.node_groups.new('Shared', 'ShaderNodeTree')",
+                "g.nodes.new('ShaderNodeGroup').node_tree = leaf",
+                "shared = g",
+                "for k in range(1, 100):",
+                "    h = D.node_groups.new('D%d' % k, 'ShaderNodeTree')",
+                "    h.nodes.new('ShaderNodeGroup').node_tree = g",
+                "    g = h",
+                "deep = D.materials.new('Deep')",
+                "deep.use_nodes = True",
+                "n = deep.node_tree.nodes.new('ShaderNodeGroup')",
+                "n.name = 'Chain'",
+                "n.node_tree = g",
+                "deep.node_tree.nodes.active = deep.node_tree.nodes['Principled BSDF']",
+                "me = D.meshes.new('DeepMesh')",
+                "me.from_pydata([(30, 0, 0), (31, 0, 0), (30, 1, 0)], [], [(0, 1, 2)])",
+                "me.materials.append(deep)",
+                "C.scene.collection.objects.link(D.objects.new('DeepObj', me))",
+                "cube = D.objects['Cube']",
+                "for c in list(cube.users_collection): c.objects.unlink(cube)",
+                "C.scene.collection.objects.link(cube)",
+                "t = D.materials['Material'].node_tree",
+                "s = t.nodes.new('ShaderNodeGroup')",
+                "s.name = 'Shared'",
+                "s.node_tree = shared",
+                "t.nodes.active = t.nodes['Principled BSDF']",
+                "[o.name for o in C.scene.objects if o.type == 'MESH']",
+            ].join("\n"))}),
+        )
+        .text;
+    assert!(
+        order.contains("['DeepObj', 'Cube']"),
+        "Deep is read first: {order}"
+    );
+    let (reply, img) = look_picture(&mut mcp, material.clone());
+    assert!(
+        blue(centre(&img)),
+        "engine: the cube shows the blue image, got {:?}",
+        centre(&img)
+    );
+    assert!(
+        reply_text(&reply)
+            .contains("Material shows image 'LeafBlue' (Base Color: unlinked colour)"),
+        "{reply}"
+    );
+    assert_eq!(
+        previews(&reply),
+        json!([
+            {"material": "Deep", "shows": "unknown", "base_color": "colour", "reason": "too_complex"},
+            {"material": "Material", "shows": "image", "image": "LeafBlue", "base_color": "colour"},
+        ]),
+        "{reply}"
+    );
+
+    // The same answer when the shallow material is read first.
+    let order = mcp
+        .ok(
+            "exec",
+            json!({"code": ([
+                "o = D.objects['DeepObj']",
+                "C.scene.collection.objects.unlink(o)",
+                "C.scene.collection.objects.link(o)",
+                "[o.name for o in C.scene.objects if o.type == 'MESH']",
+            ].join("\n"))}),
+        )
+        .text;
+    assert!(order.contains("['Cube', 'DeepObj']"), "{order}");
+    let (reply, _) = look_picture(&mut mcp, material.clone());
+    assert_eq!(
+        previews(&reply),
+        json!([
+            {"material": "Material", "shows": "image", "image": "LeafBlue", "base_color": "colour"},
+            {"material": "Deep", "shows": "unknown", "base_color": "colour", "reason": "too_complex"},
+        ]),
+        "{reply}"
+    );
+    mcp.ok(
+        "exec",
+        json!({"code": ([
+            "o = D.objects['Cube']",
+            "C.scene.collection.objects.unlink(o)",
+            "C.scene.collection.objects.link(o)",
+        ].join("\n"))}),
+    );
+
+    // Deep now uses up the group budget; the cube's direct active image is
+    // still named.
+    mcp.ok(
+        "exec",
+        json!({"code": ([
+            "t = D.materials['Deep'].node_tree",
+            "t.nodes.remove(t.nodes['Chain'])",
+            "for k in range(1100):",
+            "    t.nodes.new('ShaderNodeGroup').node_tree = D.node_groups.new('Wide%d' % k, 'ShaderNodeTree')",
+            "t.nodes.active = t.nodes['Principled BSDF']",
+            "img = D.images.new('Direct', 8, 8)",
+            "img.pixels = [0.02, 0.02, 0.8, 1.0] * 64",
+            "t = D.materials['Material'].node_tree",
+            "t.nodes.remove(t.nodes['Shared'])",
+            "i = t.nodes.new('ShaderNodeTexImage')",
+            "i.image = img",
+            "t.nodes.active = i",
+        ].join("\n"))}),
+    );
+    let (reply, img) = look_picture(&mut mcp, material.clone());
+    assert!(
+        blue(centre(&img)),
+        "engine: the cube shows the blue image, got {:?}",
+        centre(&img)
+    );
+    assert!(
+        reply_text(&reply).contains("Material shows image 'Direct' (Base Color: unlinked colour)"),
+        "{reply}"
+    );
+    assert_eq!(
+        previews(&reply),
+        json!([
+            {"material": "Deep", "shows": "unknown", "base_color": "colour", "reason": "group_budget"},
+            {"material": "Material", "shows": "image", "image": "Direct", "base_color": "colour"},
+        ]),
+        "{reply}"
+    );
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn look_material_preview_follows_uv_maps_and_display_type() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    // Two cubes side by side share a material: red Base Color, active blue
+    // image. The right one is hidden at first.
+    mcp.ok(
+        "exec",
+        json!({"code": ([
+            "img = D.images.new('PlainBlue', 8, 8)",
+            "img.pixels = [0.02, 0.02, 0.8, 1.0] * 64",
+            "t = D.materials['Material'].node_tree",
+            "t.nodes['Principled BSDF'].inputs['Base Color'].default_value = (0.8, 0.02, 0.02, 1)",
+            "n = t.nodes.new('ShaderNodeTexImage')",
+            "n.name = 'Blue'",
+            "n.image = img",
+            "t.nodes.active = n",
+            "left = D.objects['Cube']",
+            "right = left.copy()",
+            "right.name = 'Right'",
+            "right.data = left.data.copy()",
+            "right.hide_render = True",
+            "C.scene.collection.objects.link(right)",
+            "left.location = (-1.5, 0, 0)",
+            "right.location = (1.5, 0, 0)",
+            "cam = D.objects['Camera']",
+            "cam.location = (0, -12, 0)",
+            "cam.rotation_euler = (1.5707963, 0, 0)",
+        ].join("\n"))}),
+    );
+    // The colours a quarter of the way in from each side.
+    let mut shot = |code: &str| {
+        mcp.ok("exec", json!({"code": code}));
+        let (reply, img) = look_picture(
+            &mut mcp,
+            json!({"view": "pose", "pose": {"eye": [0, -8, 0], "target": [0, 0, 0], "lens": 50},
+                   "shading": "material", "size": 160}),
+        );
+        let at = |x: u32| {
+            let [r, g, b] = img
+                .get_pixel(img.width() * x / 100, img.height() / 2)
+                .0
+                .map(u32::from);
+            if b > r + 40 && b > g + 40 {
+                "blue"
+            } else if r > g + 40 && r > b + 40 {
+                "red"
+            } else if r > 90 && r.abs_diff(g) < 25 && g.abs_diff(b) < 25 {
+                "grey"
+            } else {
+                panic!("{code}: unexpected colour {:?} at {x}%", [r, g, b])
+            }
+        };
+        let left = at(30);
+        let right = if code.contains("# both") {
+            at(70)
+        } else {
+            left
+        };
+        (
+            [left, right],
+            reply["structuredContent"]["material_preview"].clone(),
+            reply_text(&reply),
+        )
+    };
+    let shows_image = json!([{"material": "Material", "shows": "image", "image": "PlainBlue", "base_color": "colour"}]);
+    let no_image = json!([{"material": "Material", "shows": "viewport_colour", "base_color": "image", "base_image": "PlainBlue", "reason": "object_state"}]);
+    let unsure = json!([{"material": "Material", "shows": "unknown", "image": "PlainBlue", "base_color": "image", "base_image": "PlainBlue", "reason": "object_state"}]);
+    let fallback = "Shown in their viewport colour (their objects have no UV map, or a display \
+                    type below Textured): Material.";
+    let unconfirmed = "Could not confirm that all objects with these materials show the active \
+                       image: one without a UV map or with a display type below Textured shows \
+                       the viewport colour: Material.";
+
+    // Control: a UV map and the Textured display type.
+    let (seen, data, text) = shot("");
+    assert_eq!((seen, &data), (["blue"; 2], &shows_image), "{text}");
+    // Without a UV map the Base Color shows, and nothing needs saying.
+    let (seen, data, text) = shot("uv = D.objects['Cube'].data.uv_layers\nuv.remove(uv[0])");
+    assert_eq!((seen, &data), (["red"; 2], &Value::Null), "{text}");
+    assert!(!text.contains("PlainBlue"), "{text}");
+    // The image is now the Base Color too, but still cannot be drawn.
+    let (seen, data, text) = shot(
+        "t = D.materials['Material'].node_tree\nt.links.new(t.nodes['Blue'].outputs['Color'], t.nodes['Principled BSDF'].inputs['Base Color'])",
+    );
+    assert_eq!((seen, &data), (["grey"; 2], &no_image), "{text}");
+    assert!(text.contains(fallback), "{text}");
+    // One object with a UV map and one without.
+    let (seen, data, text) = shot("D.objects['Right'].hide_render = False # both");
+    assert_eq!((seen, &data), (["grey", "blue"], &unsure), "{text}");
+    assert!(text.contains(unconfirmed), "{text}");
+    // Control: both with a UV map, and with a modifier that keeps it.
+    let (seen, data, text) = shot(
+        "D.objects['Right'].modifiers.new('Sub', 'SUBSURF')\nD.objects['Cube'].data = D.objects['Right'].data # both",
+    );
+    assert_eq!((seen, &data), (["blue"; 2], &Value::Null), "{text}");
+    // A display type below Textured draws no image.
+    let (seen, data, text) =
+        shot("for n in ('Cube', 'Right'): D.objects[n].display_type = 'SOLID' # both");
+    assert_eq!((seen, &data), (["grey"; 2], &no_image), "{text}");
+    assert!(text.contains(fallback), "{text}");
+    // A modifier that drops the UV map in renders only: not guessed.
+    let (seen, data, text) = shot(
+        "D.objects['Right'].hide_render = True\no = D.objects['Cube']\no.display_type = 'TEXTURED'\nm = o.modifiers.new('Remesh', 'REMESH')\nm.voxel_size = 0.2\nm.show_viewport = False",
+    );
+    assert_eq!((seen, &data), (["grey"; 2], &unsure), "{text}");
+    assert!(text.contains(unconfirmed), "{text}");
+    // Not guessed either: a mesh in Edit Mode, and a curve. Both draw the
+    // image here.
+    for code in [
+        "import bpy\no = D.objects['Cube']\no.modifiers.clear()\nC.view_layer.objects.active = o\nbpy.ops.object.mode_set(mode='EDIT')",
+        "import bpy\nbpy.ops.object.mode_set(mode='OBJECT')\nD.objects['Cube'].hide_render = True\nc = D.curves.new('Tube', 'CURVE')\nc.dimensions = '3D'\nc.bevel_depth = 0.8\ns = c.splines.new('POLY')\ns.points.add(1)\ns.points[0].co = (-3, 0, 0, 1)\ns.points[1].co = (0, 0, 0, 1)\nc.materials.append(D.materials['Material'])\nC.scene.collection.objects.link(D.objects.new('Tube', c))",
+    ] {
+        let (seen, data, text) = shot(code);
+        assert_eq!((seen, &data), (["blue"; 2], &unsure), "{code}: {text}");
+    }
+
+    // Two images, neither marked: which one Blender picks is not known, but
+    // both are blue. Control: an object that draws the pick.
+    let ambiguous = json!([{"material": "Material", "shows": "unknown", "base_color": "image", "base_image": "PlainBlue", "reason": "node_order"}]);
+    let untold = "look could not tell which image, if any, it shows: Material.";
+    let (seen, data, text) = shot(
+        "D.objects['Tube'].hide_render = True\nD.objects['Cube'].hide_render = False\nt = D.materials['Material'].node_tree\nn = t.nodes.new('ShaderNodeTexImage')\nn.name = 'Other'\nn.image = D.images['PlainBlue'].copy()\nn.image.name = 'OtherBlue'\nfor n in t.nodes: n.show_texture = False\nt.nodes.active = t.nodes['Principled BSDF']",
+    );
+    assert_eq!((seen, &data), (["blue"; 2], &ambiguous), "{text}");
+    // Neither can be drawn on these objects, so the picture is certain.
+    for code in [
+        "D.objects['Cube'].display_type = 'SOLID'",
+        "o = D.objects['Cube']\no.display_type = 'TEXTURED'\no.data = o.data.copy()\no.data.uv_layers.remove(o.data.uv_layers[0])",
+    ] {
+        let (seen, data, text) = shot(code);
+        assert_eq!((seen, &data), (["grey"; 2], &no_image), "{code}: {text}");
+        assert!(
+            text.contains(fallback) && !text.contains("could not tell"),
+            "{text}"
+        );
+    }
+    // One object that draws the pick and one that cannot.
+    let (seen, data, text) =
+        shot("o = D.objects['Right']\no.hide_render = False\no.display_type = 'TEXTURED' # both");
+    assert_eq!((seen, &data), (["grey", "blue"], &ambiguous), "{text}");
+    assert!(text.contains(untold), "{text}");
+    // One of the two nodes has no image: blue or grey, and look says neither.
+    let (_, data, text) = shot(
+        "D.objects['Right'].hide_render = True\nD.objects['Cube'].data = D.objects['Right'].data\nD.materials['Material'].node_tree.nodes['Other'].image = None",
+    );
+    assert_eq!(&data, &ambiguous, "{text}");
+    assert!(text.contains(untold), "{text}");
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn look_material_preview_reports_alpha_and_indirect_base_color_as_linked() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    mcp.ok(
+        "exec",
+        json!({"code": ([
+            "img = D.images.new('RedOpaque', 8, 8)",
+            "img.pixels = [0.8, 0.02, 0.02, 1.0] * 64",
+            "t = D.materials['Material'].node_tree",
+            "n = t.nodes.new('ShaderNodeTexImage')",
+            "n.name = 'Red'",
+            "n.image = img",
+            "t.nodes.new('NodeReroute').name = 'Via'",
+            "t.links.new(n.outputs['Color'], t.nodes['Via'].inputs[0])",
+            "t.nodes.active = n",
+        ].join("\n"))}),
+    );
+    let mut wire = |from: &str| {
+        mcp.ok(
+            "exec",
+            json!({"code": format!("t = D.materials['Material'].node_tree\nt.links.new(t.nodes{from}, t.nodes['Principled BSDF'].inputs['Base Color'])")}),
+        );
+        let (reply, img) = look_picture(
+            &mut mcp,
+            json!({"view": "camera", "shading": "material", "size": 96}),
+        );
+        let [r, g, b] = centre_pixel(&img);
+        assert!(
+            r > 60 && r > 3 * g && r > 3 * b,
+            "engine: {from}: the red image shows, got {:?}",
+            [r, g, b]
+        );
+        (
+            reply["structuredContent"]["material_preview"].clone(),
+            reply_text(&reply),
+        )
+    };
+    // Control: the Color output is what the picture shows.
+    let (data, text) = wire("['Red'].outputs['Color']");
+    assert!(data.is_null() && !text.contains("RedOpaque"), "{text}");
+    // Its Alpha output (white here) is not.
+    let (data, text) = wire("['Red'].outputs['Alpha']");
+    assert_eq!(
+        data,
+        json!([{"material": "Material", "shows": "image", "image": "RedOpaque", "base_color": "image_alpha", "base_image": "RedOpaque"}]),
+        "{text}"
+    );
+    assert!(
+        text.contains("Material shows image 'RedOpaque' (Base Color: Alpha of image 'RedOpaque')"),
+        "{text}"
+    );
+    // The same image through a reroute: named, without calling it a mismatch.
+    let (data, text) = wire("['Via'].outputs[0]");
+    assert_eq!(
+        data,
+        json!([{"material": "Material", "shows": "image", "image": "RedOpaque", "base_color": "nodes"}]),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "Material shows image 'RedOpaque' (Base Color: linked from another node, not compared)"
+        ) && !text.contains("not its Base Color"),
+        "{text}"
+    );
     mcp.ok("session", json!({"action": "close"}));
 }
 
@@ -2832,6 +5875,68 @@ fn mesh_edit_subelement_ops_and_verified_export() {
 
 #[test]
 #[ignore = "needs Blender installed"]
+fn verified_export_counts_text_curves_surfaces_and_metaballs() {
+    let mut mcp = Mcp::start_with(&["--factory-startup"]);
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    // Exporters turn these into meshes, so the check has to count them too.
+    mcp.ok(
+        "exec",
+        json!({"code": "for o in list(D.objects):\n    D.objects.remove(o)\n\
+def add(op, name, x, **kw):\n    op(location=(x, 0, 0), **kw)\n    C.object.name = name\n    return C.object\n\
+add(bpy.ops.mesh.primitive_cube_add, 'V_Cube', 0)\n\
+add(bpy.ops.object.text_add, 'V_Text', 3)\n\
+add(bpy.ops.curve.primitive_bezier_circle_add, 'V_Pipe', 6).data.bevel_depth = 0.1\n\
+add(bpy.ops.curve.primitive_bezier_curve_add, 'V_Wire', 9)\n\
+add(bpy.ops.surface.primitive_nurbs_surface_sphere_add, 'V_Surf', 12)\n\
+add(bpy.ops.object.metaball_add, 'V_Meta', 15)\n\
+add(bpy.ops.object.metaball_add, 'V_Meta.001', 18)"}),
+    );
+    let dir = std::env::temp_dir();
+    let id = std::process::id();
+    // (format, objects to export, mesh objects the file holds)
+    let cases = [
+        // glTF skips the wire (no faces) and the metaballs.
+        ("glb", json!([]), 4),
+        // FBX writes every one, the wire and the second metaball (whose family's
+        // mesh is on V_Meta) as empty meshes.
+        ("fbx", json!([]), 7),
+        // OBJ skips the second metaball, which has no vertices of its own.
+        // The bevelled pipe is left out: Blender 5.3 writes it to OBJ twice.
+        (
+            "obj",
+            json!([
+                "V_Cube",
+                "V_Text",
+                "V_Wire",
+                "V_Surf",
+                "V_Meta",
+                "V_Meta.001"
+            ]),
+            5,
+        ),
+    ];
+    for (ext, objects, meshes) in cases {
+        let path = dir.join(format!("bmcp_e2e_converted_{id}.{ext}"));
+        let out = mcp.ok(
+            "file",
+            json!({"action": "export", "path": path.to_string_lossy(), "objects": objects,
+                   "verify_reimport": true}),
+        );
+        let verify = &out.data["verify"];
+        assert_eq!(verify["parity"], true, "{ext}: {}", out.text);
+        assert_eq!(verify["expected"]["objects"], meshes, "{ext}: {}", out.text);
+        assert!(
+            verify["expected"]["triangles"].as_u64().unwrap() > 1500,
+            "{ext}: {}",
+            out.text
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
 fn view_layers_saved_viewpoints_and_atomic_cold_validate() {
     let mut mcp = Mcp::start();
     mcp.ok("session", json!({"action": "launch", "headless": true}));
@@ -3356,6 +6461,158 @@ fn tcp_remote_bridge_and_deterministic_scatter() {
 
 #[test]
 #[ignore = "needs Blender installed"]
+fn set_geometry_keeps_uvs_assigns_the_material_and_refuses_shape_keys() {
+    let mut mcp = Mcp::start_with(&["--factory-startup"]);
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    mcp.ok(
+        "exec",
+        json!({"code": "for n in ('G_Old', 'G_New'):\n    D.materials.new(n)\n\
+bpy.ops.mesh.primitive_cube_add()\nC.object.name = 'G_Mesh'\nC.object.data.materials.append(D.materials['G_Old'])\n\
+bpy.ops.mesh.primitive_cube_add()\nC.object.name = 'G_Keys'\nC.object.shape_key_add(name='Basis')"}),
+    );
+    // The second face repeats the first: validation removes it, and the
+    // other faces keep their UVs.
+    let quad = json!([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]]);
+    let set = |object: &str| {
+        json!({"op": "set_geometry", "objects": [object], "verts": quad,
+               "faces": [[0, 1, 2], [1, 2, 0], [0, 2, 3]], "material": "G_New",
+               "uvs": [[0, 0], [1, 0], [1, 1], [1, 0], [1, 1], [0, 0], [0, 0], [1, 1], [0, 1]]})
+    };
+    let out = mcp.ok("mesh_edit", set("G_Mesh"));
+    assert!(out.text.contains("2 faces"), "{}", out.text);
+    let state = mcp.ok(
+        "exec",
+        json!({"code": "m = D.objects['G_Mesh'].data\n\
+print('STATE', {m.materials[p.material_index].name for p in m.polygons}, [[int(x) for x in u.vector] for u in m.uv_layers.active.uv])",
+               "read_only": true}),
+    );
+    assert!(
+        state
+            .text
+            .contains("STATE {'G_New'} [[0, 0], [1, 0], [1, 1], [0, 0], [1, 1], [0, 1]]"),
+        "{}",
+        state.text
+    );
+    let keys = mcp.call("mesh_edit", set("G_Keys"));
+    assert!(
+        keys.error && keys.text.contains("has shape keys"),
+        "{}",
+        keys.text
+    );
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+/// A collection kept in the view layer below an excluded one is exported.
+#[test]
+#[ignore = "needs Blender installed"]
+fn export_counts_a_kept_collection_below_an_excluded_one() {
+    let mut mcp = Mcp::start_with(&["--factory-startup"]);
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    mcp.ok(
+        "exec",
+        json!({"code": "for o in list(D.objects):\n    D.objects.remove(o)\n\
+p, k = D.collections.new('K_Parent'), D.collections.new('K_Child')\n\
+C.scene.collection.children.link(p)\np.children.link(k)\n\
+for c, n in ((p, 'K_Out'), (k, 'K_In')):\n    bpy.ops.mesh.primitive_cube_add()\n    o = C.object\n    o.name = n\n    \
+for u in list(o.users_collection):\n        u.objects.unlink(o)\n    c.objects.link(o)\n\
+lc = C.view_layer.layer_collection.children['K_Parent']\nlc.exclude = True\nlc.children['K_Child'].exclude = False"}),
+    );
+    let path = std::env::temp_dir().join(format!("bmcp_e2e_kept_{}.obj", std::process::id()));
+    let out = mcp.ok(
+        "file",
+        json!({"action": "export", "path": path.to_string_lossy(), "verify_reimport": true}),
+    );
+    assert_eq!(out.data["objects"], 1, "{}", out.text);
+    assert_eq!(out.data["left_out"][0]["name"], "K_Out", "{}", out.text);
+    assert_eq!(out.data["verify"]["parity"], true, "{}", out.text);
+    std::fs::remove_file(&path).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn export_reports_the_objects_a_format_leaves_out() {
+    let mut mcp = Mcp::start_with(&["--factory-startup"]);
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    mcp.ok(
+        "exec",
+        json!({"code": "for o in list(D.objects):\n    D.objects.remove(o)\n\
+bpy.ops.mesh.primitive_cube_add()\nC.object.name = 'L_Cube'\n\
+bpy.ops.mesh.primitive_uv_sphere_add(location=(3, 0, 0))\nC.object.name = 'L_Hidden'\n\
+bpy.ops.mesh.primitive_cube_add(location=(6, 0, 0))\nC.object.name = 'L_NoRender'\nC.object.hide_render = True\n\
+bpy.ops.mesh.primitive_cube_add(location=(9, 0, 0))\nC.object.name = 'L_Excluded'\n\
+o = C.object\nc = D.collections.new('L_Off')\nC.scene.collection.children.link(c)\n\
+for u in list(o.users_collection):\n    u.objects.unlink(o)\n\
+c.objects.link(o)\nC.view_layer.layer_collection.children['L_Off'].exclude = True"}),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "visibility", "objects": ["L_Hidden"], "options": {"viewport": false}}),
+    );
+    let dir = std::env::temp_dir();
+    let id = std::process::id();
+    // (format, objects written, objects left out)
+    let cases = [
+        ("glb", 4, json!([])),
+        (
+            "fbx",
+            3,
+            json!([["L_Excluded", "in an excluded collection"]]),
+        ),
+        (
+            "obj",
+            2,
+            json!([
+                ["L_Hidden", "hidden in the viewport"],
+                ["L_Excluded", "in an excluded collection"]
+            ]),
+        ),
+        (
+            "stl",
+            2,
+            json!([
+                ["L_NoRender", "hidden from renders"],
+                ["L_Excluded", "in an excluded collection"]
+            ]),
+        ),
+    ];
+    for (ext, written, left_out) in cases {
+        let path = dir.join(format!("bmcp_e2e_left_out_{id}.{ext}"));
+        let out = mcp.ok(
+            "file",
+            json!({"action": "export", "path": path.to_string_lossy(), "verify_reimport": true}),
+        );
+        assert_eq!(out.data["objects"], written, "{ext}: {}", out.text);
+        let reported: Vec<Value> = out.data["left_out"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| json!([o["name"], o["reason"]]))
+            .collect();
+        assert_eq!(json!(reported), left_out, "{ext}: {}", out.text);
+        assert_eq!(out.data["verify"]["parity"], true, "{ext}: {}", out.text);
+        if written < 4 {
+            assert!(out.text.contains("leaves out"), "{ext}: {}", out.text);
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+    // Only skipped objects asked for: nothing would be written.
+    let path = dir.join(format!("bmcp_e2e_left_out_{id}.obj"));
+    let none = mcp.call(
+        "file",
+        json!({"action": "export", "path": path.to_string_lossy(), "objects": ["L_Hidden"]}),
+    );
+    assert!(
+        none.error && none.text.contains("nothing to export") && none.text.contains("L_Hidden"),
+        "{}",
+        none.text
+    );
+    assert!(!path.exists());
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
 fn qa_regressions_read_only_exec_slots_parent_animation_and_shared_meshes() {
     let mut mcp = Mcp::start();
     let launched = mcp.ok("session", json!({"action": "launch", "headless": true}));
@@ -3767,6 +7024,570 @@ fn render_settings_and_configure_read_validate_apply_and_roll_back() {
         refused.error && refused.text.contains("settings"),
         "{}",
         refused.text
+    );
+}
+
+/// The uv audit reports every UV overlap with area, however small the
+/// total UV area: between islands and inside one, including exact,
+/// mirrored and folded copies. Touching islands are clean. Stacked copies
+/// get an advisory note that stacking can be deliberate, never an
+/// exemption.
+#[test]
+#[ignore = "needs Blender installed"]
+fn uv_audit_reports_every_overlap_including_stacked_copies() {
+    let mut mcp = Mcp::start();
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    // Quad i spans (u0, v0)-(u1, v1) in UV; it shares the previous quad's
+    // edge (one island) when i is in `joined`. `at` places its corners in
+    // 3D, which decides how Blender splits it into triangles.
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+def obj(name, squares, joined=(), uvs=None, at=None):
+    pts, faces, corner_uvs, right = [], [], [], None
+    for i, (u0, v0, u1, v1) in enumerate(squares):
+        if i in joined:
+            a, d = right
+        else:
+            pts += [(2 * i, 0, 0), (2 * i, 1, 0)]
+            a, d = len(pts) - 2, len(pts) - 1
+        pts += [(2 * i + 1, 0, 0), (2 * i + 1, 1, 0)]
+        b, c = len(pts) - 2, len(pts) - 1
+        faces.append((a, b, c, d))
+        corner_uvs += [(u0, v0), (u1, v0), (u1, v1), (u0, v1)]
+        right = (b, c)
+    if at:
+        for face, corners in at.items():
+            for v, p in zip(faces[face], corners):
+                pts[v] = p
+    me = D.meshes.new(name)
+    me.from_pydata(pts, [], faces)
+    me.update()
+    layer = me.uv_layers.new(name='UVMap')
+    for i, uv in enumerate(uvs or corner_uvs):
+        layer.data[i].uv = uv
+    C.scene.collection.objects.link(D.objects.new(name, me))
+    return layer
+
+# Two small squares sharing a 0.1 x 0.2 strip: 8% of the UV square in all.
+obj('E2E_UvPartial', [(0.1, 0.1, 0.3, 0.3), (0.2, 0.1, 0.4, 0.3)])
+# Edge to edge, corner to corner, and one edge 1e-7 inside its neighbour.
+obj('E2E_UvTouch', [(0.1, 0.1, 0.3, 0.3), (0.3, 0.1, 0.5, 0.3),
+                    (0.5, 0.3, 0.7, 0.5), (0.7 - 1e-7, 0.3, 0.9, 0.5)])
+# A square and 64 copies of a strip narrower than the edge tolerance.
+obj('E2E_UvThin', [(0, 0, 1, 1)] + [(0, 0, 2**-19, 1)] * 64)
+# The strip first, inside the square.
+obj('E2E_UvThinInside', [(0.5, 0.125, 0.5 + 2**-19, 0.875), (0, 0, 1, 1)])
+# Strips as thin as float noise: only the total area can show them.
+obj('E2E_UvHairline', [(0, 0, 1, 1)] + [(0, 0, 2**-22, 1)] * 512)
+# Controls: one square filling the UV square, and one tiled 2 x 2.
+obj('E2E_UvFull', [(0, 0, 1, 1)])
+obj('E2E_UvTiled', [(0, 0, 2, 2)])
+# Two copies of four texels of a 4K map, alone and beside a face without
+# numbers, and a fold beside one.
+tiny = (0, 0, 2**-11, 2**-11)
+obj('E2E_UvTiny', [tiny, tiny])
+for name, squares, joined in [('E2E_UvTinyDirty', [tiny, tiny, tiny], ()),
+                              ('E2E_UvFoldDirty', [(0, 0, 0.25, 0.25), (0.25, 0, 0, 0.25), tiny], (1,))]:
+    layer = obj(name, squares, joined=joined)
+    for c in range(8, 12):
+        layer.data[c].uv = (float('nan'), 0)
+# Three copies of one square, the second mirrored onto the first.
+obj('E2E_UvStacked', [(0.1, 0.1, 0.3, 0.3), (0.3, 0.1, 0.1, 0.3), (0.1, 0.1, 0.3, 0.3)])
+# Two copies of a large square: 162% of the UV square in all.
+obj('E2E_UvStackedBig', [(0.05, 0.05, 0.95, 0.95), (0.05, 0.05, 0.95, 0.95)])
+# Eight copies of one square: 28 overlapping pairs, more than a list shows.
+obj('E2E_UvCopies', [(0.1, 0.1, 0.3, 0.3)] * 8)
+# Mirrored halves joined along the middle edge, folded onto each other.
+obj('E2E_UvFolded', [(0.1, 0.1, 0.3, 0.3), (0.3, 0.1, 0.1, 0.3)], joined=(1,))
+# An island folded twice over u 0-0.125, and an island over u 0-0.25.
+obj('E2E_UvFoldVsRect', [(0, 0, 0.125, 0.5), (0.125, 0, 0, 0.5), (0, 0, 0.25, 0.5)], joined=(1,))
+# Three quads flat, three piled on the third: four layers.
+obj('E2E_UvPile', [(0, 0, 0.1, 0.1), (0.1, 0, 0.2, 0.1), (0.2, 0, 0.3, 0.1),
+                   (0.3, 0, 0.2, 0.1), (0.2, 0, 0.3, 0.1), (0.3, 0, 0.2, 0.1)],
+    joined=(1, 2, 3, 4, 5))
+# Three copies, each 0.0004 to the right of the one before.
+obj('E2E_UvNear', [(0.1, 0.1, 0.6, 0.6), (0.1004, 0.1, 0.6004, 0.6), (0.1008, 0.1, 0.6008, 0.6)])
+# A square and a bow-tie quad on its right edge (one island), and a copy
+# of the square. Either diagonal of the bow tie overlaps 1/64.
+obj('E2E_UvBowTie', [(0, 0, 0.25, 0.25), (0, 0, 0, 0), (0, 0, 0.25, 0.25)], joined=(1,),
+    uvs=[(0, 0), (0.25, 0), (0.25, 0.25), (0, 0.25),
+         (0.25, 0), (0.5, 0.25), (0.5, 0), (0.25, 0.25),
+         (0, 0), (0.25, 0), (0.25, 0.25), (0, 0.25)])
+# Two separate faces with the same concave UV outline (reflex at corner 2).
+# In 3D the first is the same dart (split on its valid 0-2 diagonal); the
+# second has its reflex corner at 1, so Blender splits it on 1-3, which in
+# UV fills the notch and doubles part of the face.
+dart = [(0, 0), (0.5, 0), (0.125, 0.125), (0, 0.5)]
+obj('E2E_UvConcave', [(0, 0, 0, 0), (0, 0, 0, 0)], uvs=dart + dart,
+    at={0: [(x, y, 0) for x, y in dart],
+        1: [(x + 2, y, 0) for x, y in dart[3:] + dart[:3]]})
+# A copy of the first quad of an island whose second quad has no numbers.
+dirty = obj('E2E_UvDirty', [(0.1, 0.1, 0.3, 0.3), (0.3, 0.1, 0.5, 0.3), (0.1, 0.1, 0.3, 0.3)], joined=(1,))
+for c in (5, 6):
+    dirty.data[c].uv = (float('nan'), 0.1)
+# Thousands of triangles on one spot: more overlapping pairs than the check
+# holds.
+me = D.meshes.new('E2E_UvHeap')
+n = 5000
+me.from_pydata([(i, j, 0) for i in range(n) for j in range(3)], [],
+               [(3 * i, 3 * i + 1, 3 * i + 2) for i in range(n)])
+layer = me.uv_layers.new(name='UVMap')
+for i in range(n):
+    for j, uv in enumerate([(0.1, 0.1), (0.3, 0.1), (0.2, 0.3)]):
+        layer.data[3 * i + j].uv = uv
+C.scene.collection.objects.link(D.objects.new('E2E_UvHeap', me))
+me = D.objects['E2E_UvConcave'].data
+me.calc_loop_triangles()
+[tuple(t.loops) for t in me.loop_triangles]
+"#}),
+    );
+    let audit = |mcp: &mut Mcp, name: &str| {
+        let out = mcp.ok("uv", json!({"objects": [name], "method": "audit"}));
+        let entry = out.data["objects"][0].clone();
+        assert_eq!(entry["object"], name, "{}", out.text);
+        (out.text, entry)
+    };
+    let issues = |entry: &Value| -> Vec<String> {
+        entry["issues"]
+            .as_array()
+            .unwrap_or_else(|| panic!("issues in {entry}"))
+            .iter()
+            .map(|i| i.as_str().unwrap().to_string())
+            .collect()
+    };
+    let close = |v: &Value, want: f64| v.as_f64().is_some_and(|x| (x - want).abs() < 1e-6);
+    // Island pairs and pairwise areas (to 1e-6) of a list, in order.
+    let listed = |v: &Value, key: &str| -> Vec<(Value, f64)> {
+        v.as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|p| {
+                        let area = p["pairwise_area"].as_f64().unwrap_or(f64::NAN);
+                        (p[key].clone(), (area * 1e6).round() / 1e6)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    // Every case is checked before failing, so one run shows them all.
+    let mut failed: Vec<String> = Vec::new();
+    let mut expect = |ok: bool, what: &str, text: &str| {
+        if !ok {
+            failed.push(format!("{what}\n{text}"));
+        }
+    };
+    let advisory = "stacked, mirrored or folded copies can be deliberate";
+
+    // A real overlap, though the UVs cover only 8% of the square.
+    let (text, e) = audit(&mut mcp, "E2E_UvPartial");
+    let o = &e["uv_overlap"];
+    expect(close(&e["coverage"], 0.08), "Partial: coverage", &text);
+    expect(o["complete"] == true, "Partial: complete", &text);
+    expect(o["valid_triangles"] == 4, "Partial: triangles", &text);
+    expect(o["overlapping_pairs"] == 1, "Partial: 1 pair", &text);
+    expect(
+        o["self_overlapping_islands"] == 0,
+        "Partial: no self",
+        &text,
+    );
+    expect(
+        close(&o["pairwise_overlap_area"], 0.02),
+        "Partial: area",
+        &text,
+    );
+    let pairs = listed(&o["pairs"], "islands");
+    expect(
+        pairs.len() == 1 && pairs[0].0 == json!([0, 1]) && (pairs[0].1 - 0.02).abs() < 1e-6,
+        "Partial: pair list",
+        &text,
+    );
+    expect(
+        o["pairs_listed"] == 1 && o["pairs_truncated"] == false && o["list_limit"] == 20,
+        "Partial: list not truncated",
+        &text,
+    );
+    expect(
+        !text.contains("list truncated"),
+        "Partial: no truncation note",
+        &text,
+    );
+    expect(
+        issues(&e)
+            == vec![
+                "UV overlaps: 1 island pair(s); their pairwise overlap areas sum to 2% of the UV square"
+                    .to_string(),
+            ],
+        "Partial: issue text",
+        &text,
+    );
+
+    // Touching edges and corners are clean.
+    let (text, e) = audit(&mut mcp, "E2E_UvTouch");
+    let o = &e["uv_overlap"];
+    expect(e["islands"] == 4, "Touch: islands", &text);
+    expect(o["complete"] == true, "Touch: complete", &text);
+    expect(o["overlapping_pairs"] == 0, "Touch: no pair", &text);
+    expect(o["self_overlapping_islands"] == 0, "Touch: no self", &text);
+    expect(o["pairwise_overlap_area"] == 0.0, "Touch: zero area", &text);
+    expect(
+        o["pairs"] == json!([]) && o["self_overlaps"] == json!([]),
+        "Touch: empty lists",
+        &text,
+    );
+    expect(issues(&e).is_empty(), "Touch: no issues", &text);
+    expect(
+        !text.contains("overlap") && !text.contains(advisory),
+        "Touch: clean text",
+        &text,
+    );
+
+    // Real stacks of faces thinner than the edge tolerance.
+    let hint = "UV area above 1: tiling or overlaps".to_string();
+    let strip = 2f64.powi(-19);
+    let near = |v: &Value, want: f64| v.as_f64().is_some_and(|x| (x - want).abs() < want * 0.01);
+    let (text, e) = audit(&mut mcp, "E2E_UvThin");
+    let o = &e["uv_overlap"];
+    expect(o["complete"] == true, "Thin: complete", &text);
+    expect(o["overlapping_pairs"] == 2080, "Thin: every pair", &text);
+    expect(
+        near(&o["pairwise_overlap_area"], 2080.0 * strip),
+        "Thin: area",
+        &text,
+    );
+    expect(
+        !issues(&e).contains(&hint),
+        "Thin: explained, no area hint",
+        &text,
+    );
+    let (text, e) = audit(&mut mcp, "E2E_UvThinInside");
+    let o = &e["uv_overlap"];
+    expect(o["overlapping_pairs"] == 1, "ThinInside: pair", &text);
+    expect(
+        near(&o["pairs"][0]["pairwise_area"], 0.75 * strip),
+        "ThinInside: area",
+        &text,
+    );
+
+    // Area above 1 inside the square that no found overlap explains keeps
+    // the area hint; a full square and a tiled one do not get it.
+    let (text, e) = audit(&mut mcp, "E2E_UvHairline");
+    let o = &e["uv_overlap"];
+    expect(o["complete"] == true, "Hairline: complete", &text);
+    expect(
+        o["overlapping_pairs"] == 0,
+        "Hairline: too thin to measure",
+        &text,
+    );
+    expect(
+        issues(&e) == vec![hint.clone()],
+        "Hairline: area hint",
+        &text,
+    );
+    let (text, e) = audit(&mut mcp, "E2E_UvFull");
+    expect(issues(&e).is_empty(), "Full: clean", &text);
+    let (text, e) = audit(&mut mcp, "E2E_UvTiled");
+    expect(
+        issues(&e) == vec!["1 of 1 islands outside 0-1".to_string()],
+        "Tiled: outside only",
+        &text,
+    );
+
+    // Tiny areas stay above zero in the data. An incomplete scan bounds the
+    // counts from below and calls the area approximate.
+    let texels = 2f64.powi(-22);
+    for (name, complete, issue) in [
+        (
+            "E2E_UvTiny",
+            true,
+            "UV overlaps: 1 island pair(s); their pairwise overlap areas sum to <0.001% of the UV square",
+        ),
+        (
+            "E2E_UvTinyDirty",
+            false,
+            "UV overlaps: at least 1 island pair(s); their pairwise overlap areas found so far sum to approximately <0.001% of the UV square",
+        ),
+    ] {
+        let (text, e) = audit(&mut mcp, name);
+        let o = &e["uv_overlap"];
+        expect(
+            o["complete"] == complete,
+            &format!("{name}: complete"),
+            &text,
+        );
+        expect(o["overlapping_pairs"] == 1, &format!("{name}: pair"), &text);
+        expect(
+            near(&o["pairs"][0]["pairwise_area"], texels),
+            &format!("{name}: pair area"),
+            &text,
+        );
+        expect(
+            near(&o["pairwise_overlap_area"], texels),
+            &format!("{name}: total area"),
+            &text,
+        );
+        expect(
+            issues(&e).contains(&issue.to_string()),
+            &format!("{name}: issue"),
+            &text,
+        );
+    }
+    let (text, e) = audit(&mut mcp, "E2E_UvFoldDirty");
+    expect(
+        issues(&e).contains(
+            &"at least 1 UV island(s) overlap themselves; pairwise overlap areas found so far sum to approximately 6.25% of the UV square"
+                .to_string(),
+        ),
+        "FoldDirty: issue",
+        &text,
+    );
+
+    // Exact and mirrored copies are overlaps: three pairs of 4%, pairwise
+    // 12% though they share one 4% square. The advisory says stacking can
+    // be meant; it does not exempt them.
+    let (text, e) = audit(&mut mcp, "E2E_UvStacked");
+    let o = &e["uv_overlap"];
+    expect(o["complete"] == true, "Stacked: complete", &text);
+    expect(o["overlapping_pairs"] == 3, "Stacked: 3 pairs", &text);
+    expect(
+        close(&o["pairwise_overlap_area"], 0.12),
+        "Stacked: pairwise 12%",
+        &text,
+    );
+    expect(e["flipped_faces"] == 1, "Stacked: mirrored face", &text);
+    expect(
+        issues(&e).contains(
+            &"UV overlaps: 3 island pair(s); their pairwise overlap areas sum to 12% of the UV square"
+                .to_string(),
+        ),
+        "Stacked: issue",
+        &text,
+    );
+    expect(text.contains(advisory), "Stacked: advisory", &text);
+    expect(
+        e["notes"].as_array().is_some_and(|n| {
+            n.iter()
+                .any(|s| s.as_str().is_some_and(|s| s.contains(advisory)))
+        }),
+        "Stacked: advisory in notes",
+        &text,
+    );
+
+    // More overlaps than a list holds, fully compared: the counts and
+    // totals cover all 28, the list shows 20 and says it is cut.
+    let (text, e) = audit(&mut mcp, "E2E_UvCopies");
+    let o = &e["uv_overlap"];
+    expect(o["complete"] == true, "Copies: complete", &text);
+    expect(
+        o["overlapping_pairs"] == 28,
+        "Copies: 28 pairs counted",
+        &text,
+    );
+    expect(
+        close(&o["pairwise_overlap_area"], 28.0 * 0.04),
+        "Copies: total of all 28",
+        &text,
+    );
+    expect(
+        o["pairs"].as_array().map(Vec::len) == Some(20),
+        "Copies: 20 listed",
+        &text,
+    );
+    expect(
+        o["pairs_listed"] == 20 && o["pairs_truncated"] == true,
+        "Copies: truncated flag",
+        &text,
+    );
+    expect(
+        o["self_overlaps_truncated"] == false,
+        "Copies: self list whole",
+        &text,
+    );
+    expect(
+        text.contains(
+            "list truncated: shows the 20 largest of 28 overlapping island pairs; all 28 count in the totals"
+        ),
+        "Copies: truncation note",
+        &text,
+    );
+    expect(
+        issues(&e)
+            .iter()
+            .any(|i| i.starts_with("UV overlaps: 28 island pair(s)"))
+            && !issues(&e)
+                .iter()
+                .any(|i| i.starts_with("UV overlap check incomplete")),
+        "Copies: all counted, not incomplete",
+        &text,
+    );
+    expect(
+        !text.contains("every overlap above is still listed"),
+        "Copies: no claim that the cut list is whole",
+        &text,
+    );
+
+    // Above unit area and fully compared: the overlap itself is the
+    // finding, so the old area-only hint is not added.
+    let (text, e) = audit(&mut mcp, "E2E_UvStackedBig");
+    let o = &e["uv_overlap"];
+    expect(close(&e["coverage"], 1.62), "StackedBig: coverage", &text);
+    expect(o["complete"] == true, "StackedBig: complete", &text);
+    expect(
+        listed(&o["pairs"], "islands") == vec![(json!([0, 1]), 0.81)],
+        "StackedBig: pair",
+        &text,
+    );
+    expect(
+        !issues(&e).iter().any(|i| i.starts_with("UV area above 1")),
+        "StackedBig: no area-only hint",
+        &text,
+    );
+
+    // Folded mirror halves overlap themselves.
+    let (text, e) = audit(&mut mcp, "E2E_UvFolded");
+    let o = &e["uv_overlap"];
+    expect(e["islands"] == 1, "Folded: 1 island", &text);
+    expect(o["overlapping_pairs"] == 0, "Folded: no pair", &text);
+    expect(
+        listed(&o["self_overlaps"], "island") == vec![(json!(0), 0.04)],
+        "Folded: self overlap 4%",
+        &text,
+    );
+    expect(
+        issues(&e).contains(
+            &"1 UV island(s) overlap themselves; pairwise overlap areas sum to 4% of the UV square"
+                .to_string(),
+        ),
+        "Folded: issue",
+        &text,
+    );
+    expect(text.contains(advisory), "Folded: advisory", &text);
+
+    // Mixed folds, piles, near copies, bow ties and concave faces.
+    let (text, e) = audit(&mut mcp, "E2E_UvFoldVsRect");
+    let o = &e["uv_overlap"];
+    expect(
+        listed(&o["pairs"], "islands") == vec![(json!([0, 2]), 0.125)],
+        "FoldVsRect: pair 0-2",
+        &text,
+    );
+    expect(
+        listed(&o["self_overlaps"], "island") == vec![(json!(0), 0.0625)],
+        "FoldVsRect: fold",
+        &text,
+    );
+    let (text, e) = audit(&mut mcp, "E2E_UvPile");
+    expect(
+        listed(&e["uv_overlap"]["self_overlaps"], "island") == vec![(json!(0), 0.06)],
+        "Pile: six layer pairs of 1%",
+        &text,
+    );
+    let (text, e) = audit(&mut mcp, "E2E_UvNear");
+    expect(
+        e["uv_overlap"]["overlapping_pairs"] == 3,
+        "Near: 3 pairs",
+        &text,
+    );
+    let (text, e) = audit(&mut mcp, "E2E_UvBowTie");
+    let o = &e["uv_overlap"];
+    expect(
+        listed(&o["pairs"], "islands") == vec![(json!([0, 2]), 0.0625)],
+        "BowTie: copied square",
+        &text,
+    );
+    expect(
+        listed(&o["self_overlaps"], "island") == vec![(json!(0), 0.015625)],
+        "BowTie: bow tie",
+        &text,
+    );
+    let (text, e) = audit(&mut mcp, "E2E_UvConcave");
+    let o = &e["uv_overlap"];
+    expect(
+        listed(&o["pairs"], "islands") == vec![(json!([0, 1]), 0.0625)],
+        "Concave: matched faces",
+        &text,
+    );
+    expect(
+        listed(&o["self_overlaps"], "island") == vec![(json!(1), 0.0625)],
+        "Concave: bad split",
+        &text,
+    );
+
+    // Unchecked faces: incomplete, and the copy is still reported.
+    let (text, e) = audit(&mut mcp, "E2E_UvDirty");
+    let o = &e["uv_overlap"];
+    expect(o["complete"] == false, "Dirty: incomplete", &text);
+    expect(
+        o["unchecked_triangles"] == 1 || o["unchecked_triangles"] == 2,
+        "Dirty: unchecked",
+        &text,
+    );
+    expect(
+        listed(&o["pairs"], "islands") == vec![(json!([0, 2]), 0.04)],
+        "Dirty: copy reported",
+        &text,
+    );
+    expect(
+        issues(&e)
+            .iter()
+            .any(|i| i.starts_with("UV overlaps: at least 1 island pair(s)")),
+        "Dirty: at least",
+        &text,
+    );
+    expect(
+        issues(&e).iter().any(|i| {
+            i.starts_with("UV overlap check incomplete: ")
+                && i.ends_with("triangle(s) with non-finite UVs not checked")
+        }),
+        "Dirty: incomplete issue",
+        &text,
+    );
+
+    // More overlapping pairs than the check holds: stopped and said so,
+    // with what was found kept and marked as a lower bound.
+    let (text, e) = audit(&mut mcp, "E2E_UvHeap");
+    let o = &e["uv_overlap"];
+    expect(o["complete"] == false, "Heap: incomplete", &text);
+    expect(
+        o["incomplete_reason"] == "stopped at 200000 overlapping island pairs (limit 200000)",
+        "Heap: reason",
+        &text,
+    );
+    expect(o["overlapping_pairs"] == 200000, "Heap: pairs kept", &text);
+    expect(
+        o["pairs"].as_array().map(Vec::len) == Some(20),
+        "Heap: list capped",
+        &text,
+    );
+    // Both apply here, and are told apart: a cut list and a stopped scan.
+    expect(o["pairs_truncated"] == true, "Heap: truncated flag", &text);
+    expect(
+        text.contains("shows the 20 largest of 200000 overlapping island pairs"),
+        "Heap: truncation note",
+        &text,
+    );
+    let found = issues(&e);
+    expect(
+        found
+            .iter()
+            .any(|i| i.starts_with("UV overlaps: at least 200000 island pair(s)")),
+        "Heap: at least",
+        &text,
+    );
+    expect(
+        found.contains(&"UV area above 1: tiling or overlaps".to_string()),
+        "Heap: area hint kept when incomplete",
+        &text,
+    );
+    mcp.ok("session", json!({"action": "close"}));
+    assert!(
+        failed.is_empty(),
+        "{} failed:\n{}",
+        failed.len(),
+        failed.join("\n---\n")
     );
 }
 
@@ -8634,1603 +12455,6 @@ fn misspelt_arguments_and_lossy_steps_are_refused() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Runs look and returns its reply and its first picture.
-fn look_picture(mcp: &mut Mcp, args: Value) -> (Value, image::RgbImage) {
-    use base64::Engine;
-
-    let reply = mcp.request(
-        "tools/call",
-        json!({"name": "look", "arguments": args, "_meta": {}}),
-    );
-    let result = reply["result"].clone();
-    assert!(
-        !result["isError"].as_bool().unwrap_or(false),
-        "look failed: {result}"
-    );
-    let content = result["content"].as_array().cloned().unwrap_or_default();
-    let image = content
-        .iter()
-        .find(|c| c["type"] == "image")
-        .expect("look returns a picture");
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(image["data"].as_str().unwrap())
-        .unwrap();
-    (result, image::load_from_memory(&bytes).unwrap().to_rgb8())
-}
-
-fn reply_text(result: &Value) -> String {
-    result["content"]
-        .as_array()
-        .map(|c| {
-            c.iter()
-                .filter_map(|c| c["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default()
-}
-
-/// The middle pixel, wide enough to compare multiples of a channel.
-fn centre_pixel(img: &image::RgbImage) -> [u32; 3] {
-    img.get_pixel(img.width() / 2, img.height() / 2)
-        .0
-        .map(u32::from)
-}
-
-/// Pixels where one channel clearly dominates: [red, green, blue].
-fn dominant_pixels(img: &image::RgbImage) -> [usize; 3] {
-    let mut n = [0; 3];
-    for p in img.pixels() {
-        let c = p.0.map(u32::from);
-        for i in 0..3 {
-            let (a, b) = (c[(i + 1) % 3], c[(i + 2) % 3]);
-            if c[i] > 90 && c[i] > 2 * a && c[i] > 2 * b {
-                n[i] += 1;
-            }
-        }
-    }
-    n
-}
-
-#[test]
-#[ignore = "needs Blender installed"]
-fn look_pose_and_camera_isolate_hide_unrelated_objects() {
-    let mut mcp = Mcp::start();
-    mcp.ok("session", json!({"action": "launch", "headless": true}));
-    // A red subject at the origin, a blue box in front of it and a green box
-    // beside it, seen from 10 m along +Y by the scene camera and by a pose.
-    mcp.ok(
-        "exec",
-        json!({"code": ([
-            "def mat(name, rgba):",
-            "    m = D.materials.new(name)",
-            "    m.use_nodes = True",
-            "    m.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = rgba",
-            "    return m",
-            "D.objects['Cube'].material_slots[0].material = mat('IsoRed', (0.8, 0.02, 0.02, 1))",
-            "boxes = (('IsoFront', (0, -3, 0), (0.02, 0.02, 0.8, 1)),",
-            "         ('IsoSide', (2.5, 0, 0), (0.02, 0.8, 0.02, 1)))",
-            "for name, loc, rgba in boxes:",
-            "    me = D.meshes.new(name)",
-            "    v = [(x, y, z) for x in (-0.5, 0.5) for y in (-0.5, 0.5) for z in (-0.5, 0.5)]",
-            "    f = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]",
-            "    me.from_pydata(v, [], f)",
-            "    me.materials.append(mat(name + 'Mat', rgba))",
-            "    o = D.objects.new(name, me)",
-            "    o.location = loc",
-            "    C.scene.collection.objects.link(o)",
-            "cam = D.objects['Camera']",
-            "cam.location = (0, -10, 0)",
-            "cam.rotation_euler = (1.5707963, 0, 0)",
-            "cam.data.lens = 50",
-        ].join("\n"))}),
-    );
-    // Yellow boxes in view that were hidden before look: isolation must
-    // leave their flags exactly as they were.
-    mcp.ok(
-        "exec",
-        json!({"code": ([
-            "for i, (name, render, viewport) in enumerate((('PreHidRender', True, False),",
-            "        ('PreHidBoth', True, True), ('PreHidViewport', False, True))):",
-            "    o = D.objects['IsoSide'].copy()",
-            "    o.name = name",
-            "    o.location = (-2.5, 0, 1.2 * (i - 1))",
-            "    m = D.materials.new(name + 'Mat')",
-            "    m.use_nodes = True",
-            "    m.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = (0.8, 0.8, 0.02, 1)",
-            "    o.data = o.data.copy()",
-            "    o.data.materials[0] = m",
-            "    C.scene.collection.objects.link(o)",
-            "    o.hide_render = render",
-            "    o.hide_viewport = viewport",
-        ].join("\n"))}),
-    );
-    let flags = json!({"read_only": true, "code": ([
-        "names = ('Cube', 'IsoFront', 'IsoSide', 'PreHidRender', 'PreHidBoth', 'PreHidViewport')",
-        "[(n, D.objects[n].hide_render, D.objects[n].hide_viewport) for n in names]",
-    ].join("\n"))});
-    let before = mcp.ok("exec", flags.clone()).text;
-    for expected in [
-        "('IsoFront', False, False)",
-        "('PreHidRender', True, False)",
-        "('PreHidBoth', True, True)",
-        "('PreHidViewport', False, True)",
-    ] {
-        assert!(before.contains(expected), "{before}");
-    }
-
-    let pose = json!({"eye": [0, -10, 0], "target": [0, 0, 0], "lens": 50});
-    for view in ["camera", "pose"] {
-        let mut args = json!({"view": view, "shading": "solid", "size": 160});
-        if view == "pose" {
-            args["pose"] = pose.clone();
-        }
-        // engine: without isolate the front box hides the subject's centre
-        // and the side box is in the picture.
-        let (_, plain) = look_picture(&mut mcp, args.clone());
-        let [_, green, blue] = dominant_pixels(&plain);
-        let [r, g, b] = centre_pixel(&plain);
-        assert!(
-            b > 90 && b > 2 * r && b > 2 * g,
-            "{view}: the blue box covers the centre without isolate, got {:?}",
-            [r, g, b]
-        );
-        assert!(
-            green > 50 && blue > 50,
-            "{view}: control {green} green, {blue} blue"
-        );
-
-        args["isolate"] = json!(true);
-        args["targets"] = json!(["Cube"]);
-        let (reply, alone) = look_picture(&mut mcp, args.clone());
-        let [red, green, blue] = dominant_pixels(&alone);
-        let [r, g, b] = centre_pixel(&alone);
-        assert!(
-            r > 90 && r > 2 * g && r > 2 * b,
-            "{view}: isolate shows the red subject at the centre, got {:?}: {}",
-            [r, g, b],
-            reply_text(&reply)
-        );
-        assert!(
-            green == 0 && blue == 0 && red > 200,
-            "{view}: isolate leaves only the subject: {red} red, {green} green, {blue} blue pixels"
-        );
-        assert_eq!(
-            mcp.ok("exec", flags.clone()).text,
-            before,
-            "{view}: look restores every object's visibility"
-        );
-
-        // A failure after the objects were hidden still shows them again.
-        args["overlay"] = json!("no_such_overlay_photo.png");
-        let failed = mcp.call("look", args);
-        assert!(
-            failed.error && failed.text.contains("overlay file not found"),
-            "{view}: {}",
-            failed.text
-        );
-        assert_eq!(
-            mcp.ok("exec", flags.clone()).text,
-            before,
-            "{view}: a failed look restores visibility"
-        );
-    }
-    mcp.ok("session", json!({"action": "close"}));
-}
-
-#[test]
-#[ignore = "needs Blender installed"]
-fn look_material_names_the_active_image_it_shows_instead_of_base_color() {
-    let mut mcp = Mcp::start();
-    mcp.ok("session", json!({"action": "launch", "headless": true}));
-    // The startup cube's Base Color is set on the node only (unlinked).
-    mcp.ok(
-        "exec",
-        json!({"code": "D.objects['Cube'].material_slots[0].material.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = (0.8, 0.02, 0.02, 1)"}),
-    );
-    let material = json!({"view": "camera", "shading": "material", "size": 128});
-    let centre = centre_pixel;
-    let previews = |reply: &Value| reply["structuredContent"]["material_preview"].clone();
-
-    // Control: no image node, so the unlinked Base Color shows (#36).
-    let (reply, img) = look_picture(&mut mcp, material.clone());
-    let [r, g, b] = centre(&img);
-    assert!(
-        r > 60 && r > 3 * g && r > 3 * b,
-        "the unlinked red Base Color shows, got {:?}",
-        [r, g, b]
-    );
-    assert!(previews(&reply).is_null(), "{reply}");
-    assert!(!reply_text(&reply).contains("Image Texture"), "{reply}");
-
-    // A real bake leaves its image node active in the material.
-    mcp.ok(
-        "bake",
-        json!({"object": "Cube", "kind": "normal", "size": 32, "samples": 1, "image": "BakedNormal", "preview_size": 0}),
-    );
-    let (reply, baked) = look_picture(&mut mcp, material.clone());
-    let text = reply_text(&reply);
-    let [r, g, b] = centre(&baked);
-    // engine: Workbench draws the baked normal map (blue-violet), not the
-    // red Base Color the shader uses.
-    assert!(
-        b > r + 15 && b > g + 15 && r < 120,
-        "the bake image shows, not the red Base Color, got {:?}",
-        [r, g, b]
-    );
-    assert!(
-        text.contains("active Image Texture")
-            && text.contains("Material shows image 'BakedNormal' (Base Color: unlinked colour)"),
-        "look names the image it shows instead of the Base Color: {text}"
-    );
-    assert_eq!(
-        previews(&reply),
-        json!([{"material": "Material", "shows": "image", "image": "BakedNormal", "base_color": "colour"}]),
-        "{reply}"
-    );
-
-    // Control: the Base Color is wired to the image the preview shows.
-    let wire = |node: &str| {
-        format!(
-            "t = D.materials['Material'].node_tree\nt.links.new(t.nodes['{node}'].outputs['Color'], t.nodes['Principled BSDF'].inputs['Base Color'])"
-        )
-    };
-    mcp.ok("exec", json!({"code": wire("Bake BakedNormal")}));
-    let (reply, wired) = look_picture(&mut mcp, material.clone());
-    // engine: the same picture as before wiring: the bake image was drawn.
-    assert_eq!(
-        (wired.width(), wired.height()),
-        (baked.width(), baked.height())
-    );
-    let diff = wired
-        .pixels()
-        .zip(baked.pixels())
-        .map(|(x, y)| {
-            (0..3)
-                .map(|i| u64::from(x.0[i].abs_diff(y.0[i])))
-                .sum::<u64>()
-        })
-        .sum::<u64>() as f64
-        / (3 * wired.width() * wired.height()) as f64;
-    assert!(
-        diff < 2.0,
-        "wiring the bake image changes nothing drawn: mean difference {diff}"
-    );
-    assert!(previews(&reply).is_null(), "{reply}");
-    assert!(!reply_text(&reply).contains("Image Texture"), "{reply}");
-
-    // Base Color wired to another image: the preview still shows the bake.
-    mcp.ok(
-        "exec",
-        json!({"code": ([
-            "img = D.images.new('GreenAlbedo', 8, 8)",
-            "img.pixels = [0.02, 0.8, 0.02, 1.0] * 64",
-            "n = D.materials['Material'].node_tree.nodes.new('ShaderNodeTexImage')",
-            "n.name = 'Albedo'",
-            "n.image = img",
-        ].join("\n"))}),
-    );
-    mcp.ok("exec", json!({"code": wire("Albedo")}));
-    let (reply, img) = look_picture(&mut mcp, material.clone());
-    let [r, g, b] = centre(&img);
-    assert!(
-        b > g + 15 && b > r + 15,
-        "the bake image, not the green Base Color image, got {:?}",
-        [r, g, b]
-    );
-    assert!(
-        reply_text(&reply)
-            .contains("Material shows image 'BakedNormal' (Base Color: image 'GreenAlbedo')"),
-        "{reply}"
-    );
-
-    // A procedural texture node made active: no image is drawn, so the
-    // preview falls back to the viewport colour (default grey here).
-    mcp.ok(
-        "exec",
-        json!({"code": "t = D.materials['Material'].node_tree\nn = t.nodes.new('ShaderNodeTexNoise')\nt.nodes.active = n"}),
-    );
-    let (reply, img) = look_picture(&mut mcp, material.clone());
-    let [r, g, b] = centre(&img);
-    assert!(
-        r.abs_diff(g) < 25 && g.abs_diff(b) < 25 && r > 60,
-        "the grey viewport colour shows, got {:?}",
-        [r, g, b]
-    );
-    let text = reply_text(&reply);
-    assert!(
-        text.contains("Shown in their viewport colour (their Base Color image is not the active Image Texture node): Material"),
-        "{text}"
-    );
-    assert_eq!(
-        previews(&reply),
-        json!([{"material": "Material", "shows": "viewport_colour", "base_color": "image", "base_image": "GreenAlbedo"}]),
-        "{reply}"
-    );
-
-    // Two nodes marked for display and neither active: which one Blender
-    // draws depends on internal node order, so look does not guess.
-    mcp.ok(
-        "exec",
-        json!({"code": "t = D.materials['Material'].node_tree\nt.nodes.active = t.nodes['Principled BSDF']\nt.nodes['Albedo'].show_texture = True\nt.nodes['Bake BakedNormal'].show_texture = True\nt.nodes['Noise Texture'].show_texture = False"}),
-    );
-    let (reply, _) = look_picture(&mut mcp, material.clone());
-    assert!(
-        reply_text(&reply).contains("could not tell which image, if any, it shows: Material"),
-        "{reply}"
-    );
-    assert_eq!(
-        previews(&reply),
-        json!([{"material": "Material", "shows": "unknown", "base_color": "image", "base_image": "GreenAlbedo", "reason": "node_order"}]),
-        "{reply}"
-    );
-
-    // Two marked, one of them active: that one draws.
-    mcp.ok(
-        "exec",
-        json!({"code": "t = D.materials['Material'].node_tree\nt.nodes.active = t.nodes['Bake BakedNormal']\nt.nodes['Albedo'].show_texture = True"}),
-    );
-    let (reply, img) = look_picture(&mut mcp, material.clone());
-    let [r, g, b] = centre(&img);
-    assert!(
-        b > g + 15 && b > r + 15,
-        "the active bake image, got {:?}",
-        [r, g, b]
-    );
-    assert!(
-        reply_text(&reply)
-            .contains("Material shows image 'BakedNormal' (Base Color: image 'GreenAlbedo')"),
-        "{reply}"
-    );
-
-    // Isolated views leave out the materials of the objects they hide.
-    mcp.ok(
-        "exec",
-        json!({"code": ([
-            "t = D.materials['Material'].node_tree",
-            "t.nodes.active = t.nodes['Albedo']",
-            "m = D.materials.new('HiddenMix')",
-            "m.use_nodes = True",
-            "r = m.node_tree.nodes.new('ShaderNodeRGB')",
-            "m.node_tree.links.new(r.outputs[0], m.node_tree.nodes['Principled BSDF'].inputs['Base Color'])",
-            "me = D.meshes.new('Hidden')",
-            "me.from_pydata([(3, 0, 0), (4, 0, 0), (3, 1, 0)], [], [(0, 1, 2)])",
-            "me.materials.append(m)",
-            "C.scene.collection.objects.link(D.objects.new('Hidden', me))",
-        ].join("\n"))}),
-    );
-    let plain = mcp.ok(
-        "look",
-        json!({"view": "camera", "shading": "material", "size": 64}),
-    );
-    assert!(plain.text.contains("HiddenMix"), "control: {}", plain.text);
-    for args in [
-        json!({"view": "camera"}),
-        json!({"view": "pose", "pose": {"eye": [7, -7, 5], "target": [0, 0, 0]}}),
-        json!({"view": "angles", "angles": ["front"]}),
-    ] {
-        let mut args = args;
-        args["shading"] = json!("material");
-        args["size"] = json!(64);
-        args["isolate"] = json!(true);
-        args["targets"] = json!(["Cube"]);
-        let o = mcp.ok("look", args.clone());
-        assert!(!o.text.contains("HiddenMix"), "{args}: {}", o.text);
-    }
-
-    // Which node is drawn follows Blender's own pick (node_get_active):
-    // each case below is checked against the picture.
-    let step = |mcp: &mut Mcp, code: &[&str], colour: usize, shown: Option<&str>| {
-        mcp.ok("exec", json!({"code": code.join("\n")}));
-        let (reply, img) = look_picture(mcp, material.clone());
-        let c = centre(&img);
-        let (a, b) = (c[(colour + 1) % 3], c[(colour + 2) % 3]);
-        assert!(
-            c[colour] > a + 15 && c[colour] > b + 15,
-            "{code:?}: channel {colour} dominates, got {c:?}"
-        );
-        let text = reply_text(&reply);
-        match shown {
-            Some(image) => assert!(
-                text.contains(&format!(
-                    "Material shows image '{image}' (Base Color: image 'GreenAlbedo')"
-                )),
-                "{code:?}: {text}"
-            ),
-            None => assert!(
-                !text.contains("Image Texture") && !text.contains("could not tell"),
-                "{code:?}: {text}"
-            ),
-        }
-    };
-    // No node marked: the first texture node draws; a Texture Coordinate
-    // node is not one.
-    step(
-        &mut mcp,
-        &[
-            "t = D.materials['Material'].node_tree",
-            "t.nodes.remove(t.nodes['Bake BakedNormal'])",
-            "t.nodes.remove(t.nodes['Noise Texture'])",
-            "t.nodes.new('ShaderNodeTexCoord')",
-            "for n in t.nodes: n.show_texture = False",
-            "t.nodes.active = t.nodes['Principled BSDF']",
-        ],
-        1,
-        None,
-    );
-    // An active group node: its own active image wins over a marked node
-    // outside it.
-    step(
-        &mut mcp,
-        &[
-            "g = D.node_groups.new('ImageGroup', 'ShaderNodeTree')",
-            "g.interface.new_socket('Color', in_out='OUTPUT', socket_type='NodeSocketColor')",
-            "img = D.images.new('GroupBlue', 8, 8)",
-            "img.pixels = [0.02, 0.02, 0.8, 1.0] * 64",
-            "i = g.nodes.new('ShaderNodeTexImage')",
-            "i.image = img",
-            "o = g.nodes.new('NodeGroupOutput')",
-            "g.links.new(i.outputs[0], o.inputs[0])",
-            "g.nodes.active = i",
-            "t = D.materials['Material'].node_tree",
-            "gn = t.nodes.new('ShaderNodeGroup')",
-            "gn.name = 'Group'",
-            "gn.node_tree = g",
-            "t.nodes.active = t.nodes['Albedo']",
-            "t.nodes.active = gn",
-        ],
-        2,
-        Some("GroupBlue"),
-    );
-    // A marked image inside an inactive group wins over an unmarked one.
-    step(
-        &mut mcp,
-        &[
-            "t = D.materials['Material'].node_tree",
-            "t.nodes.active = t.nodes['Principled BSDF']",
-            "t.nodes['Albedo'].show_texture = False",
-        ],
-        2,
-        Some("GroupBlue"),
-    );
-    // A marked image outside the group wins over it.
-    step(
-        &mut mcp,
-        &["D.materials['Material'].node_tree.nodes['Albedo'].show_texture = True"],
-        1,
-        None,
-    );
-    // An unmarked image inside the group loses to an unmarked one outside.
-    step(
-        &mut mcp,
-        &[
-            "D.materials['Material'].node_tree.nodes['Albedo'].show_texture = False",
-            "D.node_groups['ImageGroup'].nodes['Image Texture'].show_texture = False",
-        ],
-        1,
-        None,
-    );
-    mcp.ok("session", json!({"action": "close"}));
-}
-
-#[test]
-#[ignore = "needs Blender installed"]
-fn look_material_preview_names_an_empty_base_color_image() {
-    let mut mcp = Mcp::start();
-    mcp.ok("session", json!({"action": "launch", "headless": true}));
-    let material = json!({"view": "camera", "shading": "material", "size": 96});
-    let centre = centre_pixel;
-    let previews = |reply: &Value| reply["structuredContent"]["material_preview"].clone();
-    // Base Color wired to an Image Texture node that is active but has no
-    // image: the viewport colour shows, and look says why.
-    mcp.ok(
-        "exec",
-        json!({"code": ([
-            "t = D.materials['Material'].node_tree",
-            "n = t.nodes.new('ShaderNodeTexImage')",
-            "n.name = 'Empty'",
-            "t.links.new(n.outputs['Color'], t.nodes['Principled BSDF'].inputs['Base Color'])",
-            "t.nodes.active = n",
-            "assert n.show_texture and n.image is None",
-        ].join("\n"))}),
-    );
-    let (reply, img) = look_picture(&mut mcp, material.clone());
-    let [r, g, b] = centre(&img);
-    assert!(
-        r.abs_diff(g) < 25 && g.abs_diff(b) < 25 && r > 60,
-        "engine: the grey viewport colour shows, got {:?}",
-        [r, g, b]
-    );
-    let text = reply_text(&reply);
-    assert!(
-        text.contains(
-            "Shown in their viewport colour (their Base Color Image Texture node has no image): Material."
-        ) && !text.contains("is not the active"),
-        "{text}"
-    );
-    assert_eq!(
-        previews(&reply),
-        json!([{"material": "Material", "shows": "viewport_colour", "base_color": "empty_image"}]),
-        "{reply}"
-    );
-    mcp.ok("session", json!({"action": "close"}));
-}
-
-#[test]
-#[ignore = "needs Blender installed"]
-fn look_material_preview_reads_shared_groups_once_and_says_when_it_cannot_tell() {
-    let mut mcp = Mcp::start();
-    mcp.ok("session", json!({"action": "launch", "headless": true}));
-    mcp.ok(
-        "exec",
-        json!({"code": "D.materials['Material'].node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = (0.8, 0.02, 0.02, 1)"}),
-    );
-    let material = json!({"view": "camera", "shading": "material", "size": 96});
-    let centre = centre_pixel;
-    let previews = |reply: &Value| reply["structuredContent"]["material_preview"].clone();
-    let blue = |c: [u32; 3]| c[2] > 60 && c[2] > c[0] + 40 && c[2] > c[1] + 40;
-    let red = |c: [u32; 3]| c[0] > 60 && c[0] > 3 * c[1] && c[0] > 3 * c[2];
-
-    // An image node marked for display at the bottom of nested groups,
-    // `fan` group nodes per level all using the level below.
-    let nest = |depth: usize, fan: usize| {
-        json!({"code": ([
-            "for g in list(D.node_groups): D.node_groups.remove(g)",
-            "img = D.images.get('DeepBlue') or D.images.new('DeepBlue', 8, 8)",
-            "img.pixels = [0.02, 0.02, 0.8, 1.0] * 64",
-            "g = D.node_groups.new('Level0', 'ShaderNodeTree')",
-            "i = g.nodes.new('ShaderNodeTexImage')",
-            "i.image = img",
-            "g.nodes.active = i",
-            "for k in range(1, DEPTH + 1):",
-            "    h = D.node_groups.new('Level%d' % k, 'ShaderNodeTree')",
-            "    for _ in range(FAN):",
-            "        h.nodes.new('ShaderNodeGroup').node_tree = g",
-            "    assert h.nodes.active is None",
-            "    g = h",
-            "t = D.materials['Material'].node_tree",
-            "old = t.nodes.get('Deep')",
-            "if old: t.nodes.remove(old)",
-            "n = t.nodes.new('ShaderNodeGroup')",
-            "n.name = 'Deep'",
-            "n.node_tree = g",
-            "t.nodes.active = t.nodes['Principled BSDF']",
-            "len(D.node_groups)",
-        ]
-        .join("\n")
-        .replace("DEPTH", &depth.to_string())
-        .replace("FAN", &fan.to_string()))})
-    };
-    let deep_blue = "Material shows image 'DeepBlue' (Base Color: unlinked colour)";
-
-    // 40 levels: deeper than any fixed cut-off of a few dozen, and Blender
-    // still draws the image.
-    mcp.ok("exec", nest(40, 1));
-    let (reply, img) = look_picture(&mut mcp, material.clone());
-    assert!(
-        blue(centre(&img)),
-        "engine: the deep image shows, got {:?}",
-        centre(&img)
-    );
-    assert!(reply_text(&reply).contains(deep_blue), "{reply}");
-
-    // Two group nodes per level over 20 levels: 2^20 paths through 21
-    // distinct groups. Each group is read once, so the answer stays exact
-    // within the limit of 1024 group reads (a walk of every path would
-    // exceed it). Deeper fan-outs are not built: Blender's own node tree
-    // updates take twice as long per level.
-    let made = mcp.ok("exec", nest(20, 2)).text;
-    assert!(made.contains("21"), "{made}");
-    let (reply, img) = look_picture(&mut mcp, material.clone());
-    assert!(
-        blue(centre(&img)),
-        "engine: the deep image shows, got {:?}",
-        centre(&img)
-    );
-    assert!(reply_text(&reply).contains(deep_blue), "{reply}");
-    assert_eq!(
-        previews(&reply),
-        json!([{"material": "Material", "shows": "image", "image": "DeepBlue", "base_color": "colour"}]),
-        "{reply}"
-    );
-
-    let too_complex = "Too complex to tell which image node, if any, material shading draws (node groups \
-                       nested over 100 deep, or over 64 possible outcomes): Material.";
-    let unknown = json!([{"material": "Material", "shows": "unknown", "base_color": "colour", "reason": "too_complex"}]);
-    // Past the nesting limit look says it cannot tell instead of guessing,
-    // although Blender draws the image.
-    mcp.ok("exec", nest(110, 1));
-    let (reply, img) = look_picture(&mut mcp, material.clone());
-    assert!(
-        blue(centre(&img)),
-        "engine: the deep image shows, got {:?}",
-        centre(&img)
-    );
-    assert!(reply_text(&reply).contains(too_complex), "{reply}");
-    assert!(!reply_text(&reply).contains("DeepBlue"), "{reply}");
-    assert_eq!(previews(&reply), unknown, "{reply}");
-
-    // Past the request's limit on distinct groups: unknown, said as such,
-    // here where Blender finds no image and draws the Base Color.
-    mcp.ok(
-        "exec",
-        json!({"code": ([
-            "for g in list(D.node_groups): D.node_groups.remove(g)",
-            "t = D.materials['Material'].node_tree",
-            "for k in range(1100):",
-            "    t.nodes.new('ShaderNodeGroup').node_tree = D.node_groups.new('Wide%d' % k, 'ShaderNodeTree')",
-            "t.nodes.active = t.nodes['Principled BSDF']",
-        ].join("\n"))}),
-    );
-    let (reply, img) = look_picture(&mut mcp, material.clone());
-    assert!(
-        red(centre(&img)),
-        "engine: the red Base Color shows, got {:?}",
-        centre(&img)
-    );
-    assert!(
-        reply_text(&reply).contains(
-            "Not checked which image node, if any, material shading draws: this look already read its \
-             limit of 1024 node groups: Material."
-        ),
-        "{reply}"
-    );
-    assert_eq!(
-        previews(&reply),
-        json!([{"material": "Material", "shows": "unknown", "base_color": "colour", "reason": "group_budget"}]),
-        "{reply}"
-    );
-
-    // More candidate images than the outcome limit: unknown as well.
-    mcp.ok(
-        "exec",
-        json!({"code": ([
-            "t = D.materials['Material'].node_tree",
-            "for n in [n for n in t.nodes if n.type == 'GROUP']: t.nodes.remove(n)",
-            "for k in range(70):",
-            "    i = t.nodes.new('ShaderNodeTexImage')",
-            "    i.image = D.images.new('Many%d' % k, 1, 1)",
-            "t.nodes.active = t.nodes['Principled BSDF']",
-        ].join("\n"))}),
-    );
-    let (reply, _) = look_picture(&mut mcp, material.clone());
-    assert!(reply_text(&reply).contains(too_complex), "{reply}");
-    assert_eq!(previews(&reply), unknown, "{reply}");
-    mcp.ok("session", json!({"action": "close"}));
-}
-
-#[test]
-#[ignore = "needs Blender installed"]
-fn look_material_preview_limits_of_one_material_do_not_spill_onto_the_next() {
-    let mut mcp = Mcp::start();
-    mcp.ok("session", json!({"action": "launch", "headless": true}));
-    let material = json!({"view": "camera", "shading": "material", "size": 96});
-    let centre = centre_pixel;
-    let previews = |reply: &Value| reply["structuredContent"]["material_preview"].clone();
-    let blue = |c: [u32; 3]| c[2] > 60 && c[2] > c[0] + 40 && c[2] > c[1] + 40;
-    // A group 'Shared' holding a group whose active image is blue. 'Deep'
-    // reaches Shared through 99 more levels (the image sits 101 deep), the
-    // cube's 'Material' reaches it directly (2 deep). Deep is read first.
-    let order = mcp
-        .ok(
-            "exec",
-            json!({"code": ([
-                "D.materials['Material'].node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = (0.8, 0.02, 0.02, 1)",
-                "img = D.images.new('LeafBlue', 8, 8)",
-                "img.pixels = [0.02, 0.02, 0.8, 1.0] * 64",
-                "leaf = D.node_groups.new('Leaf', 'ShaderNodeTree')",
-                "i = leaf.nodes.new('ShaderNodeTexImage')",
-                "i.image = img",
-                "leaf.nodes.active = i",
-                "g = D.node_groups.new('Shared', 'ShaderNodeTree')",
-                "g.nodes.new('ShaderNodeGroup').node_tree = leaf",
-                "shared = g",
-                "for k in range(1, 100):",
-                "    h = D.node_groups.new('D%d' % k, 'ShaderNodeTree')",
-                "    h.nodes.new('ShaderNodeGroup').node_tree = g",
-                "    g = h",
-                "deep = D.materials.new('Deep')",
-                "deep.use_nodes = True",
-                "n = deep.node_tree.nodes.new('ShaderNodeGroup')",
-                "n.name = 'Chain'",
-                "n.node_tree = g",
-                "deep.node_tree.nodes.active = deep.node_tree.nodes['Principled BSDF']",
-                "me = D.meshes.new('DeepMesh')",
-                "me.from_pydata([(30, 0, 0), (31, 0, 0), (30, 1, 0)], [], [(0, 1, 2)])",
-                "me.materials.append(deep)",
-                "C.scene.collection.objects.link(D.objects.new('DeepObj', me))",
-                "cube = D.objects['Cube']",
-                "for c in list(cube.users_collection): c.objects.unlink(cube)",
-                "C.scene.collection.objects.link(cube)",
-                "t = D.materials['Material'].node_tree",
-                "s = t.nodes.new('ShaderNodeGroup')",
-                "s.name = 'Shared'",
-                "s.node_tree = shared",
-                "t.nodes.active = t.nodes['Principled BSDF']",
-                "[o.name for o in C.scene.objects if o.type == 'MESH']",
-            ].join("\n"))}),
-        )
-        .text;
-    assert!(
-        order.contains("['DeepObj', 'Cube']"),
-        "Deep is read first: {order}"
-    );
-    let (reply, img) = look_picture(&mut mcp, material.clone());
-    assert!(
-        blue(centre(&img)),
-        "engine: the cube shows the blue image, got {:?}",
-        centre(&img)
-    );
-    assert!(
-        reply_text(&reply)
-            .contains("Material shows image 'LeafBlue' (Base Color: unlinked colour)"),
-        "{reply}"
-    );
-    assert_eq!(
-        previews(&reply),
-        json!([
-            {"material": "Deep", "shows": "unknown", "base_color": "colour", "reason": "too_complex"},
-            {"material": "Material", "shows": "image", "image": "LeafBlue", "base_color": "colour"},
-        ]),
-        "{reply}"
-    );
-
-    // The same answer when the shallow material is read first.
-    let order = mcp
-        .ok(
-            "exec",
-            json!({"code": ([
-                "o = D.objects['DeepObj']",
-                "C.scene.collection.objects.unlink(o)",
-                "C.scene.collection.objects.link(o)",
-                "[o.name for o in C.scene.objects if o.type == 'MESH']",
-            ].join("\n"))}),
-        )
-        .text;
-    assert!(order.contains("['Cube', 'DeepObj']"), "{order}");
-    let (reply, _) = look_picture(&mut mcp, material.clone());
-    assert_eq!(
-        previews(&reply),
-        json!([
-            {"material": "Material", "shows": "image", "image": "LeafBlue", "base_color": "colour"},
-            {"material": "Deep", "shows": "unknown", "base_color": "colour", "reason": "too_complex"},
-        ]),
-        "{reply}"
-    );
-    mcp.ok(
-        "exec",
-        json!({"code": ([
-            "o = D.objects['Cube']",
-            "C.scene.collection.objects.unlink(o)",
-            "C.scene.collection.objects.link(o)",
-        ].join("\n"))}),
-    );
-
-    // Deep now uses up the group budget; the cube's direct active image is
-    // still named.
-    mcp.ok(
-        "exec",
-        json!({"code": ([
-            "t = D.materials['Deep'].node_tree",
-            "t.nodes.remove(t.nodes['Chain'])",
-            "for k in range(1100):",
-            "    t.nodes.new('ShaderNodeGroup').node_tree = D.node_groups.new('Wide%d' % k, 'ShaderNodeTree')",
-            "t.nodes.active = t.nodes['Principled BSDF']",
-            "img = D.images.new('Direct', 8, 8)",
-            "img.pixels = [0.02, 0.02, 0.8, 1.0] * 64",
-            "t = D.materials['Material'].node_tree",
-            "t.nodes.remove(t.nodes['Shared'])",
-            "i = t.nodes.new('ShaderNodeTexImage')",
-            "i.image = img",
-            "t.nodes.active = i",
-        ].join("\n"))}),
-    );
-    let (reply, img) = look_picture(&mut mcp, material.clone());
-    assert!(
-        blue(centre(&img)),
-        "engine: the cube shows the blue image, got {:?}",
-        centre(&img)
-    );
-    assert!(
-        reply_text(&reply).contains("Material shows image 'Direct' (Base Color: unlinked colour)"),
-        "{reply}"
-    );
-    assert_eq!(
-        previews(&reply),
-        json!([
-            {"material": "Deep", "shows": "unknown", "base_color": "colour", "reason": "group_budget"},
-            {"material": "Material", "shows": "image", "image": "Direct", "base_color": "colour"},
-        ]),
-        "{reply}"
-    );
-    mcp.ok("session", json!({"action": "close"}));
-}
-
-#[test]
-#[ignore = "needs Blender installed"]
-fn look_material_preview_follows_uv_maps_and_display_type() {
-    let mut mcp = Mcp::start();
-    mcp.ok("session", json!({"action": "launch", "headless": true}));
-    // Two cubes side by side share a material: red Base Color, active blue
-    // image. The right one is hidden at first.
-    mcp.ok(
-        "exec",
-        json!({"code": ([
-            "img = D.images.new('PlainBlue', 8, 8)",
-            "img.pixels = [0.02, 0.02, 0.8, 1.0] * 64",
-            "t = D.materials['Material'].node_tree",
-            "t.nodes['Principled BSDF'].inputs['Base Color'].default_value = (0.8, 0.02, 0.02, 1)",
-            "n = t.nodes.new('ShaderNodeTexImage')",
-            "n.name = 'Blue'",
-            "n.image = img",
-            "t.nodes.active = n",
-            "left = D.objects['Cube']",
-            "right = left.copy()",
-            "right.name = 'Right'",
-            "right.data = left.data.copy()",
-            "right.hide_render = True",
-            "C.scene.collection.objects.link(right)",
-            "left.location = (-1.5, 0, 0)",
-            "right.location = (1.5, 0, 0)",
-            "cam = D.objects['Camera']",
-            "cam.location = (0, -12, 0)",
-            "cam.rotation_euler = (1.5707963, 0, 0)",
-        ].join("\n"))}),
-    );
-    // The colours a quarter of the way in from each side.
-    let mut shot = |code: &str| {
-        mcp.ok("exec", json!({"code": code}));
-        let (reply, img) = look_picture(
-            &mut mcp,
-            json!({"view": "pose", "pose": {"eye": [0, -8, 0], "target": [0, 0, 0], "lens": 50},
-                   "shading": "material", "size": 160}),
-        );
-        let at = |x: u32| {
-            let [r, g, b] = img
-                .get_pixel(img.width() * x / 100, img.height() / 2)
-                .0
-                .map(u32::from);
-            if b > r + 40 && b > g + 40 {
-                "blue"
-            } else if r > g + 40 && r > b + 40 {
-                "red"
-            } else if r > 90 && r.abs_diff(g) < 25 && g.abs_diff(b) < 25 {
-                "grey"
-            } else {
-                panic!("{code}: unexpected colour {:?} at {x}%", [r, g, b])
-            }
-        };
-        let left = at(30);
-        let right = if code.contains("# both") {
-            at(70)
-        } else {
-            left
-        };
-        (
-            [left, right],
-            reply["structuredContent"]["material_preview"].clone(),
-            reply_text(&reply),
-        )
-    };
-    let shows_image = json!([{"material": "Material", "shows": "image", "image": "PlainBlue", "base_color": "colour"}]);
-    let no_image = json!([{"material": "Material", "shows": "viewport_colour", "base_color": "image", "base_image": "PlainBlue", "reason": "object_state"}]);
-    let unsure = json!([{"material": "Material", "shows": "unknown", "image": "PlainBlue", "base_color": "image", "base_image": "PlainBlue", "reason": "object_state"}]);
-    let fallback = "Shown in their viewport colour (their objects have no UV map, or a display \
-                    type below Textured): Material.";
-    let unconfirmed = "Could not confirm that all objects with these materials show the active \
-                       image: one without a UV map or with a display type below Textured shows \
-                       the viewport colour: Material.";
-
-    // Control: a UV map and the Textured display type.
-    let (seen, data, text) = shot("");
-    assert_eq!((seen, &data), (["blue"; 2], &shows_image), "{text}");
-    // Without a UV map the Base Color shows, and nothing needs saying.
-    let (seen, data, text) = shot("uv = D.objects['Cube'].data.uv_layers\nuv.remove(uv[0])");
-    assert_eq!((seen, &data), (["red"; 2], &Value::Null), "{text}");
-    assert!(!text.contains("PlainBlue"), "{text}");
-    // The image is now the Base Color too, but still cannot be drawn.
-    let (seen, data, text) = shot(
-        "t = D.materials['Material'].node_tree\nt.links.new(t.nodes['Blue'].outputs['Color'], t.nodes['Principled BSDF'].inputs['Base Color'])",
-    );
-    assert_eq!((seen, &data), (["grey"; 2], &no_image), "{text}");
-    assert!(text.contains(fallback), "{text}");
-    // One object with a UV map and one without.
-    let (seen, data, text) = shot("D.objects['Right'].hide_render = False # both");
-    assert_eq!((seen, &data), (["grey", "blue"], &unsure), "{text}");
-    assert!(text.contains(unconfirmed), "{text}");
-    // Control: both with a UV map, and with a modifier that keeps it.
-    let (seen, data, text) = shot(
-        "D.objects['Right'].modifiers.new('Sub', 'SUBSURF')\nD.objects['Cube'].data = D.objects['Right'].data # both",
-    );
-    assert_eq!((seen, &data), (["blue"; 2], &Value::Null), "{text}");
-    // A display type below Textured draws no image.
-    let (seen, data, text) =
-        shot("for n in ('Cube', 'Right'): D.objects[n].display_type = 'SOLID' # both");
-    assert_eq!((seen, &data), (["grey"; 2], &no_image), "{text}");
-    assert!(text.contains(fallback), "{text}");
-    // A modifier that drops the UV map in renders only: not guessed.
-    let (seen, data, text) = shot(
-        "D.objects['Right'].hide_render = True\no = D.objects['Cube']\no.display_type = 'TEXTURED'\nm = o.modifiers.new('Remesh', 'REMESH')\nm.voxel_size = 0.2\nm.show_viewport = False",
-    );
-    assert_eq!((seen, &data), (["grey"; 2], &unsure), "{text}");
-    assert!(text.contains(unconfirmed), "{text}");
-    // Not guessed either: a mesh in Edit Mode, and a curve. Both draw the
-    // image here.
-    for code in [
-        "import bpy\no = D.objects['Cube']\no.modifiers.clear()\nC.view_layer.objects.active = o\nbpy.ops.object.mode_set(mode='EDIT')",
-        "import bpy\nbpy.ops.object.mode_set(mode='OBJECT')\nD.objects['Cube'].hide_render = True\nc = D.curves.new('Tube', 'CURVE')\nc.dimensions = '3D'\nc.bevel_depth = 0.8\ns = c.splines.new('POLY')\ns.points.add(1)\ns.points[0].co = (-3, 0, 0, 1)\ns.points[1].co = (0, 0, 0, 1)\nc.materials.append(D.materials['Material'])\nC.scene.collection.objects.link(D.objects.new('Tube', c))",
-    ] {
-        let (seen, data, text) = shot(code);
-        assert_eq!((seen, &data), (["blue"; 2], &unsure), "{code}: {text}");
-    }
-
-    // Two images, neither marked: which one Blender picks is not known, but
-    // both are blue. Control: an object that draws the pick.
-    let ambiguous = json!([{"material": "Material", "shows": "unknown", "base_color": "image", "base_image": "PlainBlue", "reason": "node_order"}]);
-    let untold = "look could not tell which image, if any, it shows: Material.";
-    let (seen, data, text) = shot(
-        "D.objects['Tube'].hide_render = True\nD.objects['Cube'].hide_render = False\nt = D.materials['Material'].node_tree\nn = t.nodes.new('ShaderNodeTexImage')\nn.name = 'Other'\nn.image = D.images['PlainBlue'].copy()\nn.image.name = 'OtherBlue'\nfor n in t.nodes: n.show_texture = False\nt.nodes.active = t.nodes['Principled BSDF']",
-    );
-    assert_eq!((seen, &data), (["blue"; 2], &ambiguous), "{text}");
-    // Neither can be drawn on these objects, so the picture is certain.
-    for code in [
-        "D.objects['Cube'].display_type = 'SOLID'",
-        "o = D.objects['Cube']\no.display_type = 'TEXTURED'\no.data = o.data.copy()\no.data.uv_layers.remove(o.data.uv_layers[0])",
-    ] {
-        let (seen, data, text) = shot(code);
-        assert_eq!((seen, &data), (["grey"; 2], &no_image), "{code}: {text}");
-        assert!(
-            text.contains(fallback) && !text.contains("could not tell"),
-            "{text}"
-        );
-    }
-    // One object that draws the pick and one that cannot.
-    let (seen, data, text) =
-        shot("o = D.objects['Right']\no.hide_render = False\no.display_type = 'TEXTURED' # both");
-    assert_eq!((seen, &data), (["grey", "blue"], &ambiguous), "{text}");
-    assert!(text.contains(untold), "{text}");
-    // One of the two nodes has no image: blue or grey, and look says neither.
-    let (_, data, text) = shot(
-        "D.objects['Right'].hide_render = True\nD.objects['Cube'].data = D.objects['Right'].data\nD.materials['Material'].node_tree.nodes['Other'].image = None",
-    );
-    assert_eq!(&data, &ambiguous, "{text}");
-    assert!(text.contains(untold), "{text}");
-    mcp.ok("session", json!({"action": "close"}));
-}
-
-#[test]
-#[ignore = "needs Blender installed"]
-fn look_material_preview_reports_alpha_and_indirect_base_color_as_linked() {
-    let mut mcp = Mcp::start();
-    mcp.ok("session", json!({"action": "launch", "headless": true}));
-    mcp.ok(
-        "exec",
-        json!({"code": ([
-            "img = D.images.new('RedOpaque', 8, 8)",
-            "img.pixels = [0.8, 0.02, 0.02, 1.0] * 64",
-            "t = D.materials['Material'].node_tree",
-            "n = t.nodes.new('ShaderNodeTexImage')",
-            "n.name = 'Red'",
-            "n.image = img",
-            "t.nodes.new('NodeReroute').name = 'Via'",
-            "t.links.new(n.outputs['Color'], t.nodes['Via'].inputs[0])",
-            "t.nodes.active = n",
-        ].join("\n"))}),
-    );
-    let mut wire = |from: &str| {
-        mcp.ok(
-            "exec",
-            json!({"code": format!("t = D.materials['Material'].node_tree\nt.links.new(t.nodes{from}, t.nodes['Principled BSDF'].inputs['Base Color'])")}),
-        );
-        let (reply, img) = look_picture(
-            &mut mcp,
-            json!({"view": "camera", "shading": "material", "size": 96}),
-        );
-        let [r, g, b] = centre_pixel(&img);
-        assert!(
-            r > 60 && r > 3 * g && r > 3 * b,
-            "engine: {from}: the red image shows, got {:?}",
-            [r, g, b]
-        );
-        (
-            reply["structuredContent"]["material_preview"].clone(),
-            reply_text(&reply),
-        )
-    };
-    // Control: the Color output is what the picture shows.
-    let (data, text) = wire("['Red'].outputs['Color']");
-    assert!(data.is_null() && !text.contains("RedOpaque"), "{text}");
-    // Its Alpha output (white here) is not.
-    let (data, text) = wire("['Red'].outputs['Alpha']");
-    assert_eq!(
-        data,
-        json!([{"material": "Material", "shows": "image", "image": "RedOpaque", "base_color": "image_alpha", "base_image": "RedOpaque"}]),
-        "{text}"
-    );
-    assert!(
-        text.contains("Material shows image 'RedOpaque' (Base Color: Alpha of image 'RedOpaque')"),
-        "{text}"
-    );
-    // The same image through a reroute: named, without calling it a mismatch.
-    let (data, text) = wire("['Via'].outputs[0]");
-    assert_eq!(
-        data,
-        json!([{"material": "Material", "shows": "image", "image": "RedOpaque", "base_color": "nodes"}]),
-        "{text}"
-    );
-    assert!(
-        text.contains(
-            "Material shows image 'RedOpaque' (Base Color: linked from another node, not compared)"
-        ) && !text.contains("not its Base Color"),
-        "{text}"
-    );
-    mcp.ok("session", json!({"action": "close"}));
-}
-
-/// The uv audit reports every UV overlap with area, however small the
-/// total UV area: between islands and inside one, including exact,
-/// mirrored and folded copies. Touching islands are clean. Stacked copies
-/// get an advisory note that stacking can be deliberate, never an
-/// exemption.
-#[test]
-#[ignore = "needs Blender installed"]
-fn uv_audit_reports_every_overlap_including_stacked_copies() {
-    let mut mcp = Mcp::start();
-    mcp.ok(
-        "session",
-        json!({"action": "launch", "headless": true, "factory_startup": true}),
-    );
-    // Quad i spans (u0, v0)-(u1, v1) in UV; it shares the previous quad's
-    // edge (one island) when i is in `joined`. `at` places its corners in
-    // 3D, which decides how Blender splits it into triangles.
-    mcp.ok(
-        "exec",
-        json!({"code": r#"
-def obj(name, squares, joined=(), uvs=None, at=None):
-    pts, faces, corner_uvs, right = [], [], [], None
-    for i, (u0, v0, u1, v1) in enumerate(squares):
-        if i in joined:
-            a, d = right
-        else:
-            pts += [(2 * i, 0, 0), (2 * i, 1, 0)]
-            a, d = len(pts) - 2, len(pts) - 1
-        pts += [(2 * i + 1, 0, 0), (2 * i + 1, 1, 0)]
-        b, c = len(pts) - 2, len(pts) - 1
-        faces.append((a, b, c, d))
-        corner_uvs += [(u0, v0), (u1, v0), (u1, v1), (u0, v1)]
-        right = (b, c)
-    if at:
-        for face, corners in at.items():
-            for v, p in zip(faces[face], corners):
-                pts[v] = p
-    me = D.meshes.new(name)
-    me.from_pydata(pts, [], faces)
-    me.update()
-    layer = me.uv_layers.new(name='UVMap')
-    for i, uv in enumerate(uvs or corner_uvs):
-        layer.data[i].uv = uv
-    C.scene.collection.objects.link(D.objects.new(name, me))
-    return layer
-
-# Two small squares sharing a 0.1 x 0.2 strip: 8% of the UV square in all.
-obj('E2E_UvPartial', [(0.1, 0.1, 0.3, 0.3), (0.2, 0.1, 0.4, 0.3)])
-# Edge to edge, corner to corner, and one edge 1e-7 inside its neighbour.
-obj('E2E_UvTouch', [(0.1, 0.1, 0.3, 0.3), (0.3, 0.1, 0.5, 0.3),
-                    (0.5, 0.3, 0.7, 0.5), (0.7 - 1e-7, 0.3, 0.9, 0.5)])
-# A square and 64 copies of a strip narrower than the edge tolerance.
-obj('E2E_UvThin', [(0, 0, 1, 1)] + [(0, 0, 2**-19, 1)] * 64)
-# The strip first, inside the square.
-obj('E2E_UvThinInside', [(0.5, 0.125, 0.5 + 2**-19, 0.875), (0, 0, 1, 1)])
-# Strips as thin as float noise: only the total area can show them.
-obj('E2E_UvHairline', [(0, 0, 1, 1)] + [(0, 0, 2**-22, 1)] * 512)
-# Controls: one square filling the UV square, and one tiled 2 x 2.
-obj('E2E_UvFull', [(0, 0, 1, 1)])
-obj('E2E_UvTiled', [(0, 0, 2, 2)])
-# Two copies of four texels of a 4K map, alone and beside a face without
-# numbers, and a fold beside one.
-tiny = (0, 0, 2**-11, 2**-11)
-obj('E2E_UvTiny', [tiny, tiny])
-for name, squares, joined in [('E2E_UvTinyDirty', [tiny, tiny, tiny], ()),
-                              ('E2E_UvFoldDirty', [(0, 0, 0.25, 0.25), (0.25, 0, 0, 0.25), tiny], (1,))]:
-    layer = obj(name, squares, joined=joined)
-    for c in range(8, 12):
-        layer.data[c].uv = (float('nan'), 0)
-# Three copies of one square, the second mirrored onto the first.
-obj('E2E_UvStacked', [(0.1, 0.1, 0.3, 0.3), (0.3, 0.1, 0.1, 0.3), (0.1, 0.1, 0.3, 0.3)])
-# Two copies of a large square: 162% of the UV square in all.
-obj('E2E_UvStackedBig', [(0.05, 0.05, 0.95, 0.95), (0.05, 0.05, 0.95, 0.95)])
-# Eight copies of one square: 28 overlapping pairs, more than a list shows.
-obj('E2E_UvCopies', [(0.1, 0.1, 0.3, 0.3)] * 8)
-# Mirrored halves joined along the middle edge, folded onto each other.
-obj('E2E_UvFolded', [(0.1, 0.1, 0.3, 0.3), (0.3, 0.1, 0.1, 0.3)], joined=(1,))
-# An island folded twice over u 0-0.125, and an island over u 0-0.25.
-obj('E2E_UvFoldVsRect', [(0, 0, 0.125, 0.5), (0.125, 0, 0, 0.5), (0, 0, 0.25, 0.5)], joined=(1,))
-# Three quads flat, three piled on the third: four layers.
-obj('E2E_UvPile', [(0, 0, 0.1, 0.1), (0.1, 0, 0.2, 0.1), (0.2, 0, 0.3, 0.1),
-                   (0.3, 0, 0.2, 0.1), (0.2, 0, 0.3, 0.1), (0.3, 0, 0.2, 0.1)],
-    joined=(1, 2, 3, 4, 5))
-# Three copies, each 0.0004 to the right of the one before.
-obj('E2E_UvNear', [(0.1, 0.1, 0.6, 0.6), (0.1004, 0.1, 0.6004, 0.6), (0.1008, 0.1, 0.6008, 0.6)])
-# A square and a bow-tie quad on its right edge (one island), and a copy
-# of the square. Either diagonal of the bow tie overlaps 1/64.
-obj('E2E_UvBowTie', [(0, 0, 0.25, 0.25), (0, 0, 0, 0), (0, 0, 0.25, 0.25)], joined=(1,),
-    uvs=[(0, 0), (0.25, 0), (0.25, 0.25), (0, 0.25),
-         (0.25, 0), (0.5, 0.25), (0.5, 0), (0.25, 0.25),
-         (0, 0), (0.25, 0), (0.25, 0.25), (0, 0.25)])
-# Two separate faces with the same concave UV outline (reflex at corner 2).
-# In 3D the first is the same dart (split on its valid 0-2 diagonal); the
-# second has its reflex corner at 1, so Blender splits it on 1-3, which in
-# UV fills the notch and doubles part of the face.
-dart = [(0, 0), (0.5, 0), (0.125, 0.125), (0, 0.5)]
-obj('E2E_UvConcave', [(0, 0, 0, 0), (0, 0, 0, 0)], uvs=dart + dart,
-    at={0: [(x, y, 0) for x, y in dart],
-        1: [(x + 2, y, 0) for x, y in dart[3:] + dart[:3]]})
-# A copy of the first quad of an island whose second quad has no numbers.
-dirty = obj('E2E_UvDirty', [(0.1, 0.1, 0.3, 0.3), (0.3, 0.1, 0.5, 0.3), (0.1, 0.1, 0.3, 0.3)], joined=(1,))
-for c in (5, 6):
-    dirty.data[c].uv = (float('nan'), 0.1)
-# Thousands of triangles on one spot: more overlapping pairs than the check
-# holds.
-me = D.meshes.new('E2E_UvHeap')
-n = 5000
-me.from_pydata([(i, j, 0) for i in range(n) for j in range(3)], [],
-               [(3 * i, 3 * i + 1, 3 * i + 2) for i in range(n)])
-layer = me.uv_layers.new(name='UVMap')
-for i in range(n):
-    for j, uv in enumerate([(0.1, 0.1), (0.3, 0.1), (0.2, 0.3)]):
-        layer.data[3 * i + j].uv = uv
-C.scene.collection.objects.link(D.objects.new('E2E_UvHeap', me))
-me = D.objects['E2E_UvConcave'].data
-me.calc_loop_triangles()
-[tuple(t.loops) for t in me.loop_triangles]
-"#}),
-    );
-    let audit = |mcp: &mut Mcp, name: &str| {
-        let out = mcp.ok("uv", json!({"objects": [name], "method": "audit"}));
-        let entry = out.data["objects"][0].clone();
-        assert_eq!(entry["object"], name, "{}", out.text);
-        (out.text, entry)
-    };
-    let issues = |entry: &Value| -> Vec<String> {
-        entry["issues"]
-            .as_array()
-            .unwrap_or_else(|| panic!("issues in {entry}"))
-            .iter()
-            .map(|i| i.as_str().unwrap().to_string())
-            .collect()
-    };
-    let close = |v: &Value, want: f64| v.as_f64().is_some_and(|x| (x - want).abs() < 1e-6);
-    // Island pairs and pairwise areas (to 1e-6) of a list, in order.
-    let listed = |v: &Value, key: &str| -> Vec<(Value, f64)> {
-        v.as_array()
-            .map(|a| {
-                a.iter()
-                    .map(|p| {
-                        let area = p["pairwise_area"].as_f64().unwrap_or(f64::NAN);
-                        (p[key].clone(), (area * 1e6).round() / 1e6)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    // Every case is checked before failing, so one run shows them all.
-    let mut failed: Vec<String> = Vec::new();
-    let mut expect = |ok: bool, what: &str, text: &str| {
-        if !ok {
-            failed.push(format!("{what}\n{text}"));
-        }
-    };
-    let advisory = "stacked, mirrored or folded copies can be deliberate";
-
-    // A real overlap, though the UVs cover only 8% of the square.
-    let (text, e) = audit(&mut mcp, "E2E_UvPartial");
-    let o = &e["uv_overlap"];
-    expect(close(&e["coverage"], 0.08), "Partial: coverage", &text);
-    expect(o["complete"] == true, "Partial: complete", &text);
-    expect(o["valid_triangles"] == 4, "Partial: triangles", &text);
-    expect(o["overlapping_pairs"] == 1, "Partial: 1 pair", &text);
-    expect(
-        o["self_overlapping_islands"] == 0,
-        "Partial: no self",
-        &text,
-    );
-    expect(
-        close(&o["pairwise_overlap_area"], 0.02),
-        "Partial: area",
-        &text,
-    );
-    let pairs = listed(&o["pairs"], "islands");
-    expect(
-        pairs.len() == 1 && pairs[0].0 == json!([0, 1]) && (pairs[0].1 - 0.02).abs() < 1e-6,
-        "Partial: pair list",
-        &text,
-    );
-    expect(
-        o["pairs_listed"] == 1 && o["pairs_truncated"] == false && o["list_limit"] == 20,
-        "Partial: list not truncated",
-        &text,
-    );
-    expect(
-        !text.contains("list truncated"),
-        "Partial: no truncation note",
-        &text,
-    );
-    expect(
-        issues(&e)
-            == vec![
-                "UV overlaps: 1 island pair(s); their pairwise overlap areas sum to 2% of the UV square"
-                    .to_string(),
-            ],
-        "Partial: issue text",
-        &text,
-    );
-
-    // Touching edges and corners are clean.
-    let (text, e) = audit(&mut mcp, "E2E_UvTouch");
-    let o = &e["uv_overlap"];
-    expect(e["islands"] == 4, "Touch: islands", &text);
-    expect(o["complete"] == true, "Touch: complete", &text);
-    expect(o["overlapping_pairs"] == 0, "Touch: no pair", &text);
-    expect(o["self_overlapping_islands"] == 0, "Touch: no self", &text);
-    expect(o["pairwise_overlap_area"] == 0.0, "Touch: zero area", &text);
-    expect(
-        o["pairs"] == json!([]) && o["self_overlaps"] == json!([]),
-        "Touch: empty lists",
-        &text,
-    );
-    expect(issues(&e).is_empty(), "Touch: no issues", &text);
-    expect(
-        !text.contains("overlap") && !text.contains(advisory),
-        "Touch: clean text",
-        &text,
-    );
-
-    // Real stacks of faces thinner than the edge tolerance.
-    let hint = "UV area above 1: tiling or overlaps".to_string();
-    let strip = 2f64.powi(-19);
-    let near = |v: &Value, want: f64| v.as_f64().is_some_and(|x| (x - want).abs() < want * 0.01);
-    let (text, e) = audit(&mut mcp, "E2E_UvThin");
-    let o = &e["uv_overlap"];
-    expect(o["complete"] == true, "Thin: complete", &text);
-    expect(o["overlapping_pairs"] == 2080, "Thin: every pair", &text);
-    expect(
-        near(&o["pairwise_overlap_area"], 2080.0 * strip),
-        "Thin: area",
-        &text,
-    );
-    expect(
-        !issues(&e).contains(&hint),
-        "Thin: explained, no area hint",
-        &text,
-    );
-    let (text, e) = audit(&mut mcp, "E2E_UvThinInside");
-    let o = &e["uv_overlap"];
-    expect(o["overlapping_pairs"] == 1, "ThinInside: pair", &text);
-    expect(
-        near(&o["pairs"][0]["pairwise_area"], 0.75 * strip),
-        "ThinInside: area",
-        &text,
-    );
-
-    // Area above 1 inside the square that no found overlap explains keeps
-    // the area hint; a full square and a tiled one do not get it.
-    let (text, e) = audit(&mut mcp, "E2E_UvHairline");
-    let o = &e["uv_overlap"];
-    expect(o["complete"] == true, "Hairline: complete", &text);
-    expect(
-        o["overlapping_pairs"] == 0,
-        "Hairline: too thin to measure",
-        &text,
-    );
-    expect(
-        issues(&e) == vec![hint.clone()],
-        "Hairline: area hint",
-        &text,
-    );
-    let (text, e) = audit(&mut mcp, "E2E_UvFull");
-    expect(issues(&e).is_empty(), "Full: clean", &text);
-    let (text, e) = audit(&mut mcp, "E2E_UvTiled");
-    expect(
-        issues(&e) == vec!["1 of 1 islands outside 0-1".to_string()],
-        "Tiled: outside only",
-        &text,
-    );
-
-    // Tiny areas stay above zero in the data. An incomplete scan bounds the
-    // counts from below and calls the area approximate.
-    let texels = 2f64.powi(-22);
-    for (name, complete, issue) in [
-        (
-            "E2E_UvTiny",
-            true,
-            "UV overlaps: 1 island pair(s); their pairwise overlap areas sum to <0.001% of the UV square",
-        ),
-        (
-            "E2E_UvTinyDirty",
-            false,
-            "UV overlaps: at least 1 island pair(s); their pairwise overlap areas found so far sum to approximately <0.001% of the UV square",
-        ),
-    ] {
-        let (text, e) = audit(&mut mcp, name);
-        let o = &e["uv_overlap"];
-        expect(
-            o["complete"] == complete,
-            &format!("{name}: complete"),
-            &text,
-        );
-        expect(o["overlapping_pairs"] == 1, &format!("{name}: pair"), &text);
-        expect(
-            near(&o["pairs"][0]["pairwise_area"], texels),
-            &format!("{name}: pair area"),
-            &text,
-        );
-        expect(
-            near(&o["pairwise_overlap_area"], texels),
-            &format!("{name}: total area"),
-            &text,
-        );
-        expect(
-            issues(&e).contains(&issue.to_string()),
-            &format!("{name}: issue"),
-            &text,
-        );
-    }
-    let (text, e) = audit(&mut mcp, "E2E_UvFoldDirty");
-    expect(
-        issues(&e).contains(
-            &"at least 1 UV island(s) overlap themselves; pairwise overlap areas found so far sum to approximately 6.25% of the UV square"
-                .to_string(),
-        ),
-        "FoldDirty: issue",
-        &text,
-    );
-
-    // Exact and mirrored copies are overlaps: three pairs of 4%, pairwise
-    // 12% though they share one 4% square. The advisory says stacking can
-    // be meant; it does not exempt them.
-    let (text, e) = audit(&mut mcp, "E2E_UvStacked");
-    let o = &e["uv_overlap"];
-    expect(o["complete"] == true, "Stacked: complete", &text);
-    expect(o["overlapping_pairs"] == 3, "Stacked: 3 pairs", &text);
-    expect(
-        close(&o["pairwise_overlap_area"], 0.12),
-        "Stacked: pairwise 12%",
-        &text,
-    );
-    expect(e["flipped_faces"] == 1, "Stacked: mirrored face", &text);
-    expect(
-        issues(&e).contains(
-            &"UV overlaps: 3 island pair(s); their pairwise overlap areas sum to 12% of the UV square"
-                .to_string(),
-        ),
-        "Stacked: issue",
-        &text,
-    );
-    expect(text.contains(advisory), "Stacked: advisory", &text);
-    expect(
-        e["notes"].as_array().is_some_and(|n| {
-            n.iter()
-                .any(|s| s.as_str().is_some_and(|s| s.contains(advisory)))
-        }),
-        "Stacked: advisory in notes",
-        &text,
-    );
-
-    // More overlaps than a list holds, fully compared: the counts and
-    // totals cover all 28, the list shows 20 and says it is cut.
-    let (text, e) = audit(&mut mcp, "E2E_UvCopies");
-    let o = &e["uv_overlap"];
-    expect(o["complete"] == true, "Copies: complete", &text);
-    expect(
-        o["overlapping_pairs"] == 28,
-        "Copies: 28 pairs counted",
-        &text,
-    );
-    expect(
-        close(&o["pairwise_overlap_area"], 28.0 * 0.04),
-        "Copies: total of all 28",
-        &text,
-    );
-    expect(
-        o["pairs"].as_array().map(Vec::len) == Some(20),
-        "Copies: 20 listed",
-        &text,
-    );
-    expect(
-        o["pairs_listed"] == 20 && o["pairs_truncated"] == true,
-        "Copies: truncated flag",
-        &text,
-    );
-    expect(
-        o["self_overlaps_truncated"] == false,
-        "Copies: self list whole",
-        &text,
-    );
-    expect(
-        text.contains(
-            "list truncated: shows the 20 largest of 28 overlapping island pairs; all 28 count in the totals"
-        ),
-        "Copies: truncation note",
-        &text,
-    );
-    expect(
-        issues(&e)
-            .iter()
-            .any(|i| i.starts_with("UV overlaps: 28 island pair(s)"))
-            && !issues(&e)
-                .iter()
-                .any(|i| i.starts_with("UV overlap check incomplete")),
-        "Copies: all counted, not incomplete",
-        &text,
-    );
-    expect(
-        !text.contains("every overlap above is still listed"),
-        "Copies: no claim that the cut list is whole",
-        &text,
-    );
-
-    // Above unit area and fully compared: the overlap itself is the
-    // finding, so the old area-only hint is not added.
-    let (text, e) = audit(&mut mcp, "E2E_UvStackedBig");
-    let o = &e["uv_overlap"];
-    expect(close(&e["coverage"], 1.62), "StackedBig: coverage", &text);
-    expect(o["complete"] == true, "StackedBig: complete", &text);
-    expect(
-        listed(&o["pairs"], "islands") == vec![(json!([0, 1]), 0.81)],
-        "StackedBig: pair",
-        &text,
-    );
-    expect(
-        !issues(&e).iter().any(|i| i.starts_with("UV area above 1")),
-        "StackedBig: no area-only hint",
-        &text,
-    );
-
-    // Folded mirror halves overlap themselves.
-    let (text, e) = audit(&mut mcp, "E2E_UvFolded");
-    let o = &e["uv_overlap"];
-    expect(e["islands"] == 1, "Folded: 1 island", &text);
-    expect(o["overlapping_pairs"] == 0, "Folded: no pair", &text);
-    expect(
-        listed(&o["self_overlaps"], "island") == vec![(json!(0), 0.04)],
-        "Folded: self overlap 4%",
-        &text,
-    );
-    expect(
-        issues(&e).contains(
-            &"1 UV island(s) overlap themselves; pairwise overlap areas sum to 4% of the UV square"
-                .to_string(),
-        ),
-        "Folded: issue",
-        &text,
-    );
-    expect(text.contains(advisory), "Folded: advisory", &text);
-
-    // Mixed folds, piles, near copies, bow ties and concave faces.
-    let (text, e) = audit(&mut mcp, "E2E_UvFoldVsRect");
-    let o = &e["uv_overlap"];
-    expect(
-        listed(&o["pairs"], "islands") == vec![(json!([0, 2]), 0.125)],
-        "FoldVsRect: pair 0-2",
-        &text,
-    );
-    expect(
-        listed(&o["self_overlaps"], "island") == vec![(json!(0), 0.0625)],
-        "FoldVsRect: fold",
-        &text,
-    );
-    let (text, e) = audit(&mut mcp, "E2E_UvPile");
-    expect(
-        listed(&e["uv_overlap"]["self_overlaps"], "island") == vec![(json!(0), 0.06)],
-        "Pile: six layer pairs of 1%",
-        &text,
-    );
-    let (text, e) = audit(&mut mcp, "E2E_UvNear");
-    expect(
-        e["uv_overlap"]["overlapping_pairs"] == 3,
-        "Near: 3 pairs",
-        &text,
-    );
-    let (text, e) = audit(&mut mcp, "E2E_UvBowTie");
-    let o = &e["uv_overlap"];
-    expect(
-        listed(&o["pairs"], "islands") == vec![(json!([0, 2]), 0.0625)],
-        "BowTie: copied square",
-        &text,
-    );
-    expect(
-        listed(&o["self_overlaps"], "island") == vec![(json!(0), 0.015625)],
-        "BowTie: bow tie",
-        &text,
-    );
-    let (text, e) = audit(&mut mcp, "E2E_UvConcave");
-    let o = &e["uv_overlap"];
-    expect(
-        listed(&o["pairs"], "islands") == vec![(json!([0, 1]), 0.0625)],
-        "Concave: matched faces",
-        &text,
-    );
-    expect(
-        listed(&o["self_overlaps"], "island") == vec![(json!(1), 0.0625)],
-        "Concave: bad split",
-        &text,
-    );
-
-    // Unchecked faces: incomplete, and the copy is still reported.
-    let (text, e) = audit(&mut mcp, "E2E_UvDirty");
-    let o = &e["uv_overlap"];
-    expect(o["complete"] == false, "Dirty: incomplete", &text);
-    expect(
-        o["unchecked_triangles"] == 1 || o["unchecked_triangles"] == 2,
-        "Dirty: unchecked",
-        &text,
-    );
-    expect(
-        listed(&o["pairs"], "islands") == vec![(json!([0, 2]), 0.04)],
-        "Dirty: copy reported",
-        &text,
-    );
-    expect(
-        issues(&e)
-            .iter()
-            .any(|i| i.starts_with("UV overlaps: at least 1 island pair(s)")),
-        "Dirty: at least",
-        &text,
-    );
-    expect(
-        issues(&e).iter().any(|i| {
-            i.starts_with("UV overlap check incomplete: ")
-                && i.ends_with("triangle(s) with non-finite UVs not checked")
-        }),
-        "Dirty: incomplete issue",
-        &text,
-    );
-
-    // More overlapping pairs than the check holds: stopped and said so,
-    // with what was found kept and marked as a lower bound.
-    let (text, e) = audit(&mut mcp, "E2E_UvHeap");
-    let o = &e["uv_overlap"];
-    expect(o["complete"] == false, "Heap: incomplete", &text);
-    expect(
-        o["incomplete_reason"] == "stopped at 200000 overlapping island pairs (limit 200000)",
-        "Heap: reason",
-        &text,
-    );
-    expect(o["overlapping_pairs"] == 200000, "Heap: pairs kept", &text);
-    expect(
-        o["pairs"].as_array().map(Vec::len) == Some(20),
-        "Heap: list capped",
-        &text,
-    );
-    // Both apply here, and are told apart: a cut list and a stopped scan.
-    expect(o["pairs_truncated"] == true, "Heap: truncated flag", &text);
-    expect(
-        text.contains("shows the 20 largest of 200000 overlapping island pairs"),
-        "Heap: truncation note",
-        &text,
-    );
-    let found = issues(&e);
-    expect(
-        found
-            .iter()
-            .any(|i| i.starts_with("UV overlaps: at least 200000 island pair(s)")),
-        "Heap: at least",
-        &text,
-    );
-    expect(
-        found.contains(&"UV area above 1: tiling or overlaps".to_string()),
-        "Heap: area hint kept when incomplete",
-        &text,
-    );
-    mcp.ok("session", json!({"action": "close"}));
-    assert!(
-        failed.is_empty(),
-        "{} failed:\n{}",
-        failed.len(),
-        failed.join("\n---\n")
-    );
-}
-
 /// A private home for one test: the servers and Blenders it starts get it
 /// through their own environment only, so their discovery folder holds just
 /// what this test makes, whatever runs beside it. Removed on drop.
@@ -10385,13 +12609,13 @@ fn busy_socket(
 
 /// Named checks, reported together so one run shows every result.
 #[derive(Default)]
-struct Checks {
+struct SessionChecks {
     passed: Vec<String>,
     failed: Vec<String>,
     not_run: Vec<String>,
 }
 
-impl Checks {
+impl SessionChecks {
     fn check(&mut self, name: &str, ok: bool, detail: impl std::fmt::Display) {
         if ok {
             self.passed.push(name.to_string());
@@ -10467,7 +12691,7 @@ fn claims_absence(text: &str) -> bool {
 #[test]
 #[ignore = "needs Blender installed"]
 fn session_list_tells_live_instances_from_stale_files() {
-    let mut checks = Checks::default();
+    let mut checks = SessionChecks::default();
     let home = Home::new("tells");
     let mut host = home.mcp();
     let launched = host.ok("session", json!({"action": "launch", "headless": true}));
@@ -10617,7 +12841,7 @@ fn session_list_tells_live_instances_from_stale_files() {
 #[test]
 #[ignore = "needs Blender installed"]
 fn session_list_never_calls_unchecked_instances_dead() {
-    let mut checks = Checks::default();
+    let mut checks = SessionChecks::default();
     // The verdict covers every record in the folder, so the observer gets a
     // folder that holds only what this test plants.
     let home = Home::new("unchecked");
@@ -10659,7 +12883,7 @@ fn session_list_never_calls_unchecked_instances_dead() {
     let busy = Some(busy_socket(&mut odd, exited_pid()));
     #[cfg(not(windows))]
     let busy: Option<(std::path::PathBuf, ())> = None;
-    let unchecked = |checks: &mut Checks, observer: &mut Mcp, stage: &str, n: usize| {
+    let unchecked = |checks: &mut SessionChecks, observer: &mut Mcp, stage: &str, n: usize| {
         let listed = Listed::of(observer);
         let statuses: Vec<Value> = listed.data["instances"]
             .as_array()
@@ -10831,7 +13055,7 @@ fn deny_read(path: &std::path::Path) -> Option<Box<dyn std::any::Any>> {
 #[test]
 #[ignore = "needs Blender installed"]
 fn session_probe_leaves_an_unconnected_headless_blender_running() {
-    let mut checks = Checks::default();
+    let mut checks = SessionChecks::default();
     // Its own folder: an unrelated Blender cannot be found or probed here.
     let home = Home::new("idle");
     // A launch puts this build's bridge where Blender can load it.
@@ -11846,1701 +14070,6 @@ fn render_outputs_report_decoded_pixel_hashes() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(failed.is_empty(), "failed checks: {failed:#?}");
-}
-
-/// A new private folder under the temp folder, removed with its contents when
-/// dropped. Creating it fails if the name is taken, so nothing that was there
-/// before is used or removed.
-struct TestDir(std::path::PathBuf);
-
-impl TestDir {
-    fn new(tag: &str) -> Self {
-        use std::hash::{BuildHasher, Hasher};
-        let nonce = std::collections::hash_map::RandomState::new()
-            .build_hasher()
-            .finish();
-        let dir = std::env::temp_dir().join(format!(
-            "bmcp_e2e_{tag}_{}_{nonce:016x}",
-            std::process::id()
-        ));
-        #[allow(unused_mut)]
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&dir).expect("a new test folder");
-        TestDir(dir)
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Named checks that are all recorded, so one run lists every failure.
-#[derive(Default)]
-struct ImportChecks {
-    passed: Vec<String>,
-    failed: Vec<Value>,
-}
-
-impl ImportChecks {
-    fn add(&mut self, name: &str, ok: bool, detail: String) {
-        if ok {
-            self.passed.push(name.into());
-        } else {
-            self.failed.push(json!({"check": name, "detail": detail}));
-        }
-    }
-
-    fn finish(self, tag: &str) {
-        let total = self.passed.len() + self.failed.len();
-        let report = json!({"total": total, "passed": self.passed, "failed": self.failed});
-        println!("{tag} {report}");
-        assert!(self.failed.is_empty(), "{report}");
-    }
-}
-
-/// Memberships by identity: whether an object or collection is in the scene is
-/// reachability from the active scene's collection, not a name. `active_path`
-/// tells apart the places of a collection that is linked more than once.
-fn import_state(mcp: &mut Mcp) -> Value {
-    let out = mcp.ok(
-        "exec",
-        json!({"code": r##"import json
-sc = C.scene
-vl = C.view_layer
-objs_in = {o.as_pointer() for o in sc.collection.all_objects}
-colls_in = {c.as_pointer() for c in sc.collection.children_recursive}
-def names(xs): return sorted(x.name for x in xs)
-def active_path():
-    stack = [(vl.layer_collection, [])]
-    while stack:
-        lc, path = stack.pop()
-        if lc.as_pointer() == vl.active_layer_collection.as_pointer(): return path
-        stack.extend((k, path + [k.name]) for k in lc.children)
-print('STATE', json.dumps({
-    'scene': sc.name,
-    'objects': {o.name: [names(o.users_collection), o.parent.name if o.parent else None,
-                         o.as_pointer() in objs_in] for o in D.objects},
-    'collections': {c.name: [names(c.children), names(c.objects), c.as_pointer() in colls_in]
-                    for c in D.collections},
-    'root': [names(sc.collection.children), names(sc.collection.objects)],
-    'scenes': {s.name: [names(s.collection.all_objects), names(s.collection.children_recursive)]
-               for s in D.scenes},
-    'selected': sorted(o.name for o in vl.objects if o.select_get()),
-    'active': vl.objects.active.name if vl.objects.active else None,
-    'active_coll': vl.active_layer_collection.name,
-    'active_path': active_path(),
-}))"##}),
-    );
-    let line = out.text.lines().find_map(|l| l.split_once("STATE "));
-    serde_json::from_str(line.map_or("null", |(_, j)| j)).unwrap_or(Value::Null)
-}
-
-fn import_reset(mcp: &mut Mcp) {
-    mcp.ok("file", json!({"action": "new", "discard_changes": true}));
-    mcp.ok(
-        "exec",
-        json!({"code": "for o in list(D.objects): D.objects.remove(o)\n\
-                        for c in list(D.collections): D.collections.remove(c)"}),
-    );
-}
-
-#[test]
-#[ignore = "needs Blender installed"]
-fn import_puts_other_formats_into_the_requested_collection() {
-    let dir = TestDir::new("import");
-    let path = |name: &str| dir.0.join(name).to_string_lossy().replace('\\', "/");
-    let mut mcp = Mcp::start();
-    mcp.ok(
-        "session",
-        json!({"action": "launch", "headless": true, "factory_startup": true}),
-    );
-    let mut checks = ImportChecks::default();
-    let exec = |mcp: &mut Mcp, code: &str| mcp.ok("exec", json!({"code": code})).text;
-    // Objects (collections, parent), collections (children | objects) and the
-    // scene's top-level collections, as one JSON line.
-    let state = |mcp: &mut Mcp| -> Value {
-        let out = exec(
-            mcp,
-            "import json\n\
-             def names(xs): return sorted(x.name for x in xs)\n\
-             print('STATE', json.dumps({\
-             'objects': {o.name: [names(o.users_collection), o.parent.name if o.parent else None] for o in D.objects},\
-             'collections': {c.name: [names(c.children), names(c.objects)] for c in D.collections},\
-             'scene': [names(C.scene.collection.children), names(C.scene.collection.objects)]}))",
-        );
-        let line = out
-            .lines()
-            .find_map(|l| l.split_once("STATE "))
-            .map(|(_, j)| j);
-        serde_json::from_str(line.unwrap_or("null")).unwrap_or(Value::Null)
-    };
-    let users = |st: &Value, obj: &str| st["objects"][obj][0].clone();
-    let parent = |st: &Value, obj: &str| st["objects"][obj][1].clone();
-
-    // Fixture: a parent empty with a child mesh, and a library .blend with a
-    // collection that is later linked (not editable).
-    exec(
-        &mut mcp,
-        "for o in list(D.objects): D.objects.remove(o)\n\
-         root = D.objects.new('Imp_Root', None)\n\
-         C.scene.collection.objects.link(root)\n\
-         m = D.meshes.new('Imp_Mesh')\n\
-         m.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])\n\
-         child = D.objects.new('Imp_Child', m)\n\
-         C.scene.collection.objects.link(child)\n\
-         child.parent = root\n\
-         shelf = D.collections.new('Shelf')\n\
-         C.scene.collection.children.link(shelf)",
-    );
-    mcp.ok(
-        "file",
-        json!({"action": "save_as", "path": path("lib.blend")}),
-    );
-    for ext in ["glb", "fbx", "obj", "usda"] {
-        mcp.ok(
-            "file",
-            json!({"action": "export", "path": path(&format!("fx.{ext}")), "objects": ["Imp_*"]}),
-        );
-    }
-    std::fs::write(
-        dir.0.join("fx.svg"),
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\">\
-         <rect x=\"1\" y=\"1\" width=\"3\" height=\"3\"/><circle cx=\"7\" cy=\"7\" r=\"2\"/></svg>",
-    )
-    .unwrap();
-    std::fs::write(dir.0.join("bad.glb"), b"not a gltf file").unwrap();
-    std::fs::write(dir.0.join("fx.xyz"), b"unknown").unwrap();
-
-    // A fresh scene with an object in an existing collection and an existing
-    // destination that already holds an object.
-    mcp.ok("file", json!({"action": "new", "discard_changes": true}));
-    exec(
-        &mut mcp,
-        "for o in list(D.objects): D.objects.remove(o)\n\
-         for c in list(D.collections): D.collections.remove(c)\n\
-         ex = D.collections.new('Existing')\n\
-         C.scene.collection.children.link(ex)\n\
-         ex.objects.link(D.objects.new('Keep', None))\n\
-         props = D.collections.new('Props')\n\
-         C.scene.collection.children.link(props)\n\
-         props.objects.link(D.objects.new('Old_Prop', None))",
-    );
-
-    // Engine behaviour this change builds on: the SVG importer always makes a
-    // collection of its own, and an import without `collection` keeps the
-    // importer's placement and reply.
-    let svg_default = mcp.call("file", json!({"action": "import", "path": path("fx.svg")}));
-    let st = state(&mut mcp);
-    let svg_coll = st["collections"]["fx.svg"].clone();
-    checks.add(
-        "engine_svg_import_makes_its_own_collection",
-        !svg_default.error
-            && st["scene"][0]
-                .as_array()
-                .is_some_and(|s| s.contains(&json!("fx.svg")))
-            && svg_coll[1].as_array().is_some_and(|o| o.len() == 2),
-        format!("{} {st}", svg_default.text),
-    );
-    checks.add(
-        "default_import_reply_unchanged",
-        // The server appends a list of scene changes after the bridge's line.
-        svg_default.text.lines().next() == Some(format!("Imported {}.", path("fx.svg")).as_str()),
-        svg_default.text.clone(),
-    );
-    exec(
-        &mut mcp,
-        "c = D.collections['fx.svg']\n\
-         for o in list(c.objects): D.objects.remove(o)\n\
-         D.collections.remove(c)",
-    );
-
-    // glTF into a new collection: both objects there only, hierarchy kept,
-    // existing objects untouched.
-    let glb = mcp.call(
-        "file",
-        json!({"action": "import", "path": path("fx.glb"), "collection": "Imported"}),
-    );
-    let st = state(&mut mcp);
-    checks.add(
-        "glb_into_new_collection",
-        !glb.error
-            && users(&st, "Imp_Root") == json!(["Imported"])
-            && users(&st, "Imp_Child") == json!(["Imported"]),
-        format!("{} {st}", glb.text),
-    );
-    checks.add(
-        "glb_new_collection_linked_in_scene",
-        st["scene"][0]
-            .as_array()
-            .is_some_and(|s| s.contains(&json!("Imported"))),
-        st["scene"].to_string(),
-    );
-    checks.add(
-        "glb_hierarchy_kept",
-        parent(&st, "Imp_Child") == json!("Imp_Root") && parent(&st, "Imp_Root").is_null(),
-        st["objects"].to_string(),
-    );
-    checks.add(
-        "glb_existing_objects_untouched",
-        users(&st, "Keep") == json!(["Existing"]) && users(&st, "Old_Prop") == json!(["Props"]),
-        st["objects"].to_string(),
-    );
-    checks.add(
-        "glb_reply_names_objects_and_collection",
-        glb.data["collection"] == json!("Imported")
-            && glb.data["created"] == json!(true)
-            && glb.data["objects"] == json!(["Imp_Child", "Imp_Root"])
-            && glb.text.contains("Imported 2 object(s)"),
-        format!("{} {}", glb.text, glb.data),
-    );
-
-    // FBX into an existing collection: added next to what it holds, no
-    // second collection of that name.
-    let fbx = mcp.call(
-        "file",
-        json!({"action": "import", "path": path("fx.fbx"), "collection": "Props"}),
-    );
-    let st = state(&mut mcp);
-    let fbx_new: Vec<String> = st["objects"]
-        .as_object()
-        .map(|m| {
-            m.keys()
-                .filter(|k| k.starts_with("Imp_") && k.contains('.'))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-    checks.add(
-        "fbx_into_existing_collection",
-        !fbx.error
-            && fbx_new.len() == 2
-            && fbx_new.iter().all(|o| users(&st, o) == json!(["Props"]))
-            && st["collections"]["Props"][1]
-                .as_array()
-                .is_some_and(|o| o.contains(&json!("Old_Prop")) && o.len() == 3),
-        format!("{} {fbx_new:?} {st}", fbx.text),
-    );
-    checks.add(
-        "fbx_reply_lists_the_new_objects",
-        fbx.data["objects"].as_array().is_some_and(|o| {
-            let mut got: Vec<String> = o
-                .iter()
-                .filter_map(|n| n.as_str().map(String::from))
-                .collect();
-            got.sort();
-            let mut want = fbx_new.clone();
-            want.sort();
-            got == want
-        }),
-        format!("{} {fbx_new:?}", fbx.data),
-    );
-    checks.add(
-        "fbx_hierarchy_kept",
-        fbx_new.len() == 2
-            && fbx_new.iter().any(|o| {
-                let p = parent(&st, o);
-                p.as_str().is_some_and(|p| fbx_new.contains(&p.to_string()))
-            }),
-        st["objects"].to_string(),
-    );
-    checks.add(
-        "fbx_no_duplicate_collection",
-        st["collections"]
-            .as_object()
-            .is_some_and(|m| m.keys().filter(|k| k.starts_with("Props")).count() == 1)
-            && fbx.data["created"] == json!(false),
-        format!("{} {}", fbx.data, st["collections"]),
-    );
-    checks.add(
-        "earlier_import_untouched",
-        users(&st, "Imp_Root") == json!(["Imported"])
-            && users(&st, "Imp_Child") == json!(["Imported"]),
-        st["objects"].to_string(),
-    );
-
-    // SVG: the importer's own collection moves under the requested one, with
-    // its curves inside it.
-    let svg = mcp.call(
-        "file",
-        json!({"action": "import", "path": path("fx.svg"), "collection": "Vectors"}),
-    );
-    let st = state(&mut mcp);
-    let vectors = st["collections"]["Vectors"].clone();
-    let inner = vectors[0][0].as_str().unwrap_or("").to_string();
-    checks.add(
-        "svg_collection_nested_in_requested",
-        !svg.error
-            && vectors[0].as_array().is_some_and(|c| c.len() == 1)
-            && vectors[1].as_array().is_some_and(|o| o.is_empty())
-            && inner.starts_with("fx.svg")
-            && st["collections"][&inner][1]
-                .as_array()
-                .is_some_and(|o| o.len() == 2)
-            && !st["scene"][0]
-                .as_array()
-                .is_some_and(|s| s.contains(&json!(inner))),
-        format!("{} {st}", svg.text),
-    );
-    checks.add(
-        "svg_reply_counts_nested_objects",
-        svg.data["objects"].as_array().is_some_and(|o| o.len() == 2)
-            && svg.data["collections"] == json!([inner]),
-        svg.data.to_string(),
-    );
-
-    // USD with the importer's own collection option: that collection moves
-    // under the requested one, object parents kept.
-    let usd = mcp.call(
-        "file",
-        json!({"action": "import", "path": path("fx.usda"), "collection": "Stage",
-               "options": {"create_collection": true}}),
-    );
-    let st = state(&mut mcp);
-    let stage = st["collections"]["Stage"].clone();
-    let inner = stage[0][0].as_str().unwrap_or("").to_string();
-    let usd_objs: Vec<String> = usd.data["objects"]
-        .as_array()
-        .map(|o| {
-            o.iter()
-                .filter_map(|n| n.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    checks.add(
-        "usd_option_collection_nested_in_requested",
-        !usd.error
-            && stage[0].as_array().is_some_and(|c| c.len() == 1)
-            && stage[1].as_array().is_some_and(|o| o.is_empty())
-            && !inner.is_empty()
-            && !st["scene"][0]
-                .as_array()
-                .is_some_and(|s| s.contains(&json!(inner)))
-            && usd_objs.len() == 2
-            && usd_objs.iter().all(|o| users(&st, o) == json!([inner])),
-        format!("{} {} {st}", usd.text, usd.data),
-    );
-    checks.add(
-        "usd_hierarchy_kept",
-        usd_objs.iter().any(|o| {
-            parent(&st, o)
-                .as_str()
-                .is_some_and(|p| usd_objs.contains(&p.to_string()))
-        }),
-        st["objects"].to_string(),
-    );
-
-    // OBJ into the scene's own collection.
-    let obj = mcp.call(
-        "file",
-        json!({"action": "import", "path": path("fx.obj"), "collection": "Scene Collection"}),
-    );
-    let st = state(&mut mcp);
-    checks.add(
-        "obj_into_scene_collection",
-        !obj.error
-            && obj.data["created"] == json!(false)
-            && obj.data["objects"].as_array().is_some_and(|o| {
-                o.len() == 1
-                    && o.iter().all(|n| {
-                        users(&st, n.as_str().unwrap_or("")) == json!(["Scene Collection"])
-                    })
-            }),
-        format!("{} {} {st}", obj.text, obj.data),
-    );
-
-    // Link the library collection, then refusals: each leaves the scene as it was.
-    mcp.ok(
-        "file",
-        json!({"action": "import", "path": path("lib.blend"), "link": true, "collections": ["Shelf"]}),
-    );
-    let long = "c".repeat(256);
-    for (name, args, why) in [
-        ("refuse_link_for_fbx", json!({"link": true}), ".blend"),
-        (
-            "refuse_objects_for_fbx",
-            json!({"objects": ["Imp_Root"]}),
-            ".blend",
-        ),
-        (
-            "refuse_collections_for_fbx",
-            json!({"collections": ["Shelf"]}),
-            ".blend",
-        ),
-        (
-            "refuse_blank_collection",
-            json!({"collection": "  "}),
-            "must name",
-        ),
-        ("refuse_long_collection", json!({"collection": long}), "255"),
-        (
-            "refuse_linked_collection",
-            json!({"collection": "Shelf"}),
-            "linked from a library",
-        ),
-        (
-            "refuse_unknown_option",
-            json!({"collection": "NoOpt", "options": {"bogus": 1}}),
-            "bogus",
-        ),
-    ] {
-        let mut a = json!({"action": "import", "path": path("fx.fbx")});
-        a.as_object_mut()
-            .unwrap()
-            .extend(args.as_object().unwrap().clone());
-        let before = state(&mut mcp);
-        let out = mcp.call("file", a);
-        let after = state(&mut mcp);
-        checks.add(
-            name,
-            out.error && out.text.contains(why) && after == before && !after.is_null(),
-            format!("{} | changed: {}", out.text, after != before),
-        );
-    }
-    let before = state(&mut mcp);
-    let bad = mcp.call(
-        "file",
-        json!({"action": "import", "path": path("bad.glb"), "collection": "ShouldNotExist"}),
-    );
-    let after = state(&mut mcp);
-    checks.add(
-        "failed_import_creates_no_collection",
-        bad.error && after["collections"].get("ShouldNotExist").is_none() && after == before,
-        format!("{} {}", bad.text, after["collections"]),
-    );
-    let ext = mcp.call(
-        "file",
-        json!({"action": "import", "path": path("fx.xyz"), "collection": "Nope"}),
-    );
-    checks.add(
-        "unknown_file_refused",
-        ext.error && state(&mut mcp) == before,
-        ext.text.clone(),
-    );
-
-    // The defaults of the .blend-only arguments, written out, are not refused.
-    for (name, args) in [
-        ("default_blend_arguments_accepted", json!({})),
-        (
-            "default_blend_arguments_accepted_with_collection",
-            json!({"collection": "Imported"}),
-        ),
-    ] {
-        let mut a = json!({"action": "import", "path": path("fx.obj"),
-                           "link": false, "objects": [], "collections": []});
-        a.as_object_mut()
-            .unwrap()
-            .extend(args.as_object().unwrap().clone());
-        let count = |st: &Value| st["objects"].as_object().map_or(0, |o| o.len());
-        let before = state(&mut mcp);
-        let out = mcp.call("file", a);
-        let after = state(&mut mcp);
-        checks.add(
-            name,
-            !out.error && count(&after) == count(&before) + 1,
-            out.text.clone(),
-        );
-    }
-
-    mcp.ok("session", json!({"action": "close"}));
-    checks.finish("IMPORT_CHECKS");
-}
-
-/// Destinations a non-.blend import with `collection` accepts or refuses, and
-/// the memberships, selection and active collection it leaves.
-#[test]
-#[ignore = "needs Blender installed"]
-fn import_collection_refusals_and_memberships() {
-    let dir = TestDir::new("import_dest");
-    let path = |name: &str| dir.0.join(name).to_string_lossy().replace('\\', "/");
-    let mut mcp = Mcp::start();
-    mcp.ok(
-        "session",
-        json!({"action": "launch", "headless": true, "factory_startup": true}),
-    );
-    let mut checks = ImportChecks::default();
-    let exec = |mcp: &mut Mcp, code: &str| mcp.ok("exec", json!({"code": code})).text;
-    let users = |st: &Value, o: &str| st["objects"][o][0].clone();
-    let in_scene = |st: &Value, o: &str| st["objects"][o][2] == json!(true);
-    let coll = |st: &Value, c: &str| st["collections"][c].clone();
-    let added = |before: &Value, after: &Value| -> Vec<String> {
-        let mut v: Vec<String> = after["objects"]
-            .as_object()
-            .map(|m| {
-                m.keys()
-                    .filter(|k| before["objects"].get(k.as_str()).is_none())
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        v.sort();
-        v
-    };
-    // The importer's own selection: what it selects, and whether the active
-    // object is one it made, as a plain import shows it.
-    let selection = |after: &Value, new: &[String]| -> (bool, bool) {
-        let sel = after["selected"].as_array().cloned().unwrap_or_default();
-        let sel: Vec<String> = sel
-            .iter()
-            .filter_map(|s| s.as_str().map(String::from))
-            .collect();
-        let active_new = after["active"]
-            .as_str()
-            .is_some_and(|a| new.iter().any(|n| n == a));
-        (sel == new, active_new)
-    };
-
-    // Fixtures: a parent empty with a child mesh as glb and obj, a library
-    // with a collection, and the stand-in scripts.
-    import_reset(&mut mcp);
-    exec(
-        &mut mcp,
-        "root = D.objects.new('Imp_Root', None)\n\
-         C.scene.collection.objects.link(root)\n\
-         m = D.meshes.new('Imp_Mesh')\n\
-         m.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])\n\
-         child = D.objects.new('Imp_Child', m)\n\
-         C.scene.collection.objects.link(child)\n\
-         child.parent = root\n\
-         shelf = D.collections.new('Shelf')\n\
-         C.scene.collection.children.link(shelf)",
-    );
-    mcp.ok(
-        "file",
-        json!({"action": "save_as", "path": path("lib.blend")}),
-    );
-    for ext in ["glb", "obj"] {
-        mcp.ok(
-            "file",
-            json!({"action": "export", "path": path(&format!("fx.{ext}")), "objects": ["Imp_*"]}),
-        );
-    }
-    std::fs::write(dir.0.join("bad.glb"), b"not a gltf file").unwrap();
-    std::fs::write(
-        dir.0.join("fx.svg"),
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\">\
-         <rect x=\"1\" y=\"1\" width=\"3\" height=\"3\"/><circle cx=\"7\" cy=\"7\" r=\"2\"/></svg>",
-    )
-    .unwrap();
-    // Plain imports set the reference for selection and active object.
-    import_reset(&mut mcp);
-    let before = import_state(&mut mcp);
-    mcp.ok("file", json!({"action": "import", "path": path("fx.glb")}));
-    let after = import_state(&mut mcp);
-    let glb_ref = selection(&after, &added(&before, &after));
-    import_reset(&mut mcp);
-    let before = import_state(&mut mcp);
-    mcp.ok("file", json!({"action": "import", "path": path("fx.obj")}));
-    let after = import_state(&mut mcp);
-    let obj_ref = selection(&after, &added(&before, &after));
-    checks.add(
-        "engine_glb_import_selects_its_objects",
-        glb_ref == (true, true),
-        format!("{glb_ref:?}"),
-    );
-    checks.add(
-        "engine_obj_import_selects_its_objects",
-        obj_ref.0,
-        format!("{obj_ref:?}"),
-    );
-
-    // Destinations outside the active scene, physics collections and NUL
-    // names are refused before anything changes.
-    let refusals: [(&str, &str, &str, &[&str]); 6] = [
-        (
-            "refuse_orphan_destination",
-            "o = D.collections.new('Orphan_Dest')\n\
-             o.objects.link(D.objects.new('Orphan_Old', None))",
-            "Orphan_Dest",
-            &["scene"],
-        ),
-        (
-            "refuse_other_scene_destination",
-            "s = D.scenes.new('Elsewhere')\n\
-             c = D.collections.new('Other_Props')\n\
-             s.collection.children.link(c)\n\
-             c.objects.link(D.objects.new('Other_Obj', None))",
-            "Other_Props",
-            &["'Elsewhere'"],
-        ),
-        (
-            "refuse_other_scene_nested_destination",
-            "s = D.scenes.new('Elsewhere')\n\
-             p = D.collections.new('Other_Parent')\n\
-             s.collection.children.link(p)\n\
-             c = D.collections.new('Other_Child')\n\
-             p.children.link(c)",
-            "Other_Child",
-            &["'Elsewhere'"],
-        ),
-        (
-            "refuse_rigid_body_collection",
-            "bpy.ops.rigidbody.world_add()\n\
-             c = D.collections.new('RBW_Coll')\n\
-             C.scene.collection.children.link(c)\n\
-             c.objects.link(D.objects.new('RBW_Obj', None))\n\
-             C.scene.rigidbody_world.collection = c",
-            "RBW_Coll",
-            &["rigid body", "physics"],
-        ),
-        (
-            "refuse_rigid_body_constraints_collection",
-            "bpy.ops.rigidbody.world_add()\n\
-             c = D.collections.new('RBW_Cons')\n\
-             C.scene.collection.children.link(c)\n\
-             C.scene.rigidbody_world.constraints = c",
-            "RBW_Cons",
-            &["rigid body", "physics"],
-        ),
-        ("refuse_nul_in_name", "pass", "Nul\u{0}Dest", &["NUL"]),
-    ];
-    for (name, setup, dest, why) in refusals {
-        import_reset(&mut mcp);
-        let set = mcp.call("exec", json!({"code": setup}));
-        if set.error {
-            checks.add(name, false, format!("fixture failed: {}", set.text));
-            continue;
-        }
-        let before = import_state(&mut mcp);
-        let out = mcp.call(
-            "file",
-            json!({"action": "import", "path": path("fx.glb"), "collection": dest}),
-        );
-        let after = import_state(&mut mcp);
-        checks.add(
-            name,
-            out.error
-                && why.iter().any(|w| out.text.contains(w))
-                && !out.text.contains("Error:")
-                && after == before
-                && !after.is_null(),
-            format!("{} | unchanged: {}", out.text, after == before),
-        );
-    }
-
-    // An existing nested destination stays where it is.
-    import_reset(&mut mcp);
-    exec(
-        &mut mcp,
-        "p = D.collections.new('Nest_Parent')\n\
-         C.scene.collection.children.link(p)\n\
-         c = D.collections.new('Nest_Child')\n\
-         p.children.link(c)",
-    );
-    let before = import_state(&mut mcp);
-    let out = mcp.call(
-        "file",
-        json!({"action": "import", "path": path("fx.glb"), "collection": "Nest_Child"}),
-    );
-    let after = import_state(&mut mcp);
-    let new = added(&before, &after);
-    checks.add(
-        "nested_destination_keeps_its_parent",
-        !out.error
-            && new.len() == 2
-            && new
-                .iter()
-                .all(|o| users(&after, o) == json!(["Nest_Child"]) && in_scene(&after, o))
-            && coll(&after, "Nest_Parent")[0] == json!(["Nest_Child"])
-            && after["root"] == json!([["Nest_Parent"], []])
-            && out.data["created"] == json!(false)
-            && after["active_coll"] == before["active_coll"],
-        format!("{} {after}", out.text),
-    );
-    checks.add(
-        "nested_destination_selection_as_plain_import",
-        selection(&after, &new) == glb_ref,
-        format!("{:?} vs {glb_ref:?} {after}", selection(&after, &new)),
-    );
-
-    // The active collection, nested, as destination: no unlink/relink, so the
-    // importer's selection and active object survive.
-    import_reset(&mut mcp);
-    exec(
-        &mut mcp,
-        "p = D.collections.new('Act_Parent')\n\
-         C.scene.collection.children.link(p)\n\
-         c = D.collections.new('Act_Dest')\n\
-         p.children.link(c)\n\
-         c.objects.link(D.objects.new('Act_Old', None))\n\
-         C.view_layer.active_layer_collection = \
-         C.view_layer.layer_collection.children['Act_Parent'].children['Act_Dest']",
-    );
-    let before = import_state(&mut mcp);
-    let out = mcp.call(
-        "file",
-        json!({"action": "import", "path": path("fx.glb"), "collection": "Act_Dest"}),
-    );
-    let after = import_state(&mut mcp);
-    let new = added(&before, &after);
-    checks.add(
-        "active_nested_destination_membership",
-        !out.error
-            && new.len() == 2
-            && new
-                .iter()
-                .all(|o| users(&after, o) == json!(["Act_Dest"]) && in_scene(&after, o))
-            && coll(&after, "Act_Parent")[0] == json!(["Act_Dest"])
-            && after["root"] == json!([["Act_Parent"], []])
-            && users(&after, "Act_Old") == json!(["Act_Dest"])
-            && after["active_coll"] == json!("Act_Dest"),
-        format!("{} {after}", out.text),
-    );
-    checks.add(
-        "active_destination_selection_as_plain_import",
-        selection(&after, &new) == glb_ref,
-        format!("{:?} vs {glb_ref:?} {after}", selection(&after, &new)),
-    );
-
-    // The scene collection while it is active, with obj.
-    import_reset(&mut mcp);
-    let before = import_state(&mut mcp);
-    let out = mcp.call(
-        "file",
-        json!({"action": "import", "path": path("fx.obj"), "collection": "Scene Collection"}),
-    );
-    let after = import_state(&mut mcp);
-    let new = added(&before, &after);
-    checks.add(
-        "scene_collection_selection_as_plain_import",
-        !out.error && !new.is_empty() && selection(&after, &new) == obj_ref,
-        format!(
-            "{} {:?} vs {obj_ref:?} {after}",
-            out.text,
-            selection(&after, &new)
-        ),
-    );
-
-    // A new destination other than the active collection: linked before the
-    // old link goes, so the objects never leave the view layer.
-    for (name, file, reference) in [
-        (
-            "new_destination_selection_as_plain_import_glb",
-            "fx.glb",
-            glb_ref,
-        ),
-        (
-            "new_destination_selection_as_plain_import_obj",
-            "fx.obj",
-            obj_ref,
-        ),
-    ] {
-        import_reset(&mut mcp);
-        let before = import_state(&mut mcp);
-        let out = mcp.call(
-            "file",
-            json!({"action": "import", "path": path(file), "collection": "Sel_Dest"}),
-        );
-        let after = import_state(&mut mcp);
-        let new = added(&before, &after);
-        checks.add(
-            name,
-            !out.error
-                && !new.is_empty()
-                && new.iter().all(|o| users(&after, o) == json!(["Sel_Dest"]))
-                && selection(&after, &new) == reference
-                && after["active_coll"] == before["active_coll"],
-            format!(
-                "{} {:?} vs {reference:?} {after}",
-                out.text,
-                selection(&after, &new)
-            ),
-        );
-    }
-
-    // An excluded active collection does not stop an import into a valid
-    // destination.
-    import_reset(&mut mcp);
-    exec(
-        &mut mcp,
-        "x = D.collections.new('Excl')\n\
-         C.scene.collection.children.link(x)\n\
-         lc = C.view_layer.layer_collection.children['Excl']\n\
-         C.view_layer.active_layer_collection = lc\n\
-         lc.exclude = True",
-    );
-    let before = import_state(&mut mcp);
-    let out = mcp.call(
-        "file",
-        json!({"action": "import", "path": path("fx.glb"), "collection": "Excl_Good"}),
-    );
-    let after = import_state(&mut mcp);
-    let new = added(&before, &after);
-    checks.add(
-        "excluded_active_collection_still_imports",
-        !out.error
-            && new.len() == 2
-            && new
-                .iter()
-                .all(|o| users(&after, o) == json!(["Excl_Good"]) && in_scene(&after, o))
-            && coll(&after, "Excl")[1] == json!([])
-            && after["active_coll"] == before["active_coll"],
-        format!("{} {after}", out.text),
-    );
-
-    // A library-linked active collection does not stop it either.
-    import_reset(&mut mcp);
-    mcp.ok(
-        "file",
-        json!({"action": "import", "path": path("lib.blend"), "link": true, "collections": ["Shelf"]}),
-    );
-    let set = mcp.call(
-        "exec",
-        json!({"code": "C.view_layer.active_layer_collection = C.view_layer.layer_collection.children['Shelf']"}),
-    );
-    let before = import_state(&mut mcp);
-    let out = mcp.call(
-        "file",
-        json!({"action": "import", "path": path("fx.glb"), "collection": "Lib_Good"}),
-    );
-    let after = import_state(&mut mcp);
-    let new = added(&before, &after);
-    checks.add(
-        "linked_active_collection_still_imports",
-        !set.error
-            && before["active_coll"] == json!("Shelf")
-            && !out.error
-            && new.len() == 2
-            && new
-                .iter()
-                .all(|o| users(&after, o) == json!(["Lib_Good"]) && in_scene(&after, o))
-            && after["active_coll"] == json!("Shelf"),
-        format!("{} | {} {after}", set.text, out.text),
-    );
-
-    // An excluded destination: the importer cannot use it as the active
-    // collection, nor the linked one, so it imports into the scene collection.
-    exec(
-        &mut mcp,
-        "x = D.collections.new('Excl_Dest')\n\
-         C.scene.collection.children.link(x)\n\
-         C.view_layer.layer_collection.children['Excl_Dest'].exclude = True\n\
-         C.view_layer.active_layer_collection = C.view_layer.layer_collection.children['Shelf']",
-    );
-    let before = import_state(&mut mcp);
-    let out = mcp.call(
-        "file",
-        json!({"action": "import", "path": path("fx.glb"), "collection": "Excl_Dest"}),
-    );
-    let after = import_state(&mut mcp);
-    let new = added(&before, &after);
-    checks.add(
-        "excluded_destination_with_linked_active_collection",
-        before["active_coll"] == json!("Shelf")
-            && !out.error
-            && new.len() == 2
-            && new.iter().all(|o| users(&after, o) == json!(["Excl_Dest"]))
-            && after["root"][1] == json!([])
-            && after["active_coll"] == json!("Shelf"),
-        format!("{} {after}", out.text),
-    );
-
-    let before = import_state(&mut mcp);
-    let out = mcp.call(
-        "file",
-        json!({"action": "import", "path": path("bad.glb"), "collection": "Lib_Bad"}),
-    );
-    let after = import_state(&mut mcp);
-    checks.add(
-        "linked_active_collection_restored_after_failed_import",
-        out.error && after == before && after["active_coll"] == json!("Shelf"),
-        format!("{} | {after}", out.text),
-    );
-
-    // SVG: the requested name is the importer's own collection name.
-    for (name, existing) in [
-        ("svg_name_collision_new", false),
-        ("svg_name_collision_existing", true),
-    ] {
-        import_reset(&mut mcp);
-        if existing {
-            mcp.ok("file", json!({"action": "import", "path": path("fx.svg")}));
-        }
-        let before = import_state(&mut mcp);
-        let out = mcp.call(
-            "file",
-            json!({"action": "import", "path": path("fx.svg"), "collection": "fx.svg"}),
-        );
-        let after = import_state(&mut mcp);
-        let new = added(&before, &after);
-        let inner = out.data["collections"][0]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
-        let old_kept =
-            !existing || before["collections"]["fx.svg"][1] == after["collections"]["fx.svg"][1];
-        checks.add(
-            name,
-            !out.error
-                && out.data["collection"] == json!("fx.svg")
-                && out.data["created"] == json!(!existing)
-                && inner.starts_with("fx.svg.")
-                && coll(&after, "fx.svg")[0] == json!([inner])
-                && after["root"][0] == json!(["fx.svg"])
-                && new.len() == 2
-                && new.iter().all(|o| users(&after, o) == json!([inner]))
-                && old_kept,
-            format!("{} {} {after}", out.text, out.data),
-        );
-    }
-
-    // A collection that the active scene and another scene both hold, or that
-    // is a rigid body world's: what an importer links into it stays there too.
-    import_reset(&mut mcp);
-    exec(
-        &mut mcp,
-        "both = D.collections.new('Both')\n\
-         C.scene.collection.children.link(both)\n\
-         D.scenes.new('Elsewhere').collection.children.link(both)\n\
-         C.view_layer.active_layer_collection = C.view_layer.layer_collection.children['Both']",
-    );
-    let before = import_state(&mut mcp);
-    let out = mcp.call(
-        "file",
-        json!({"action": "import", "path": path("fx.obj"), "collection": "Here_Only"}),
-    );
-    let after = import_state(&mut mcp);
-    let new = added(&before, &after);
-    checks.add(
-        "object_in_a_collection_shared_by_two_scenes_stays_in_both",
-        !out.error
-            && new.len() == 1
-            && users(&after, &new[0]) == json!(["Both", "Here_Only"])
-            && in_scene(&after, &new[0])
-            && after["scenes"]["Elsewhere"] == json!([new, ["Both"]]),
-        format!("{} {after}", out.text),
-    );
-    for attr in ["collection", "constraints"] {
-        import_reset(&mut mcp);
-        exec(
-            &mut mcp,
-            &format!(
-                "bpy.ops.rigidbody.world_add()\n\
-                 sim = D.collections.new('Sim')\n\
-                 C.scene.collection.children.link(sim)\n\
-                 C.scene.rigidbody_world.{attr} = sim\n\
-                 C.view_layer.active_layer_collection = C.view_layer.layer_collection.children['Sim']"
-            ),
-        );
-        let before = import_state(&mut mcp);
-        let out = mcp.call(
-            "file",
-            json!({"action": "import", "path": path("fx.obj"), "collection": "Sim_Dest"}),
-        );
-        let after = import_state(&mut mcp);
-        let new = added(&before, &after);
-        checks.add(
-            &format!("object_in_a_rigid_body_{attr}_collection_stays_in_it"),
-            !out.error
-                && new.len() == 1
-                && users(&after, &new[0]) == json!(["Sim", "Sim_Dest"])
-                && in_scene(&after, &new[0]),
-            format!("{} {after}", out.text),
-        );
-    }
-
-    // A linked collection in two places of the layer tree: the one that was
-    // active is active again, not the other.
-    for (name, active, exclude, file) in [
-        (
-            "first_of_two_active_places_restored",
-            "Place_A",
-            "",
-            "fx.glb",
-        ),
-        (
-            "second_of_two_active_places_restored",
-            "Place_B",
-            "",
-            "fx.glb",
-        ),
-        (
-            "active_place_restored_beside_an_excluded_one",
-            "Place_A",
-            "Place_B",
-            "fx.glb",
-        ),
-        (
-            "active_place_restored_after_failed_import",
-            "Place_A",
-            "",
-            "bad.glb",
-        ),
-    ] {
-        import_reset(&mut mcp);
-        mcp.ok(
-            "file",
-            json!({"action": "import", "path": path("lib.blend"), "link": true, "collections": ["Shelf"]}),
-        );
-        exec(
-            &mut mcp,
-            &format!(
-                "shelf = D.collections['Shelf']\n\
-                 for n in ('Place_A', 'Place_B'):\n    \
-                     p = D.collections.new(n)\n    \
-                     C.scene.collection.children.link(p)\n    \
-                     p.children.link(shelf)\n\
-                 C.scene.collection.children.unlink(shelf)\n\
-                 top = C.view_layer.layer_collection.children\n\
-                 if '{exclude}': top['{exclude}'].children['Shelf'].exclude = True\n\
-                 C.view_layer.active_layer_collection = top['{active}'].children['Shelf']"
-            ),
-        );
-        let before = import_state(&mut mcp);
-        let out = mcp.call(
-            "file",
-            json!({"action": "import", "path": path(file), "collection": "Place_Dest"}),
-        );
-        let after = import_state(&mut mcp);
-        let fails = file == "bad.glb";
-        checks.add(
-            name,
-            before["active_path"] == json!([active, "Shelf"])
-                && after["active_path"] == before["active_path"]
-                && out.error == fails
-                && added(&before, &after).len() == if fails { 0 } else { 2 },
-            format!(
-                "{} {} -> {}",
-                out.text, before["active_path"], after["active_path"]
-            ),
-        );
-    }
-
-    mcp.ok("session", json!({"action": "close"}));
-    checks.finish("IMPORT_DESTINATION_CHECKS");
-}
-
-/// Stands in for the SVG importer. Each file name picks one fixed scenario;
-/// nothing is read from the file. `sys.standin_runs` records what each run
-/// added and the order of all collections, also when the scenario fails.
-const STAND_IN_IMPORTER: &str = r#"
-import os, sys
-sys.standin_runs = []
-def new_coll(name, *parents):
-    c = bpy.data.collections.new(name)
-    for p in parents: p.children.link(c)
-    return c
-def new_obj(name, *holders):
-    o = bpy.data.objects.new(name, None)
-    for h in holders: h.objects.link(o)
-    return o
-def nest(sc):
-    outer = new_coll('Nest_Outer', sc)
-    inner = new_coll('Nest_Inner', outer, sc)
-    new_obj('Nest_A', inner, sc)
-    new_obj('Nest_InLoose', new_coll('Nest_Loose'))
-    new_obj('Nest_Orphan')
-def dual(sc):
-    loose = new_coll('Dual_Loose')
-    a = new_obj('Dual_A', loose, sc)
-    new_obj('Dual_B', new_coll('Dual_Sub', loose, sc)).parent = a
-def many(sc):
-    for i in range(300): new_obj(f'NewObj_{i}', new_coll(f'New_{i}', sc))
-def deep(sc):
-    outer = new_coll('Deep_Outer', sc)
-    new_coll('Deep_Leaf', new_coll('Deep_Mid', outer), sc)
-    new_obj('Deep_Far', bpy.data.collections['Far_Coll'], sc)
-    shared = bpy.data.collections['Shared_Old']
-    outer.children.link(shared)
-    new_obj('Deep_Shared', shared, sc)
-    new_obj('Deep_GrandObj', new_coll('Deep_Grand', shared))
-    new_obj('Deep_Grand2Obj', new_coll('Deep_Grand2', shared, sc))
-def held(sc):
-    olds = [bpy.data.collections[n] for n in ('Held_A', 'Held_B') if n in bpy.data.collections]
-    new_obj('Held_Obj', sc, *olds)
-    new_obj('Held_SubObj', new_coll('Held_Sub', sc, *olds))
-def switch(sc):
-    new_obj('Switch_Obj', sc)
-    vl = bpy.context.view_layer
-    vl.active_layer_collection = vl.layer_collection.children['Place_B'].children['Twice']
-def partial_raise(sc):
-    new_obj('Partial_Obj', new_coll('Partial_Coll', sc))
-    new_obj('Partial_Loose', sc)
-    raise RuntimeError('stand-in importer failed halfway')
-def partial_cancel(sc):
-    new_obj('Partial_Obj', new_coll('Partial_Coll', sc))
-    return 'CANCELLED'
-def place_fail(sc):
-    new_obj('Fail_Obj', new_coll('Fail_A', sc))
-    new_coll('Fail_Z', sc).children.link(bpy.data.collections['Fail_Dest'])
-def drop_active(sc):
-    new_obj('Drop_Obj', sc)
-    bpy.data.collections['Drop_Parent'].children.unlink(bpy.data.collections['Drop_Active'])
-def drop_active_raise(sc):
-    drop_active(sc)
-    raise RuntimeError('stand-in importer failed halfway')
-SCENARIOS = {f.__name__ + '.svg': f for f in
-             (nest, dual, many, deep, held, switch, partial_raise, partial_cancel, place_fail,
-              drop_active, drop_active_raise)}
-class StandIn(bpy.types.Operator):
-    bl_idname = 'import_curve.svg'
-    bl_label = 'Stand-in importer'
-    filepath: bpy.props.StringProperty()
-    def execute(self, context):
-        name = os.path.basename(self.filepath)
-        old = set(bpy.data.objects.keys())
-        try:
-            return {SCENARIOS[name](context.scene.collection) or 'FINISHED'}
-        finally:
-            sys.standin_runs.append([name, sorted(set(bpy.data.objects.keys()) - old),
-                                     bpy.data.collections.keys()])
-bpy.utils.register_class(StandIn)
-"#;
-
-/// Placement after importers that link things in ways no importer of this
-/// Blender does, and imports that fail halfway.
-#[test]
-#[ignore = "needs Blender installed"]
-fn import_collection_places_what_unusual_importers_add() {
-    let dir = TestDir::new("import_standin");
-    let path = |name: &str| dir.0.join(name).to_string_lossy().replace('\\', "/");
-    // Full exec: the stand-in importer registers an operator.
-    let mut mcp = Mcp::start_with(&["--exec", "full"]);
-    mcp.ok(
-        "session",
-        json!({"action": "launch", "headless": true, "factory_startup": true}),
-    );
-    let mut checks = ImportChecks::default();
-    let exec = |mcp: &mut Mcp, code: &str| mcp.ok("exec", json!({"code": code})).text;
-    let users = |st: &Value, o: &str| st["objects"][o][0].clone();
-    let in_scene = |st: &Value, o: &str| st["objects"][o][2] == json!(true);
-    let coll = |st: &Value, c: &str| st["collections"][c].clone();
-    for name in [
-        "nest",
-        "dual",
-        "many",
-        "deep",
-        "held",
-        "switch",
-        "partial_raise",
-        "partial_cancel",
-        "place_fail",
-        "drop_active",
-        "drop_active_raise",
-    ] {
-        std::fs::write(dir.0.join(format!("{name}.svg")), "<svg/>").unwrap();
-    }
-    exec(&mut mcp, STAND_IN_IMPORTER);
-
-    // A new collection nested in another and also linked in the scene, an
-    // object in a new collection and the scene, a new collection linked
-    // nowhere, and an object in no collection.
-    import_reset(&mut mcp);
-    let nest = mcp.call(
-        "file",
-        json!({"action": "import", "path": path("nest.svg"), "collection": "Nest_Dest"}),
-    );
-    let st = import_state(&mut mcp);
-    checks.add(
-        "nested_collections_keep_their_nesting",
-        !nest.error
-            && coll(&st, "Nest_Dest") == json!([["Nest_Outer"], [], true])
-            && coll(&st, "Nest_Outer") == json!([["Nest_Inner"], [], true])
-            && !st["root"][0].as_array().is_some_and(|s| {
-                s.contains(&json!("Nest_Outer")) || s.contains(&json!("Nest_Inner"))
-            }),
-        format!("{} {st}", nest.text),
-    );
-    checks.add(
-        "object_in_new_and_old_collection_stays_in_new_only",
-        users(&st, "Nest_A") == json!(["Nest_Inner"]),
-        st["objects"].to_string(),
-    );
-    checks.add(
-        "unlinked_collection_and_orphan_left_alone",
-        users(&st, "Nest_Orphan") == json!([])
-            && users(&st, "Nest_InLoose") == json!(["Nest_Loose"])
-            && st["collections"]["Nest_Dest"][0] == json!(["Nest_Outer"]),
-        st["objects"].to_string(),
-    );
-    checks.add(
-        "nested_reply_lists_placed_and_left_out",
-        nest.data["objects"] == json!(["Nest_A"])
-            && nest.data["collections"] == json!(["Nest_Outer"])
-            && nest.data["left_out"] == json!(["Nest_InLoose", "Nest_Orphan"]),
-        nest.data.to_string(),
-    );
-
-    // Loose memberships: what the importer linked into the scene moves into
-    // the destination and stays reachable; links to the loose collection stay.
-    import_reset(&mut mcp);
-    let before = import_state(&mut mcp);
-    let out = mcp.call(
-        "file",
-        json!({"action": "import", "path": path("dual.svg"), "collection": "Dual_Dest"}),
-    );
-    let after = import_state(&mut mcp);
-    checks.add(
-        "dual_linked_object_stays_in_scene_via_destination",
-        !out.error
-            && users(&after, "Dual_A") == json!(["Dual_Dest", "Dual_Loose"])
-            && in_scene(&after, "Dual_A"),
-        format!("{} {after}", out.text),
-    );
-    checks.add(
-        "dual_linked_subcollection_stays_in_scene_via_destination",
-        coll(&after, "Dual_Dest")[0] == json!(["Dual_Sub"])
-            && coll(&after, "Dual_Loose")[0] == json!(["Dual_Sub"])
-            && coll(&after, "Dual_Sub")[2] == json!(true)
-            && users(&after, "Dual_B") == json!(["Dual_Sub"])
-            && in_scene(&after, "Dual_B"),
-        after["collections"].to_string(),
-    );
-    checks.add(
-        "dual_linked_hierarchy_and_scene_identity_kept",
-        after["objects"]["Dual_B"][1] == json!("Dual_A")
-            && after["scene"] == before["scene"]
-            && coll(&after, "Dual_Loose")[2] == json!(false)
-            && coll(&after, "Dual_Loose")[1] == json!(["Dual_A"])
-            && after["root"] == json!([["Dual_Dest"], []]),
-        after.to_string(),
-    );
-    checks.add(
-        "dual_linked_reply_places_both",
-        out.data["objects"] == json!(["Dual_A", "Dual_B"])
-            && out.data["left_out"] == json!([])
-            && out.data["collections"] == json!(["Dual_Sub"]),
-        out.data.to_string(),
-    );
-
-    // Many new top-level collections next to many old ones: every new one
-    // moves, no old one does (correctness of the one-pass index).
-    import_reset(&mut mcp);
-    exec(
-        &mut mcp,
-        "for i in range(300):\n    c = D.collections.new(f'Old_{i}')\n    C.scene.collection.children.link(c)\n    \
-         c.objects.link(D.objects.new(f'OldObj_{i}', None))",
-    );
-    let out = mcp.call(
-        "file",
-        json!({"action": "import", "path": path("many.svg"), "collection": "Many_Dest"}),
-    );
-    // The full state is too large for one exec reply here; count instead.
-    let summary = exec(
-        &mut mcp,
-        "import json\n\
-         root = [c.name for c in C.scene.collection.children]\n\
-         dest = D.collections.get('Many_Dest') or C.scene.collection\n\
-         bad_old = [i for i in range(300) if [c.name for c in D.objects[f'OldObj_{i}'].users_collection] != [f'Old_{i}']]\n\
-         bad_new = [i for i in range(300) if [c.name for c in D.objects[f'NewObj_{i}'].users_collection] != [f'New_{i}']]\n\
-         print('MANY', json.dumps({'root': len(root), 'root_ok': all(n == 'Many_Dest' or n.startswith('Old_') for n in root),\n\
-         'dest_children': len(dest.children), 'dest_all': len(dest.all_objects), 'bad_old': bad_old, 'bad_new': bad_new}))",
-    );
-    let many: Value = summary
-        .lines()
-        .find_map(|l| l.split_once("MANY "))
-        .and_then(|(_, j)| serde_json::from_str(j).ok())
-        .unwrap_or(Value::Null);
-    checks.add(
-        "many_new_collections_all_placed_old_ones_kept",
-        !out.error
-            && out.data["collections"]
-                .as_array()
-                .is_some_and(|c| c.len() == 300)
-            && out.data["objects"]
-                .as_array()
-                .is_some_and(|o| o.len() == 300)
-            && many
-                == json!({"root": 301, "root_ok": true, "dest_children": 300, "dest_all": 300,
-                              "bad_old": [], "bad_new": []}),
-        format!(
-            "{} {many}",
-            out.text
-                .lines()
-                .next()
-                .unwrap_or("")
-                .chars()
-                .take(200)
-                .collect::<String>()
-        ),
-    );
-
-    import_reset(&mut mcp);
-    exec(
-        &mut mcp,
-        "s = D.scenes.new('Elsewhere')\n\
-         far = D.collections.new('Far_Coll')\n\
-         s.collection.children.link(far)\n\
-         far.objects.link(D.objects.new('Far_Old', None))\n\
-         shared = D.collections.new('Shared_Old')\n\
-         C.scene.collection.children.link(shared)",
-    );
-    let out = mcp.call(
-        "file",
-        json!({"action": "import", "path": path("deep.svg"), "collection": "Deep_Dest"}),
-    );
-    let after = import_state(&mut mcp);
-    checks.add(
-        "deep_nesting_kept_below_the_top_collection",
-        !out.error
-            && coll(&after, "Deep_Dest")[0] == json!(["Deep_Outer"])
-            && coll(&after, "Deep_Outer")[0] == json!(["Deep_Mid", "Shared_Old"])
-            && coll(&after, "Deep_Mid")[0] == json!(["Deep_Leaf"])
-            && coll(&after, "Deep_Leaf")[2] == json!(true)
-            && after["root"][0] == json!(["Deep_Dest", "Shared_Old"]),
-        format!("{} {}", out.text, after["collections"]),
-    );
-    checks.add(
-        "other_scene_links_of_new_objects_kept",
-        users(&after, "Deep_Far") == json!(["Deep_Dest", "Far_Coll"])
-            && in_scene(&after, "Deep_Far")
-            && coll(&after, "Far_Coll")[1] == json!(["Deep_Far", "Far_Old"])
-            && coll(&after, "Far_Coll")[2] == json!(false),
-        after["objects"].to_string(),
-    );
-    checks.add(
-        "old_collection_inside_a_placed_one_keeps_its_objects",
-        users(&after, "Deep_Shared") == json!(["Shared_Old"])
-            && in_scene(&after, "Deep_Shared")
-            && after["root"][1] == json!([]),
-        after["objects"].to_string(),
-    );
-    checks.add(
-        "new_collection_linked_only_under_an_old_one_inside_a_placed_one_kept",
-        coll(&after, "Shared_Old")[0] == json!(["Deep_Grand", "Deep_Grand2"])
-            && coll(&after, "Deep_Grand")[2] == json!(true)
-            && users(&after, "Deep_GrandObj") == json!(["Deep_Grand"])
-            && in_scene(&after, "Deep_GrandObj"),
-        format!("{} {}", after["collections"], after["objects"]),
-    );
-    checks.add(
-        "new_collection_under_an_old_one_inside_a_placed_one_loses_its_root_link",
-        coll(&after, "Deep_Grand2")[2] == json!(true)
-            && users(&after, "Deep_Grand2Obj") == json!(["Deep_Grand2"])
-            && in_scene(&after, "Deep_Grand2Obj")
-            && after["root"][0] == json!(["Deep_Dest", "Shared_Old"]),
-        format!("{} {}", after["root"], after["collections"]),
-    );
-    checks.add(
-        "deep_reply_places_everything",
-        out.data["objects"]
-            == json!(["Deep_Far", "Deep_Grand2Obj", "Deep_GrandObj", "Deep_Shared"])
-            && out.data["collections"] == json!(["Deep_Outer"])
-            && out.data["left_out"] == json!([]),
-        out.data.to_string(),
-    );
-
-    // The old collections that also hold the new object and collection belong
-    // to another scene too, or to the rigid body world: those links stay.
-    for (name, setup, other) in [
-        (
-            "links_in_collections_shared_with_another_scene_kept",
-            "s = D.scenes.new('Elsewhere')\n\
-             a = D.collections.new('Held_A')\n\
-             C.scene.collection.children.link(a)\n\
-             s.collection.children.link(a)\n\
-             p = D.collections.new('Elsewhere_Parent')\n\
-             s.collection.children.link(p)\n\
-             b = D.collections.new('Held_B')\n\
-             C.scene.collection.children.link(b)\n\
-             p.children.link(b)",
-            Some("Elsewhere"),
-        ),
-        (
-            "links_in_rigid_body_collections_kept",
-            "bpy.ops.rigidbody.world_add()\n\
-             a = D.collections.new('Held_A')\n\
-             b = D.collections.new('Held_B')\n\
-             C.scene.collection.children.link(a)\n\
-             C.scene.collection.children.link(b)\n\
-             C.scene.rigidbody_world.collection = a\n\
-             C.scene.rigidbody_world.constraints = b",
-            None,
-        ),
-    ] {
-        import_reset(&mut mcp);
-        exec(&mut mcp, setup);
-        let out = mcp.call(
-            "file",
-            json!({"action": "import", "path": path("held.svg"), "collection": "Held_Dest"}),
-        );
-        let after = import_state(&mut mcp);
-        let sub = json!(["Held_Sub"]);
-        checks.add(
-            name,
-            !out.error
-                && users(&after, "Held_Obj") == json!(["Held_A", "Held_B", "Held_Dest"])
-                && ["Held_A", "Held_B", "Held_Dest"]
-                    .iter()
-                    .all(|c| coll(&after, c)[0] == sub)
-                && users(&after, "Held_SubObj") == sub
-                && in_scene(&after, "Held_SubObj")
-                && after["root"] == json!([["Held_A", "Held_B", "Held_Dest"], []])
-                && other
-                    .is_none_or(|s| after["scenes"][s][0] == json!(["Held_Obj", "Held_SubObj"])),
-            format!("{} {after}", out.text),
-        );
-    }
-
-    // An importer that activates another place of the same collection.
-    import_reset(&mut mcp);
-    exec(
-        &mut mcp,
-        "twice = D.collections.new('Twice')\n\
-         for n in ('Place_A', 'Place_B'):\n    \
-             p = D.collections.new(n)\n    \
-             C.scene.collection.children.link(p)\n    \
-             p.children.link(twice)\n\
-         C.view_layer.active_layer_collection = \
-         C.view_layer.layer_collection.children['Place_A'].children['Twice']",
-    );
-    let before = import_state(&mut mcp);
-    let out = mcp.call(
-        "file",
-        json!({"action": "import", "path": path("switch.svg"), "collection": "Switch_Dest"}),
-    );
-    let after = import_state(&mut mcp);
-    checks.add(
-        "active_place_restored_after_the_importer_changed_it",
-        !out.error
-            && before["active_path"] == json!(["Place_A", "Twice"])
-            && after["active_path"] == before["active_path"]
-            && users(&after, "Switch_Obj") == json!(["Switch_Dest"]),
-        format!("{} {after}", out.text),
-    );
-
-    // Failures after the importer added data, by raising, by cancelling and
-    // while placing it. `runs` proves that the importer got that far.
-    type Failure<'a> = (&'a str, &'a str, &'a str, &'a str, Value, &'a [&'a str]);
-    let failures: [Failure; 6] = [
-        (
-            "partial_raise_new_destination_rolled_back",
-            "partial_raise.svg",
-            "Partial_Dest",
-            "pass",
-            json!(["Partial_Loose", "Partial_Obj"]),
-            &["stand-in importer failed halfway"],
-        ),
-        (
-            "partial_raise_existing_destination_rolled_back",
-            "partial_raise.svg",
-            "Partial_Keep",
-            "k = D.collections.new('Partial_Keep')\n\
-             C.scene.collection.children.link(k)\n\
-             k.objects.link(D.objects.new('Partial_Old', None))",
-            json!(["Partial_Loose", "Partial_Obj"]),
-            &["stand-in importer failed halfway"],
-        ),
-        (
-            "partial_cancel_new_destination_rolled_back",
-            "partial_cancel.svg",
-            "Partial_Dest",
-            "pass",
-            json!(["Partial_Obj"]),
-            &["did not finish (returned {'CANCELLED'})"],
-        ),
-        // Fail_A is placed first; Fail_Z holds the destination, so linking it
-        // there would make a loop, which Blender refuses.
-        (
-            "failed_placement_rolled_back",
-            "place_fail.svg",
-            "Fail_Dest",
-            "C.scene.collection.children.link(D.collections.new('Fail_Dest'))",
-            json!(["Fail_Obj"]),
-            &[
-                "moving it into collection 'Fail_Dest' failed: RuntimeError: Error: Collection 'Fail_Z'",
-            ],
-        ),
-        // The importer takes the active collection away, so it cannot be
-        // made active again.
-        (
-            "active_collection_removed_by_the_importer_rolled_back",
-            "drop_active.svg",
-            "Drop_Dest",
-            "p = D.collections.new('Drop_Parent')\n\
-             C.scene.collection.children.link(p)\n\
-             p.children.link(D.collections.new('Drop_Active'))\n\
-             C.view_layer.active_layer_collection = \
-             C.view_layer.layer_collection.children['Drop_Parent'].children['Drop_Active']",
-            json!(["Drop_Obj"]),
-            &[
-                "but restoring the active collection failed: RuntimeError: it is no longer in the view layer",
-            ],
-        ),
-        (
-            "active_collection_removed_by_a_failing_importer_rolled_back",
-            "drop_active_raise.svg",
-            "Drop_Dest",
-            "p = D.collections.new('Drop_Parent')\n\
-             C.scene.collection.children.link(p)\n\
-             p.children.link(D.collections.new('Drop_Active'))\n\
-             C.view_layer.active_layer_collection = \
-             C.view_layer.layer_collection.children['Drop_Parent'].children['Drop_Active']",
-            json!(["Drop_Obj"]),
-            &[
-                "stand-in importer failed halfway",
-                "; restoring the active collection also failed: RuntimeError: it is no longer in the view layer",
-            ],
-        ),
-    ];
-    for (name, file, dest, setup, adds, why) in failures {
-        import_reset(&mut mcp);
-        exec(&mut mcp, setup);
-        exec(&mut mcp, "import sys\nsys.standin_runs.clear()");
-        let before = import_state(&mut mcp);
-        let out = mcp.call(
-            "file",
-            json!({"action": "import", "path": path(file), "collection": dest}),
-        );
-        let after = import_state(&mut mcp);
-        let runs = exec(
-            &mut mcp,
-            "import json, sys\nprint('RUNS', json.dumps(sys.standin_runs))",
-        );
-        let runs: Value = runs
-            .lines()
-            .find_map(|l| l.split_once("RUNS "))
-            .and_then(|(_, j)| serde_json::from_str(j).ok())
-            .unwrap_or(Value::Null);
-        let at = |c: &str| {
-            runs[0][2]
-                .as_array()
-                .and_then(|all| all.iter().position(|n| n == c))
-        };
-        checks.add(
-            name,
-            out.error
-                && why.iter().all(|w| out.text.contains(w))
-                && out.text.contains("The scene was rolled back.")
-                && runs.as_array().is_some_and(|r| r.len() == 1)
-                && runs[0][0] == json!(file)
-                && runs[0][1] == adds
-                && (file != "place_fail.svg"
-                    || (at("Fail_A").is_some() && at("Fail_A") < at("Fail_Z")))
-                && after == before
-                && !after.is_null(),
-            format!("{} | {runs} | {after}", out.text),
-        );
-    }
-
-    mcp.ok("session", json!({"action": "close"}));
-    checks.finish("IMPORT_STAND_IN_CHECKS");
-}
-
-#[test]
-#[ignore = "needs Blender installed"]
-fn file_new_can_start_without_any_objects() {
-    /// Sorted names of every object in the file, linked to a scene or not.
-    fn objects(mcp: &mut Mcp) -> Vec<String> {
-        let out = mcp.ok(
-            "exec",
-            json!({"code": "import json\nprint('OBJECTS ' + json.dumps(sorted(o.name for o in D.objects)))",
-                   "read_only": true}),
-        );
-        let line = out
-            .text
-            .lines()
-            .find_map(|l| l.split_once("OBJECTS "))
-            .unwrap_or_else(|| panic!("no object list: {}", out.text));
-        serde_json::from_str(line.1.trim()).unwrap()
-    }
-    let startup = ["Camera", "Cube", "Light"];
-
-    let mut mcp = Mcp::start();
-
-    // The option is in the published schema: a boolean nobody has to pass
-    // (the schema leaves out defaults that are off).
-    let listing = mcp.request("tools/list", json!({}));
-    let file = listing["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["name"] == "file")
-        .unwrap();
-    let empty = &file["inputSchema"]["properties"]["empty"];
-    assert_eq!(empty["type"], "boolean", "{empty}");
-    assert!(empty.get("default").is_none(), "{empty}");
-    let required = file["inputSchema"]["required"].as_array();
-    assert!(!required.is_some_and(|r| r.contains(&json!("empty"))));
-
-    // Launching, and new without the option or with it off, keep the startup scene.
-    mcp.ok(
-        "session",
-        json!({"action": "launch", "headless": true, "factory_startup": true}),
-    );
-    assert_eq!(objects(&mut mcp), startup);
-    for args in [
-        json!({"action": "new"}),
-        json!({"action": "new", "empty": false}),
-    ] {
-        let out = mcp.ok("file", args.clone());
-        assert!(out.text.contains("startup scene"), "{args}: {}", out.text);
-        assert_eq!(objects(&mut mcp), startup, "{args}");
-    }
-
-    // Unsaved changes are refused in the same words with or without the option.
-    mcp.ok(
-        "object",
-        json!({"action": "create", "kind": "cube", "name": "Unsaved"}),
-    );
-    let before = objects(&mut mcp);
-    assert_eq!(before, ["Camera", "Cube", "Light", "Unsaved"]);
-    let plain = mcp.call("file", json!({"action": "new"}));
-    let refused = mcp.call("file", json!({"action": "new", "empty": true}));
-    assert!(plain.error && refused.error, "{}", refused.text);
-    assert!(
-        refused.text.contains("unsaved changes") && refused.text.contains("discard_changes=true"),
-        "{}",
-        refused.text
-    );
-    assert_eq!(refused.text, plain.text);
-    assert_eq!(objects(&mut mcp), before);
-    let info = mcp.ok("file", json!({"action": "info"}));
-    assert_eq!(info.data["unsaved_changes"], true, "{}", info.text);
-
-    // Discarding them explicitly leaves no object and none of their data.
-    let out = mcp.ok(
-        "file",
-        json!({"action": "new", "empty": true, "discard_changes": true}),
-    );
-    assert!(out.text.contains("no objects"), "{}", out.text);
-    assert_eq!(objects(&mut mcp), [] as [&str; 0]);
-    let left = mcp.ok(
-        "exec",
-        json!({"code": "print('LEFT', len(D.meshes), len(D.cameras), len(D.lights), len(D.materials), 'SCENES', len(D.scenes))",
-               "read_only": true}),
-    );
-    assert!(left.text.contains("LEFT 0 0 0 0 SCENES 1"), "{}", left.text);
-    let info = mcp.ok("file", json!({"action": "info"}));
-    assert_eq!(info.data["unsaved_changes"], false, "{}", info.text);
-    assert_eq!(info.data["path"], Value::Null, "{}", info.text);
-
-    // Nothing unsaved now, so no discard is needed; the option does not stick.
-    mcp.ok("file", json!({"action": "new"}));
-    assert_eq!(objects(&mut mcp), startup);
-    mcp.ok("file", json!({"action": "new", "empty": true}));
-    assert_eq!(objects(&mut mcp), [] as [&str; 0]);
-
-    // The empty file is a working one: report, build, undo, redo, save, reopen.
-    mcp.ok("scene", json!({}));
-    let made = mcp.ok(
-        "object",
-        json!({"action": "create", "kind": "cube", "name": "First"}),
-    );
-    assert!(made.text.contains("First"), "{}", made.text);
-    assert_eq!(objects(&mut mcp), ["First"]);
-    mcp.ok("undo", json!({}));
-    assert_eq!(objects(&mut mcp), [] as [&str; 0]);
-    mcp.ok("undo", json!({"redo": true}));
-    assert_eq!(objects(&mut mcp), ["First"]);
-    mcp.ok("stage", json!({"lighting": "sun"}));
-    let staged = objects(&mut mcp);
-    assert!(staged.len() > 1, "{staged:?}");
-
-    let dir = std::env::temp_dir().join(format!("bmcp_e2e_empty_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let blend = dir.join("from_empty.blend");
-    mcp.ok("file", json!({"action": "save_as", "path": blend}));
-    mcp.ok("file", json!({"action": "new", "empty": true}));
-    assert_eq!(objects(&mut mcp), [] as [&str; 0]);
-    mcp.ok("file", json!({"action": "open", "path": blend}));
-    assert_eq!(objects(&mut mcp), staged);
-
-    mcp.ok("session", json!({"action": "close"}));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -16257,221 +16786,6 @@ builtins.count, builtins.counted = count, counted
 
     mcp.ok("session", json!({"action": "close"}));
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// Names of the objects a mesh check reported, in report order.
-fn checked_objects(text: &str) -> Vec<String> {
-    text.lines()
-        .filter(|l| !l.starts_with(' '))
-        .filter_map(|l| {
-            let (name, rest) = l.rsplit_once(": ")?;
-            let verts = rest.split_once('v')?.0;
-            (!verts.is_empty() && verts.bytes().all(|b| b.is_ascii_digit()))
-                .then(|| name.to_owned())
-        })
-        .collect()
-}
-
-/// measure check takes names and globs in objects, like every other measure
-/// action: exact names first, case-insensitive * and ?, no duplicates, and a
-/// clear error when a pattern matches nothing, directly and inside a batch.
-#[test]
-#[ignore = "needs Blender installed"]
-fn check_objects_accept_names_and_globs() {
-    let mut mcp = Mcp::start();
-    mcp.ok(
-        "session",
-        json!({"action": "launch", "headless": true, "factory_startup": true}),
-    );
-    for (name, kind, x) in [
-        ("GlobProp_LOD0", "cube", 0),
-        ("GlobProp_LOD1", "cube", 3),
-        ("GlobOther", "cube", 6),
-        ("GlobStar*", "cube", 9),
-        ("GlobStar_B", "cube", 12),
-        ("GlobRig_Root", "empty", 15),
-    ] {
-        mcp.ok(
-            "object",
-            json!({"action": "create", "kind": kind, "name": name, "location": [x, 0, 0]}),
-        );
-    }
-    let names = mcp.ok(
-        "exec",
-        json!({"code": "sorted(o.name for o in C.scene.objects if o.name.startswith('Glob'))", "read_only": true}),
-    );
-    assert!(
-        names.text.contains("=> ['GlobOther', 'GlobProp_LOD0', 'GlobProp_LOD1', 'GlobRig_Root', 'GlobStar*', 'GlobStar_B']"),
-        "fixture: {}",
-        names.text
-    );
-
-    // (check name, passed, detail); every case runs so a base run reports
-    // which ones fail instead of stopping at the first.
-    let mut checks: Vec<(&str, bool, String)> = Vec::new();
-    let sorted = |text: &str| {
-        let mut v = checked_objects(text);
-        v.sort();
-        v
-    };
-    let check =
-        |objects: Value| json!({"action": "check", "profile": "general", "objects": objects});
-
-    let exact = mcp.call("measure", check(json!(["GlobProp_LOD0"])));
-    checks.push((
-        "exact_name_checks_one",
-        !exact.error
-            && sorted(&exact.text) == ["GlobProp_LOD0"]
-            && exact.text.contains("1 object(s)"),
-        exact.text.clone(),
-    ));
-
-    let glob = mcp.call("measure", check(json!(["GlobProp_LOD*"])));
-    checks.push((
-        "star_glob_checks_matches_only",
-        !glob.error
-            && sorted(&glob.text) == ["GlobProp_LOD0", "GlobProp_LOD1"]
-            && glob.text.contains("2 object(s)"),
-        glob.text.clone(),
-    ));
-
-    let mixed = mcp.call(
-        "measure",
-        check(json!(["GlobProp_LOD0", "globprop_lod?", "GlobProp_LOD1"])),
-    );
-    checks.push((
-        "overlapping_patterns_dedupe_case_insensitive",
-        !mixed.error
-            && checked_objects(&mixed.text) == ["GlobProp_LOD0", "GlobProp_LOD1"]
-            && mixed.text.contains("2 object(s)"),
-        mixed.text.clone(),
-    ));
-
-    let literal = mcp.call("measure", check(json!(["GlobStar*"])));
-    checks.push((
-        "exact_name_wins_over_glob_characters",
-        !literal.error
-            && sorted(&literal.text) == ["GlobStar*"]
-            && literal.text.contains("1 object(s)"),
-        literal.text.clone(),
-    ));
-
-    let none = mcp.call("measure", check(json!(["GlobMissing_*"])));
-    checks.push((
-        "zero_match_glob_is_an_error",
-        none.error
-            && none
-                .text
-                .contains("no object in the scene matches 'GlobMissing_*'"),
-        none.text.clone(),
-    ));
-
-    let missing = mcp.call("measure", check(json!(["GlobMissing"])));
-    checks.push((
-        "unknown_exact_name_is_an_error",
-        missing.error && missing.text.contains("no object named 'GlobMissing'"),
-        missing.text.clone(),
-    ));
-
-    let empty = mcp.call("measure", check(json!(["GlobRig*"])));
-    checks.push((
-        "glob_matching_a_non_mesh_names_it",
-        empty.error
-            && empty
-                .text
-                .contains("'GlobRig_Root' (EMPTY) has no mesh representation"),
-        empty.text.clone(),
-    ));
-
-    // The same globs inside a batch.
-    let batch = mcp.call(
-        "batch",
-        json!({"steps": [{"id": "lods", "op": "measure", "args": check(json!(["GlobProp_LOD*"]))}]}),
-    );
-    let step = batch.data["results"][0]["text"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    checks.push((
-        "batch_star_glob_checks_matches_only",
-        !batch.error
-            && batch.data["results"][0]["ok"] == true
-            && sorted(&step) == ["GlobProp_LOD0", "GlobProp_LOD1"]
-            && step.contains("2 object(s)"),
-        format!("{}\n{step}", batch.text),
-    ));
-
-    // Exact names in a batch: a plain name, and a name that contains '*'
-    // checks only itself, not every object the glob would match.
-    let exact_batch = mcp.call(
-        "batch",
-        json!({"steps": [
-            {"id": "one", "op": "measure", "args": check(json!(["GlobProp_LOD0"]))},
-            {"id": "star", "op": "measure", "args": check(json!(["GlobStar*"]))}
-        ]}),
-    );
-    let one = exact_batch.data["results"][0]["text"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    let star = exact_batch.data["results"][1]["text"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    checks.push((
-        "batch_exact_name_checks_one",
-        !exact_batch.error
-            && exact_batch.data["results"][0]["ok"] == true
-            && sorted(&one) == ["GlobProp_LOD0"]
-            && one.contains("1 object(s)"),
-        format!("{}\n{one}", exact_batch.text),
-    ));
-    checks.push((
-        "batch_exact_name_wins_over_glob_characters",
-        !exact_batch.error
-            && exact_batch.data["results"][1]["ok"] == true
-            && sorted(&star) == ["GlobStar*"]
-            && star.contains("1 object(s)"),
-        format!("{}\n{star}", exact_batch.text),
-    ));
-
-    let rolled = mcp.call(
-        "batch",
-        json!({"steps": [
-            {"id": "make", "op": "object", "args": {"action": "create", "kind": "cube", "name": "GlobBatchCube"}},
-            {"id": "lods", "op": "measure", "args": check(json!(["GlobMissing_*"]))}
-        ]}),
-    );
-    let left = mcp.ok(
-        "exec",
-        json!({"code": "'GlobBatchCube' in D.objects", "read_only": true}),
-    );
-    checks.push((
-        "batch_zero_match_glob_rolls_back",
-        rolled.error
-            && rolled
-                .text
-                .contains("Batch step [1] measure (lods) of 2 failed")
-            && rolled
-                .text
-                .contains("no object in the scene matches 'GlobMissing_*'")
-            && rolled.text.contains("The whole batch was rolled back")
-            && left.text.contains("=> False"),
-        format!("{}\n{}", rolled.text, left.text),
-    ));
-
-    let report = json!({
-        "passed": checks.iter().filter(|c| c.1).map(|c| c.0).collect::<Vec<_>>(),
-        "failed": checks.iter().filter(|c| !c.1).map(|c| c.0).collect::<Vec<_>>(),
-    });
-    println!("CHECK_GLOB_CHECKS {report}");
-    for (name, ok, detail) in &checks {
-        if !ok {
-            eprintln!("FAILED {name}:\n{detail}\n");
-        }
-    }
-    assert!(checks.iter().all(|c| c.1), "{report}");
-    mcp.ok("session", json!({"action": "close"}));
 }
 
 /// Decimate compares the shape before and after the reduction: per loose
@@ -19397,4 +19711,320 @@ fn fbx_verify_expects_what_the_exporter_converts_and_instances() {
     assert_eq!(verify["parity"], true, "{}", out.text);
     std::fs::remove_dir_all(&dir).unwrap();
     mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn indexed_key_preserves_other_components() {
+    let mut mcp = Mcp::start_with(&["--factory-startup"]);
+    mcp.ok("session", json!({"action":"launch","headless":true}));
+    for (index, interpolation) in [(1, "CONSTANT"), (0, "LINEAR")] {
+        mcp.ok(
+            "animate",
+            json!({"action":"key","target":"object:Cube","interpolation":interpolation,
+            "keys":[{"path":"location","index":index,"frame":7,"value":3}]}),
+        );
+    }
+    let result = mcp.ok("animate", json!({"action":"get","target":"object:Cube"}));
+    mcp.ok("session", json!({"action":"close"}));
+    assert!(result.text.contains("location[1]: 1 key(s) 7:3 (CONSTANT)"));
+    assert!(result.text.contains("location[0]: 1 key(s) 7:3 (LINEAR)"));
+}
+
+/// The objects a .glb or .fbx file holds, by name and without bones, read
+/// from the file itself.
+fn held(mcp: &mut Mcp, path: &Value) -> Vec<String> {
+    let out = mcp.ok(
+        "exec",
+        json!({"code": format!(r#"
+import json, struct
+path = {path}
+if path.endswith('.glb'):
+    with open(path, 'rb') as f:
+        f.seek(12)
+        size = struct.unpack('<I', f.read(4))[0]
+        f.read(4)
+        g = json.loads(f.read(size))
+    bones = {{j for s in g.get('skins', []) for j in s['joints']}}
+    names = [n['name'] for i, n in enumerate(g['nodes']) if i not in bones]
+else:
+    from io_scene_fbx import parse_fbx
+    part = {{e.id: e.elems for e in parse_fbx.parse(path)[0].elems}}
+    names = [e.props[1].split(b'\0')[0].decode() for e in part[b'Objects'] if e.id == b'Model' and e.props[2] != b'LimbNode']
+print('HELD', json.dumps(sorted(names)))
+"#), "read_only": true}),
+    );
+    let line = out.text.lines().find_map(|l| l.split_once("HELD "));
+    serde_json::from_str(line.expect(&out.text).1).unwrap()
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn verified_export_reports_left_out_objects_and_losses_together() {
+    let (mut mcp, dir) = choice_session("together");
+    // Gone (24 triangles, 12 without its Mirror) is in an excluded
+    // collection, Half is disabled in viewports, Body loses its shape key to
+    // the modifier before the Armature, and Pipe (8 triangles), Text and Ball
+    // are converted to meshes.
+    let setup = "c = coll()\ncube('Gone', c, mirror=True)\noff()\ncube('Box')\ncube('Half', mirror=True).hide_viewport = True\nbody('Body', ('Smile',), rig(), triangulate=True)\ncurve('Pipe').data.materials.append(D.materials.new('M'))\nt = D.curves.new('T', 'FONT')\nt.body = 'ab'\nC.scene.collection.objects.link(D.objects.new('Text', t))\nbpy.ops.object.metaball_add(location=(5, 0, 0))\nC.object.name = 'Ball'\nfor name, data in (('Cam', D.cameras.new('Cam')), ('Sun', D.lights.new('Sun', 'SUN'))):\n    C.scene.collection.objects.link(D.objects.new(name, data))";
+    let half = json!({"object": "Half", "modifiers": ["Mirror"]});
+    let gone = json!({"object": "Gone", "modifiers": ["Mirror"]});
+
+    let out = switched(&mut mcp, &dir, "fbx", setup, json!({"preset": null}));
+    let verify = &out.data["verify"];
+    assert_eq!(
+        held(&mut mcp, &out.data["path"]),
+        [
+            "Ball", "Body", "Box", "Cam", "Half", "Pipe", "Rig", "Sun", "Text"
+        ]
+    );
+    assert_eq!(out.data["objects"], 9, "{}", out.text);
+    assert_eq!(
+        out.data["left_out"],
+        json!([{"name": "Gone", "reason": "in an excluded collection"}]),
+        "{}",
+        out.text
+    );
+    // Body, Box, Half, and the converted Ball, Pipe and Text.
+    assert_eq!(verify["expected"]["objects"], 6, "{}", out.text);
+    lost(&out, json!([half]));
+    let rig = rig_failure(&out, "lost");
+    assert_eq!(
+        rig["shape_keys"]["lost"],
+        json!([{"object": "Body", "name": "Smile"}]),
+        "{}",
+        out.text
+    );
+    for line in [
+        "FBX leaves out 1 object(s): Gone (in an excluded collection).",
+        "Lost shape keys: Body: Smile.",
+    ] {
+        assert!(out.text.contains(line), "{}", out.text);
+    }
+
+    // glTF writes the excluded object, and no mesh for the metaball.
+    let out = switched(&mut mcp, &dir, "glb", setup, json!({}));
+    let verify = &out.data["verify"];
+    assert_eq!(
+        held(&mut mcp, &out.data["path"]),
+        ["Ball", "Body", "Box", "Gone", "Half", "Pipe", "Rig", "Text"]
+    );
+    assert_eq!(out.data["objects"], 8, "{}", out.text);
+    assert_eq!(out.data["left_out"], json!([]), "{}", out.text);
+    assert_eq!(verify["expected"]["objects"], 6, "{}", out.text);
+    assert_eq!(
+        verify["match"],
+        json!({"objects": true, "triangles": true, "materials": true}),
+        "{}",
+        out.text
+    );
+    lost(&out, json!([gone, half]));
+
+    // Whatever the options choose, the reply counts what the file holds and
+    // the check expects no more.
+    for (ext, extra, names) in [
+        ("fbx", json!({}), json!(["Body", "Box", "Half", "Rig"])),
+        (
+            "fbx",
+            json!({"preset": null, "options": {"collection": "Out"}}),
+            json!(["Gone"]),
+        ),
+        (
+            "glb",
+            json!({"options": {"collection": "Out"}}),
+            json!(["Gone"]),
+        ),
+        (
+            "glb",
+            json!({"options": {"use_visible": true}}),
+            json!(["Ball", "Body", "Box", "Pipe", "Rig", "Text"]),
+        ),
+        (
+            "glb",
+            json!({"options": {"export_cameras": true, "export_lights": true}}),
+            json!([
+                "Ball", "Body", "Box", "Cam", "Gone", "Half", "Pipe", "Rig", "Sun", "Text"
+            ]),
+        ),
+    ] {
+        let out = switched(&mut mcp, &dir, ext, setup, extra);
+        assert_eq!(json!(held(&mut mcp, &out.data["path"])), names);
+        assert_eq!(
+            out.data["objects"],
+            names.as_array().unwrap().len(),
+            "{}",
+            out.text
+        );
+        assert_eq!(
+            out.data["verify"]["match"],
+            json!({"objects": true, "triangles": true, "materials": true}),
+            "{}",
+            out.text
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn gltf_verify_matches_a_rig_with_bone_shapes() {
+    let (mut mcp, dir) = choice_session("boneshape");
+    let source = dir.join("source.glb");
+    let rigged = "body('Body', (), rig())";
+    mcp.ok("exec", json!({"code": format!("clear()\n{rigged}")}));
+    mcp.ok("file", json!({"action": "export", "path": source}));
+    let mut checks = Checks::default();
+    for ext in ["glb", "gltf"] {
+        // An import draws its bones with an icosphere that no export writes.
+        mcp.ok("exec", json!({"code": "clear()"}));
+        mcp.ok("file", json!({"action": "import", "path": source}));
+        let shape = mcp.ok(
+            "exec",
+            json!({"code": "print('SHAPES', [len(D.collections['glTF_not_exported'].objects), sorted({b.custom_shape.type for o in D.objects if o.type == 'ARMATURE' for b in o.pose.bones})])", "read_only": true}),
+        );
+        assert!(
+            shape.text.contains("SHAPES [1, ['MESH']]"),
+            "{}",
+            shape.text
+        );
+        for name in ["imported_rig", "authored_rig"] {
+            if name == "authored_rig" {
+                mcp.ok("exec", json!({"code": format!("clear()\n{rigged}")}));
+            }
+            let path = dir.join(format!("{name}.{ext}"));
+            let out = mcp.ok(
+                "file",
+                json!({"action": "export", "path": path, "verify_reimport": true}),
+            );
+            let verify = &out.data["verify"];
+            let one = json!({"objects": 1, "triangles": 2, "materials": 0});
+            checks.add(
+                &format!("{ext}_{name}"),
+                out.data["objects"] == 2
+                    && verify["expected"] == one
+                    && verify["imported"] == one
+                    && verify["parity"] == true
+                    && verify["leftovers"] == 0,
+                out.text,
+            );
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+    checks.finish("BONE_SHAPE_CHECKS");
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn export_counts_follow_the_selection_the_options_set() {
+    let (mut mcp, dir) = choice_session("scope");
+    mcp.ok(
+        "exec",
+        json!({"code": "clear()\nc = coll()\ncube('Gone', c)\noff()\ncube('Box')\ncam = D.objects.new('Cam', D.cameras.new('Cam'))\nC.scene.collection.objects.link(cam)\ncam.select_set(True)"}),
+    );
+    let gone = json!([{"name": "Gone", "reason": "in an excluded collection"}]);
+    let whole = json!({"use_selection": false, "object_types": ["MESH"]});
+    let mut checks = Checks::default();
+    // (name, format, arguments, objects in the file, meshes, left out)
+    for (name, ext, args, names, meshes, left_out) in [
+        (
+            "selected_overridden",
+            "fbx",
+            json!({"selected": true, "options": whole}),
+            json!(["Box"]),
+            1,
+            &gone,
+        ),
+        (
+            "named_overridden",
+            "fbx",
+            json!({"objects": ["Cam"], "options": whole}),
+            json!(["Box"]),
+            1,
+            &gone,
+        ),
+        (
+            "scene_overridden",
+            "fbx",
+            json!({"options": {"use_selection": true}}),
+            json!(["Cam"]),
+            0,
+            &json!([]),
+        ),
+        (
+            "scene_overridden_to_no_object",
+            "fbx",
+            json!({"options": {"use_selection": true, "object_types": ["MESH"]}}),
+            json!([]),
+            0,
+            &json!([]),
+        ),
+        (
+            "named",
+            "fbx",
+            json!({"objects": ["Box"]}),
+            json!(["Box"]),
+            1,
+            &json!([]),
+        ),
+        (
+            "gltf_selected_overridden",
+            "glb",
+            json!({"selected": true, "options": {"use_selection": false}}),
+            json!(["Box", "Gone"]),
+            2,
+            &json!([]),
+        ),
+        (
+            "gltf_named_overridden",
+            "glb",
+            json!({"objects": ["Box"], "options": {"use_selection": false}}),
+            json!(["Box", "Gone"]),
+            2,
+            &json!([]),
+        ),
+        (
+            "gltf_scene_overridden",
+            "glb",
+            json!({"options": {"use_selection": true, "export_cameras": true}}),
+            json!(["Cam"]),
+            0,
+            &json!([]),
+        ),
+    ] {
+        let mut args = args;
+        args["action"] = json!("export");
+        args["path"] = json!(dir.join(format!("{name}.{ext}")));
+        args["verify_reimport"] = json!(true);
+        let out = mcp.call("file", args);
+        let ok = !out.error
+            && json!(held(&mut mcp, &out.data["path"])) == names
+            && out.data["objects"] == names.as_array().unwrap().len()
+            && out.data["left_out"] == *left_out
+            && out.data["verify"]["expected"]["objects"] == meshes
+            && out.data["verify"]["parity"] == true;
+        checks.add(name, ok, format!("{} {}", out.text, out.data));
+    }
+    // The whole scene holds only what the exporter skips.
+    mcp.ok(
+        "exec",
+        json!({"code": "D.objects.remove(D.objects['Box'])"}),
+    );
+    let path = dir.join("none.fbx");
+    let none = mcp.call(
+        "file",
+        json!({"action": "export", "path": path, "selected": true, "options": whole}),
+    );
+    checks.add(
+        "nothing_to_export",
+        none.error
+            && none.text.contains("nothing to export")
+            && none.text.contains("Gone")
+            && !path.exists(),
+        format!("{} {}", none.text, none.data),
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+    checks.finish("SCOPE_CHECKS");
 }

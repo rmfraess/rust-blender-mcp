@@ -705,6 +705,21 @@ fn light_readback(o: &Obj<'_>) -> PyResult<Option<(String, Value)>> {
     Ok(Some((text, data)))
 }
 
+// ID.copy() shares its active action. Keep the original slot on the new action.
+fn copy_action(block: &Obj<'_>) -> PyResult<()> {
+    if let Some(anim) = block.opt("animation_data")?
+        && let Some(action) = anim.opt("action")?
+        && action.i("users")? > 1
+    {
+        let slot = anim.i("action_slot_handle").ok();
+        anim.setattr("action", action.call_method0("copy")?)?;
+        if let Some(handle) = slot {
+            anim.setattr("action_slot_handle", handle)?;
+        }
+    }
+    Ok(())
+}
+
 fn duplicate(py: Python<'_>, a: &ObjectArgs, objs: &[Obj<'_>]) -> OpResult {
     let scene_coll = bpy(py)?.path("context.scene.collection")?;
     let target = match &a.collection {
@@ -721,8 +736,18 @@ fn duplicate(py: Python<'_>, a: &ObjectArgs, objs: &[Obj<'_>]) -> OpResult {
         // Edit mode keeps its changes to itself until they are written back.
         let _ = o.call_method0("update_from_editmode");
         let copy = o.call_method0("copy")?;
-        if !linked && let Some(d) = o.opt("data")? {
-            copy.setattr("data", d.call_method0("copy")?)?;
+        if !linked {
+            copy_action(&copy)?;
+            if let Some(d) = o.opt("data")? {
+                let data = d.call_method0("copy")?;
+                copy.setattr("data", &data)?;
+                copy_action(&data)?;
+                if data.hasattr("shape_keys")?
+                    && let Some(keys) = data.opt("shape_keys")?
+                {
+                    copy_action(&keys)?;
+                }
+            }
         }
         match &target {
             Some(c) => c.g("objects")?.call_method1("link", (&copy,))?,

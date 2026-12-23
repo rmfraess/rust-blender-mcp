@@ -4,6 +4,8 @@
 
 - `file action=export verify_reimport=true` on FBX and glTF fails (MISMATCH, `parity` false, `verify.lost_modifiers`) when an object the view layer does not evaluate (in an excluded collection, or disabled in viewports) is written without its modifiers, and names it. It used to pass, expecting the same unevaluated data. The other formats evaluate such objects or leave them out.
 - On FBX, `verify_reimport` expects the objects the exporter chooses, so `collection`, `use_active_collection`, `use_visible`, `object_types`, excluded collections, instances and curves, texts, surfaces and metaballs no longer give a false mismatch.
+- The object count of an FBX or glTF export, and what glTF `verify_reimport` expects, follow the same choice: the exporter's collection, visibility and object type filters, cameras and lights included, and `use_selection` in `options` over `selected` and `objects`.
+- glTF `verify_reimport` no longer counts the icosphere Blender's importer adds to draw bones, which failed every rigged export.
 - `file action=export verify_reimport=true` on FBX also compares shape key names (all but the reference key) and bone names with their parents against the records of the written file, so a key the exporter drops (a modifier before the Armature, for example) is named and `parity` is false instead of passing on geometry alone. What cannot be told apart is "not verified". Animation clips are not checked.
 - `material action=texture_set` works on texture files in the server, without Blender: `pack` channels of several images into one (ORM and any other mapping, with constants, per-channel inversion and a common `size`), `invert` (gloss to roughness, or one channel such as the green of a DirectX normal map), `height_to_normal` (Sobel, `strength`, OpenGL or DirectX green), `resize` (nearest powers of two by default, `filter`), `seamless` (offset and edge blend, with the seam error before and after) and `to_8bit` / `to_16bit`. It writes a PNG, reports its size and SHA-256, and `assign` wires it into a material with the right colour space. `material set` textures take `{"image", "channel"}` to feed one channel of a packed image.
 - `assets` drives Blender's asset library: `mark` and `unmark` objects, collections, materials and node groups (catalog path, tags, description, author, previews), `catalogs` lists or creates catalogs in the library's `blender_assets.cats.txt`, `inspect_file` lists the assets of another .blend without opening it, and `import_asset` appends or links one of them (a collection optionally as an instance). User preferences are only read.
@@ -11,6 +13,48 @@
 - `object action=cloth`: Cloth with Blender's presets or explicit settings, `pin` by vertex group, height or selection, colliders, `frames`, a bounded `bake` (at most 1000 frames) and `apply_at_frame`, reporting the simulation time.
 - `render action=buffer` lists the layers and passes of the last foreground render with their size and min/max/mean, and writes them (or `passes`) as EXR or PNG files, depth normalised for PNG.
 - `file action=merge` assembles the open scene from collections of several .blend files (append or link) into a target collection, resolving name clashes with `on_conflict` (rename, replace, skip), then optionally saves atomically (`save_as`) and cold-reopens the result. Replacing a collection preserves child collections and objects still used elsewhere.
+
+## 0.7.0
+
+### New
+
+- `uv method=audit` finds real UV overlaps, between islands and inside one, with the islands and areas involved. Stacked copies count as findings too, so a layout that used to pass may now be reported (#87).
+- `file action=new` takes `empty` to start without the startup cube, camera and light (#85).
+- `look` with `isolate` works in the camera and pose views, and `shading=material` says which image it shows when that is not the one linked to Base Color (#86).
+- `measure action=check` accepts globs in `objects`, like the other measure actions (#84).
+
+### Changed
+
+- `file action=import` of anything but a `.blend` puts the objects into the requested `collection`, which used to be ignored. `link`, `objects` and `collections` only work for `.blend` files and are now refused for the others (#88).
+
+### Faster
+
+- The UV audit and UV islands take about a fifth of the time on a mesh of 2.25 million faces. Results are unchanged.
+
+### Fixed
+
+- `file action=export` counts only the objects the format writes and names the ones left out, with the reason (#80, #82).
+- `verify_reimport` no longer reports a mismatch for text, curves, surfaces and metaballs (#79, #81).
+- `mesh_edit op=set_geometry` keeps the UVs when invalid faces are removed, gives the new faces the requested `material` when the mesh already had another one, and refuses a mesh with shape keys, which kept showing the old shape.
+
+Thanks to rmfraess for #84 to #88 and to CamranShahvali for #79 to #82.
+
+## 0.6.0
+
+### Faster
+
+- UV islands, the UV audit, duplicate detection and the CRC-32 of PNG files do the same work in less time on large meshes. Results are unchanged. `cargo run --release -p bmcp-geom --example bench` measures them.
+
+### Fixed
+
+- `render` with several cameras keeps the root folder of the output path instead of dropping it (#59).
+- `animate` reports the frame range and duration of the scene (#61), an indexed key edit leaves the interpolation of other keyframes alone (#60), and objects that share an action are edited one at a time with the keyframes actually stored reported back.
+- `mesh` refuses an empty index filter, counts the edits it really made, and honours UV units and layer names.
+- UDIM textures are recognised by the `<UVTILE>` placeholder and by expanded tile numbers.
+- Normal maps named with an OpenGL or DirectX suffix are recognised (#56).
+- UV alignment skips islands that are not rotated or whose index is out of range.
+- A data path with backslash-escaped quotes is split correctly.
+- An exposure label never reads `-0.0`.
 
 ## 0.5.7
 

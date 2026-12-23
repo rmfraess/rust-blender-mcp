@@ -496,7 +496,7 @@ fn resolve_pick<'py>(a: &MeshEditArgs, o: &Obj<'py>) -> Result<Option<Pick<'py>>
     };
     Ok(Some(Pick {
         domain,
-        indices: sel.indices.clone(),
+        indices: sel.indices.clone().unwrap_or_default(),
         slots,
         bounds,
         matrix,
@@ -938,7 +938,7 @@ fn edit<'py>(
             done.picked = with_bmesh(py, &mesh, pick, |b| {
                 b.set("SLOT", slot)?;
                 n = b
-                    .eval(c"len([setattr(f, 'material_index', SLOT) for f in F])")?
+                    .eval(c"len([setattr(f, 'material_index', SLOT) for f in F if f.material_index != SLOT])")?
                     .extract()?;
                 Ok(())
             })?;
@@ -959,7 +959,7 @@ fn edit<'py>(
                 b.set("SMOOTH", clear)?;
                 b.set("LIMIT", a.angle.map(rad))?;
                 n = b
-                    .eval(c"len([setattr(e, 'smooth', SMOOTH) for e in E if LIMIT is None or (len(e.link_faces) == 2 and e.calc_face_angle(0.0) > LIMIT)])")?
+                    .eval(c"len([setattr(e, 'smooth', SMOOTH) for e in E if e.smooth != SMOOTH and (LIMIT is None or (len(e.link_faces) == 2 and e.calc_face_angle(0.0) > LIMIT))])")?
                     .extract()?;
                 Ok(())
             })?;
@@ -986,6 +986,15 @@ fn edit<'py>(
 }
 
 fn check_args(a: &MeshEditArgs) -> Result<(), OpErr> {
+    if a.select
+        .as_ref()
+        .and_then(|s| s.indices.as_ref())
+        .is_some_and(Vec::is_empty)
+    {
+        return Err(invalid(
+            "select.indices is empty. Omit indices to select by other criteria.",
+        ));
+    }
     if a.select.is_some() && select_domain(a.op).is_none() {
         return Err(invalid(format!(
             "select does not work with {:?}: it acts on the whole mesh. It works with merge, normals, flip, triangulate, quads, fill_holes, delete_loose, degenerate, dissolve, shade_smooth, shade_flat, symmetrize, extrude, inset, bevel, set_face_material and set_sharp",

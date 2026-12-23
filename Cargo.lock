@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "bmcp-bridge"
-version = "0.5.7"
+version = "0.7.0"
 dependencies = [
  "bmcp-geom",
  "bytemuck",
@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "bmcp-geom"
-version = "0.5.7"
+version = "0.7.0"
 
 [[package]]
 name = "bumpalo"
@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "rust-blender-mcp"
-version = "0.5.7"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1011,7 +1011,7 @@ dependencies = [
 
 [[package]]
 name = "rust-blender-mcp-proto"
-version = "0.5.7"
+version = "0.7.0"
 dependencies = [
  "dirs",
  "interprocess",

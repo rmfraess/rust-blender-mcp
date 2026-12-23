@@ -692,7 +692,7 @@ pub struct MeshSetArgs {
     /// Shade smooth instead of flat.
     #[serde(default)]
     pub smooth: bool,
-    /// Collection for a new object. Default: the active collection.
+    /// Collection for a new object. Default: the scene's.
     #[serde(default)]
     pub collection: Option<String>,
     /// Material to assign (must exist).
@@ -1703,7 +1703,7 @@ pub struct MeshSelect {
     pub domain: Option<String>,
     /// Element indices in that domain.
     #[serde(default)]
-    pub indices: Vec<usize>,
+    pub indices: Option<Vec<usize>>,
     /// Faces with this material (name or slot number); edges and vertices
     /// that touch such a face.
     #[serde(default)]
