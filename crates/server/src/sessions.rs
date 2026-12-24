@@ -1170,6 +1170,10 @@ mod liveness_tests {
         std::fs::write(&record, record_bytes(7)).unwrap();
         {
             let _denied = Denied::new(&record, "RD");
+            if std::fs::read(&record).is_ok() {
+                eprintln!("skipped: this account reads files it is denied");
+                return;
+            }
             let found = discover_in(&dir.0);
             assert!(found.found.is_empty(), "{found:?}");
             assert_eq!(found.unreadable.len(), 1, "{found:?}");
