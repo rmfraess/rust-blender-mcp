@@ -19866,6 +19866,912 @@ fn verified_export_reports_left_out_objects_and_losses_together() {
     mcp.ok("session", json!({"action": "close"}));
 }
 
+/// choice_session() with instanced collections: kit() is a collection that no
+/// scene links, holding a cube with a material, and inst() an empty that
+/// instances one.
+fn instance_session(tag: &str) -> (Mcp, std::path::PathBuf) {
+    let (mut mcp, dir) = choice_session(tag);
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+import builtins
+def group(name, parent=None):
+    c = D.collections.new(name)
+    if parent:
+        parent.children.link(c)
+    return c
+def kit(mirror=False):
+    c = group('Kit')
+    cube('Crate', c, mirror).data.materials.append(D.materials.new('Wood'))
+    return c
+def add(name, data, c):
+    o = D.objects.new(name, data)
+    c.objects.link(o)
+    return o
+def inst(name, c, where=None):
+    e = add(name, None, where or C.scene.collection)
+    e.instance_type, e.instance_collection = 'COLLECTION', c
+    return e
+def select(*names):
+    C.view_layer.update()
+    for o in C.view_layer.objects:
+        o.select_set(o.name in names)
+def scatter(name, c):
+    g = D.node_groups.new('Scatter', 'GeometryNodeTree')
+    for way in ('INPUT', 'OUTPUT'):
+        g.interface.new_socket('Geometry', in_out=way, socket_type='NodeSocketGeometry')
+    n = g.nodes
+    inp, out, put, stamp = [n.new(t) for t in ('NodeGroupInput', 'NodeGroupOutput', 'GeometryNodeInstanceOnPoints', 'GeometryNodeMeshCube')]
+    g.links.new(inp.outputs[0], put.inputs['Points'])
+    g.links.new(stamp.outputs['Mesh'], put.inputs['Instance'])
+    g.links.new(put.outputs[0], out.inputs[0])
+    o = cube(name, c)
+    o.modifiers.new('G', 'NODES').node_group = g
+    return o
+for f in (group, kit, add, inst, select, scatter):
+    setattr(builtins, f.__name__, f)
+"#}),
+    );
+    (mcp, dir)
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn gltf_verify_expects_what_collection_instances_hold() {
+    let (mut mcp, dir) = instance_session("instances");
+    let mut checks = Checks::default();
+    let skipped = |name: &str| json!([{"name": name, "reason": "instanced, and not in the exported collection itself"}]);
+    let library = json!(dir.join("kit.blend"));
+    let linked = format!(
+        "k = kit(True)\nD.libraries.write({library}, {{k}})\nclear()\nwith D.libraries.load({library}, link=True) as (a, b):\n    b.collections = ['Kit']\ninst('A', b.collections[0])\ncube('Box').data.materials.append(D.materials.new('Wood'))"
+    );
+    // (name, setup, options, objects in the file, meshes, triangles and
+    // materials, left out)
+    for (name, setup, options, names, geometry, left_out) in [
+        (
+            "one",
+            "inst('A', kit())",
+            json!({}),
+            json!(["A", "Crate"]),
+            [1, 12, 1],
+            json!([]),
+        ),
+        (
+            "twice",
+            "k = kit()\ninst('A', k)\ninst('B', k).location.x = 5",
+            json!({}),
+            json!(["A", "B", "Crate", "Crate"]),
+            [2, 24, 1],
+            json!([]),
+        ),
+        (
+            "nested",
+            "k, r = kit(), group('Room')\ninst('In1', k, r)\ninst('In2', k, r)\ncube('Table', r)\ninst('A', r)",
+            json!({}),
+            json!(["A", "Crate", "Crate", "In1", "In2", "Table"]),
+            [3, 36, 1],
+            json!([]),
+        ),
+        (
+            "offset",
+            "k = kit()\nk.instance_offset = (1, 2, 3)\ninst('A', k)",
+            json!({}),
+            json!(["A", "Crate"]),
+            [1, 12, 1],
+            json!([]),
+        ),
+        (
+            "source_in_scene",
+            "k = kit()\nC.scene.collection.children.link(k)\ninst('A', k)",
+            json!({}),
+            json!(["A", "Crate", "Crate"]),
+            [2, 24, 1],
+            json!([]),
+        ),
+        // The instance has Blender evaluate the source, excluded or not.
+        (
+            "source_excluded",
+            "k = kit(True)\nC.scene.collection.children.link(k)\ninst('A', k)\noff('Kit')",
+            json!({}),
+            json!(["A", "Crate", "Crate"]),
+            [2, 48, 1],
+            json!([]),
+        ),
+        (
+            "modifiers",
+            "k = kit(True)\ninst('A', k)\ninst('B', k)",
+            json!({}),
+            json!(["A", "B", "Crate", "Crate"]),
+            [2, 48, 1],
+            json!([]),
+        ),
+        (
+            "modifiers_not_applied",
+            "inst('A', kit(True))",
+            json!({"export_apply": false}),
+            json!(["A", "Crate"]),
+            [1, 12, 1],
+            json!([]),
+        ),
+        (
+            "modifiers_on_an_object_not_shown",
+            "k = kit(True)\ninst('A', k)\nD.objects['Crate'].hide_viewport = True",
+            json!({}),
+            json!(["A", "Crate"]),
+            [1, 24, 1],
+            json!([]),
+        ),
+        (
+            "modifiers_in_a_collection_not_shown",
+            "k = kit(True)\nk.hide_viewport = True\ninst('A', k)",
+            json!({}),
+            json!(["A", "Crate"]),
+            [1, 24, 1],
+            json!([]),
+        ),
+        (
+            "subcollection_and_child",
+            "k = kit()\ncube('Part', group('Sub', k))\ncube('Lid', k).parent = D.objects['Crate']\ninst('A', k)",
+            json!({}),
+            json!(["A", "Crate", "Lid", "Part"]),
+            [3, 36, 1],
+            json!([]),
+        ),
+        // The instance decides what is selected, not the objects in it.
+        (
+            "selected",
+            "k = kit()\ncube('Table', k)\ninst('A', k)\ninst('B', k)\nselect('A')",
+            json!({"use_selection": true}),
+            json!(["A", "Crate", "Table"]),
+            [2, 24, 1],
+            json!([]),
+        ),
+        (
+            "selected_source",
+            "k = kit()\nC.scene.collection.children.link(k)\ninst('A', k)\nselect('Crate')",
+            json!({"use_selection": true}),
+            json!(["Crate"]),
+            [1, 12, 1],
+            json!([]),
+        ),
+        (
+            "selected_child_of_the_empty",
+            "cube('Box').parent = inst('A', kit())\nselect('Box')",
+            json!({"use_selection": true}),
+            json!(["Box"]),
+            [1, 12, 0],
+            json!([]),
+        ),
+        (
+            "visible",
+            "k = kit()\ncube('Table', k).hide_viewport = True\ninst('A', k)\ninst('B', k).hide_set(True)",
+            json!({"use_visible": true}),
+            json!(["A", "Crate"]),
+            [1, 12, 1],
+            json!([]),
+        ),
+        (
+            "renderable",
+            "k = kit()\ncube('Table', k).hide_render = True\ns = group('Sub', k)\ncube('Part', s)\ns.hide_render = True\nr = group('Room')\nfor name in ('In1', 'In2'):\n    inst(name, k, r)\nD.objects['In2'].hide_render = True\ninst('A', r)",
+            json!({"use_renderable": true}),
+            json!(["A", "Crate", "In1"]),
+            [1, 12, 1],
+            json!([]),
+        ),
+        // The collection's objects only, and an instance's are not.
+        (
+            "collection_with_the_empty",
+            "x = coll('X')\ncube('Box', x)\nk = kit()\nfor name in ('A', 'B'):\n    inst(name, k, x)",
+            json!({"collection": "X"}),
+            json!(["A", "B", "Box"]),
+            [1, 12, 0],
+            skipped("Crate"),
+        ),
+        (
+            "active_collection_with_the_empty",
+            "x = coll('X')\ncube('Box', x)\ninst('A', kit(), x)\nC.view_layer.active_layer_collection = layer('X')",
+            json!({"use_active_collection": true}),
+            json!(["A", "Box"]),
+            [1, 12, 0],
+            skipped("Crate"),
+        ),
+        (
+            "collection_with_empty_and_source",
+            "x = coll('X')\nk = kit()\nx.children.link(k)\ninst('A', k, x)",
+            json!({"collection": "X"}),
+            json!(["A", "Crate", "Crate"]),
+            [2, 24, 1],
+            json!([]),
+        ),
+        (
+            "cameras_and_lights_off",
+            "k = kit()\nadd('Cam', D.cameras.new('Cam'), k)\nadd('Sun', D.lights.new('Sun', 'SUN'), k)\ninst('A', k)",
+            json!({}),
+            json!(["A", "Crate"]),
+            [1, 12, 1],
+            json!([]),
+        ),
+        (
+            "cameras_and_lights_on",
+            "k = kit()\nadd('Cam', D.cameras.new('Cam'), k)\nadd('Sun', D.lights.new('Sun', 'SUN'), k)\ninst('A', k)\ninst('B', k)",
+            json!({"export_cameras": true, "export_lights": true}),
+            json!(["A", "B", "Cam", "Cam", "Crate", "Crate", "Sun", "Sun"]),
+            [2, 24, 1],
+            json!([]),
+        ),
+        (
+            "rig",
+            "k = group('Kit')\na = rig()\nb = body('Body', (), a)\nb.parent = a\nfor o in (a, b):\n    k.objects.link(o)\n    C.scene.collection.objects.unlink(o)\ninst('A', k)\ninst('B', k)",
+            json!({}),
+            json!(["A", "B", "Body", "Body", "Rig", "Rig"]),
+            [2, 4, 0],
+            json!([]),
+        ),
+        // One of the two materials called Wood comes from a library.
+        (
+            "linked",
+            linked.as_str(),
+            json!({}),
+            json!(["A", "Box", "Crate"]),
+            [2, 36, 2],
+            json!([]),
+        ),
+        // One node stands for the three crates.
+        (
+            "gpu_instancing",
+            "k = kit()\nfor n in range(2):\n    add('Crate', D.meshes['Crate'], k)\ninst('A', k)",
+            json!({"export_gpu_instances": true}),
+            json!(["A"]),
+            [3, 36, 1],
+            json!([]),
+        ),
+    ] {
+        let out = switched(&mut mcp, &dir, "glb", setup, json!({"options": options}));
+        let held = json!(held(&mut mcp, &out.data["path"]));
+        let objects = match name {
+            "gpu_instancing" => 4,
+            _ => names.as_array().unwrap().len(),
+        };
+        let verify = &out.data["verify"];
+        let counts =
+            json!({"objects": geometry[0], "triangles": geometry[1], "materials": geometry[2]});
+        checks.add(
+            name,
+            held == names
+                && out.data["objects"] == objects
+                && out.data["left_out"] == left_out
+                && verify["expected"] == counts
+                && verify["imported"] == counts
+                && verify["parity"] == true
+                && verify.get("lost_modifiers").is_none()
+                && verify.get("instances").is_none(),
+            format!("{held} {} {}", out.text, out.data),
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+    checks.finish("INSTANCE_CHECKS");
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn gltf_verify_fails_what_collection_instances_lose() {
+    let (mut mcp, dir) = instance_session("instloss");
+    let mut checks = Checks::default();
+    let own =
+        "makes instances of its own, or can: the exporter does not write those inside an instance";
+    let whole = "export_hierarchy_full_collections can change what is written of it: export without that option";
+    let astray = "it or its parent is not in the scene";
+    let off = "it is switched off, so Blender may not have evaluated it";
+    let twice = |a: &str, b: &str| {
+        format!("'{a}' holds it in both '{a}' and '{b}': remove it from one of them")
+    };
+    let apart = |c: &str| {
+        format!(
+            "it, its parent and its children are not all in '{c}': move them into one collection"
+        )
+    };
+    // (name, setup, options, objects in the file, objects counted, meshes and
+    // triangles the instances hold, meshes and triangles in the file, findings)
+    for (name, setup, options, names, count, expected, imported, findings) in [
+        // The exporter goes by the first collection of an object.
+        (
+            "first_in_another_collection",
+            "z = group('Another')\ncube('Crate', z)\nk = group('Kit')\nk.objects.link(D.objects['Crate'])\ninst('A', k)",
+            json!({}),
+            json!(["A"]),
+            1,
+            [1, 12],
+            [0, 0],
+            json!([[
+                "Crate",
+                "Blender lists it in 'Another' first, not in 'Kit': remove it from 'Another', or instance a separate copy of it"
+            ]]),
+        ),
+        (
+            "in_a_subcollection_too",
+            "k = kit()\ngroup('Sub', k).objects.link(D.objects['Crate'])\ninst('A', k)",
+            json!({}),
+            json!(["A", "Crate", "Crate"]),
+            1,
+            [1, 12],
+            [2, 24],
+            json!([["Crate", twice("Kit", "Sub")]]),
+        ),
+        (
+            "child_in_a_subcollection",
+            "k = kit()\ncube('Lid', group('Sub', k)).parent = D.objects['Crate']\ninst('A', k)",
+            json!({}),
+            json!(["A", "Crate", "Lid", "Lid", "Lid"]),
+            1,
+            [2, 24],
+            [4, 48],
+            json!([["Crate", apart("Kit")], ["Lid", apart("Sub")]]),
+        ),
+        (
+            "child_outside_the_collection",
+            "k = kit()\ncube('Lid', group('Another')).parent = D.objects['Crate']\ninst('A', k)",
+            json!({}),
+            json!(["A", "Crate", "Lid"]),
+            1,
+            [1, 12],
+            [2, 24],
+            json!([["Crate", apart("Kit")]]),
+        ),
+        (
+            "subcollection_reached_twice",
+            "k = group('Kit')\ns = group('Sub', group('Left', k))\ngroup('Right', k).children.link(s)\ncube('Part', s)\ninst('A', k)",
+            json!({}),
+            json!(["A", "Part", "Part"]),
+            1,
+            [1, 12],
+            [2, 24],
+            json!([["Sub", "it is in 'Kit' twice, or has the same name"]]),
+        ),
+        // Part is written twice in Left and not in Right: the sums agree.
+        (
+            "loss_and_repeat_cancel_out",
+            "a, b, r = group('Kit A'), group('Kit B'), group('Room')\np = cube('Part', a)\ngroup('Sub', a).objects.link(p)\nb.objects.link(p)\ninst('Left', a, r)\ninst('Right', b, r).location.x = 10\ninst('A', r)",
+            json!({}),
+            json!(["A", "Left", "Part", "Part", "Right"]),
+            1,
+            [2, 24],
+            [2, 24],
+            json!([["Part", twice("Kit A", "Sub")]]),
+        ),
+        // With the collection hierarchy, a subcollection's objects are not
+        // seen as instanced, so nothing about an instance is certain.
+        (
+            "collection_hierarchy",
+            "k = kit()\ncube('Part', group('Sub', k))\ninst('A', k)",
+            json!({"export_hierarchy_full_collections": true}),
+            json!(["A", "Crate", "Part", "Scene Collection", "Sub"]),
+            1,
+            [2, 24],
+            [2, 24],
+            json!([["A", whole]]),
+        ),
+        (
+            "hierarchy_subcollection_visible",
+            "k = kit()\ncube('Part', group('Sub', k))\ninst('A', k)",
+            json!({"use_visible": true, "export_hierarchy_full_collections": true}),
+            json!(["A", "Crate", "Scene Collection", "Sub"]),
+            1,
+            [2, 24],
+            [1, 12],
+            json!([["A", whole]]),
+        ),
+        // Extra leaks out of an instance that is left out, and Wanted is lost.
+        (
+            "hierarchy_instance_left_out",
+            "k = group('Kit')\ncube('Extra', group('Sub', k))\ninst('A', k).hide_render = True\nz = group('AAA')\nw = cube('Wanted', z)\nw.parent = add('Top', None, z)\ncoll('ZZZ').objects.link(w)",
+            json!({"use_renderable": true, "export_hierarchy_full_collections": true}),
+            json!(["Extra", "Scene Collection", "Sub"]),
+            1,
+            [1, 12],
+            [1, 12],
+            json!([["Wanted", astray], ["A", whole]]),
+        ),
+        (
+            "hierarchy_from_an_unlinked_collection",
+            "r = group('Root')\nk = group('Kit', r)\ninst('A', k, r)\nz = group('AAA')\nw = cube('Wanted', z)\nw.parent = add('Top', None, z)\nk.objects.link(w)",
+            json!({"collection": "Root", "export_hierarchy_full_collections": true}),
+            json!(["A", "Root"]),
+            0,
+            [0, 0],
+            [0, 0],
+            json!([["Root", whole]]),
+        ),
+        (
+            "camera_on_a_missing_bone",
+            "k = kit()\na = rig()\nk.objects.link(a)\nC.scene.collection.objects.unlink(a)\nc = add('Cam', D.cameras.new('Cam'), k)\nc.parent, c.parent_type, c.parent_bone = a, 'BONE', 'Deleted'\ninst('A', k)",
+            json!({"export_cameras": true}),
+            json!(["A", "Crate", "Rig"]),
+            1,
+            [1, 12],
+            [1, 12],
+            json!([["Cam", "its parent bone does not exist"]]),
+        ),
+        // Both bodies are written on the first of the two rigs.
+        (
+            "armature_that_is_no_parent",
+            "k = group('Kit')\na = rig()\nb = body('Body', (), a)\nfor o in (a, b):\n    k.objects.link(o)\n    C.scene.collection.objects.unlink(o)\ninst('A', k)\ninst('B', k).location.x = 5",
+            json!({}),
+            json!(["A", "B", "Body", "Body", "Rig", "Rig"]),
+            2,
+            [2, 4],
+            [2, 4],
+            json!([["Body", "its armature is not its parent, or is left out"]]),
+        ),
+        (
+            "child_of_an_offset_instance",
+            "k = kit()\nk.instance_offset.x = 2\ncube('Box').parent = inst('A', k)",
+            json!({}),
+            json!(["A", "Box", "Crate"]),
+            2,
+            [2, 24],
+            [2, 24],
+            json!([[
+                "A",
+                "it has children, which the offset of the collection it instances moves in the file"
+            ]]),
+        ),
+        // Blender never gave Crate its position, so it is written at 0.
+        (
+            "position_of_an_instance_switched_off",
+            "inst('A', kit()).hide_viewport = True\nD.objects['Crate'].location.x = 3",
+            json!({}),
+            json!(["A", "Crate"]),
+            2,
+            [1, 12],
+            [1, 12],
+            json!([["A", off], ["Crate", off]]),
+        ),
+        (
+            "position_in_a_collection_not_shown",
+            "k = kit()\nk.hide_viewport = True\ninst('A', k)\nD.objects['Crate'].location.x = 3",
+            json!({}),
+            json!(["A", "Crate"]),
+            2,
+            [1, 12],
+            [1, 12],
+            json!([["Crate", off]]),
+        ),
+        // Six stamps, on the faces of Ground, become one.
+        (
+            "faces_in_an_instance",
+            "k = group('Kit')\ng = cube('Ground', k)\ng.instance_type = 'FACES'\ncube('Stamp', k).parent = g\ninst('A', k)\ninst('B', k)",
+            json!({}),
+            json!(["A", "B", "Ground", "Ground", "Stamp", "Stamp"]),
+            2,
+            [4, 48],
+            [4, 48],
+            json!([["Ground", own]]),
+        ),
+        (
+            "geometry_nodes_in_an_instance",
+            "k = kit()\nscatter('Spots', k)\ninst('A', k)",
+            json!({"export_gn_mesh": true}),
+            json!(["A", "Crate", "Spots"]),
+            3,
+            [1, 12],
+            [1, 12],
+            json!([["Spots", own]]),
+        ),
+        (
+            "particles_in_an_instance",
+            "k = kit()\nD.objects['Crate'].modifiers.new('P', 'PARTICLE_SYSTEM')\np = D.objects['Crate'].particle_systems[0].settings\np.type, p.count, p.render_type, p.instance_object = 'HAIR', 5, 'OBJECT', cube('Leaf', k)\ninst('A', k)",
+            json!({}),
+            json!(["A", "Crate", "Leaf"]),
+            1,
+            [2, 24],
+            [2, 24],
+            json!([["Crate", own]]),
+        ),
+    ] {
+        let out = switched(&mut mcp, &dir, "glb", setup, json!({"options": options}));
+        let held = json!(held(&mut mcp, &out.data["path"]));
+        let verify = &out.data["verify"];
+        let findings: Vec<Value> = findings
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| json!({"object": f[0], "reason": f[1]}))
+            .collect();
+        let counted = out.data.get("not_counted").is_none();
+        checks.add(
+            name,
+            held == names
+                && out.data["objects"] == count
+                && counted != out.text.contains("Objects inside collection instances are not counted: ")
+                && verify["expected"]["objects"] == expected[0]
+                && verify["expected"]["triangles"] == expected[1]
+                && verify["imported"]["objects"] == imported[0]
+                && verify["imported"]["triangles"] == imported[1]
+                && verify["parity"] == false
+                && verify["instances"]
+                    == json!({"status": "not_verified", "count": findings.len(), "objects": findings})
+                && out.text.contains("\nCollection instances: NOT VERIFIED, so parity is false. ")
+                && findings
+                    .iter()
+                    .all(|f| out.text.contains(f["reason"].as_str().unwrap())),
+            format!("{held} {} {}", out.text, out.data),
+        );
+    }
+
+    // An empty on the faces of an object is written many times over.
+    let setup = "g = cube('Ground')\ng.instance_type = 'FACES'\ninst('A', kit()).parent = g";
+    let out = switched(&mut mcp, &dir, "glb", setup, json!({}));
+    let verify = &out.data["verify"];
+    checks.add(
+        "instance_on_faces",
+        verify["parity"] == false
+            && verify["instances"]["objects"] == json!([{"object": "Ground", "reason": own}]),
+        format!("{} {}", out.text, out.data),
+    );
+
+    // Blender does not evaluate what only a switched-off empty instances.
+    for (name, switch) in [
+        ("empty_excluded", "off()"),
+        ("empty_disabled", "D.objects['A'].hide_viewport = True"),
+    ] {
+        let setup = format!("inst('A', kit(True), coll())\n{switch}");
+        let out = switched(&mut mcp, &dir, "glb", &setup, json!({}));
+        let verify = &out.data["verify"];
+        checks.add(
+            name,
+            verify["imported"]["triangles"] == 12
+                && verify["parity"] == false
+                && verify["lost_modifiers"]
+                    == json!({"count": 1, "objects": [{"object": "Crate", "modifiers": ["Mirror"]}]}),
+            format!("{} {}", out.text, out.data),
+        );
+    }
+
+    // An exporter that drops a mesh inside an instance.
+    let tree = "from io_scene_gltf2.blender.exp.tree import VExportTree as T\n";
+    mcp.ok(
+        "exec",
+        json!({"code": format!("{tree}T.kept = T.node_filter_inheritable_is_kept\nT.node_filter_inheritable_is_kept = lambda self, uuid, in_instance=False: self.nodes[uuid].blender_object.name != 'Crate' and self.kept(uuid, in_instance)")}),
+    );
+    let setup = "k = kit()\ncube('Table', k)\ninst('A', k)";
+    let out = switched(&mut mcp, &dir, "glb", setup, json!({}));
+    let held = held(&mut mcp, &out.data["path"]);
+    let verify = &out.data["verify"];
+    checks.add(
+        "dropped_by_the_exporter",
+        held == ["A", "Table"]
+            && verify["expected"] == json!({"objects": 2, "triangles": 24, "materials": 1})
+            && verify["imported"] == json!({"objects": 1, "triangles": 12, "materials": 0})
+            && verify["parity"] == false
+            && out.text.contains("): MISMATCH. "),
+        format!("{held:?} {} {}", out.text, out.data),
+    );
+    mcp.ok(
+        "exec",
+        json!({"code": format!("{tree}T.node_filter_inheritable_is_kept = T.kept")}),
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+    checks.finish("INSTANCE_LOSS_CHECKS");
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn gltf_export_goes_through_with_an_instance_inside_itself() {
+    let (mut mcp, dir) = instance_session("instcycle");
+    // The parent of the empty is in the instance, with the empty as its child.
+    let setup = "clear()\np = cube('Part', group('Kit'))\ninst('A', D.collections['Kit']).parent = p\ncube('Box')";
+    mcp.ok("exec", json!({"code": setup}));
+    let mut args = json!({"action": "export", "path": dir.join("x.glb")});
+    let out = mcp.ok("file", args.clone());
+    let note = "Objects inside collection instances are not counted: A (it or its parent is not in the scene)";
+    assert_eq!(out.data["objects"], 2, "{}", out.text);
+    assert!(out.text.contains(note), "{}", out.text);
+    let data = out.data["not_counted"].as_str();
+    assert!(data.is_some_and(|n| n.starts_with(note)), "{}", out.data);
+    args["verify_reimport"] = json!(true);
+    let verify = &mcp.ok("file", args).data["verify"];
+    assert_eq!(verify["parity"], false, "{verify}");
+    assert_eq!(verify["instances"]["status"], "not_verified", "{verify}");
+    std::fs::remove_dir_all(&dir).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn gltf_verify_survives_geometry_nodes_switched_off() {
+    let (mut mcp, dir) = instance_session("instnodes");
+    let off = "it is switched off, so Blender may not have evaluated it";
+    for apply in [true, false] {
+        let setup =
+            "scatter('Spots', group('Kit'))\ninst('A', D.collections['Kit']).hide_viewport = True";
+        let extra = json!({"options": {"export_apply": apply}});
+        let out = switched(&mut mcp, &dir, "glb", setup, extra);
+        let verify = &out.data["verify"];
+        assert_eq!(verify["parity"], false, "{verify}");
+        assert_eq!(
+            verify["instances"]["objects"],
+            json!([{"object": "A", "reason": off}, {"object": "Spots", "reason": off}]),
+            "{verify}"
+        );
+        let lost = json!({"count": 1, "objects": [{"object": "Spots", "modifiers": ["G"]}]});
+        assert_eq!(
+            verify.get("lost_modifiers"),
+            apply.then_some(&lost),
+            "{verify}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn gltf_verify_passes_once_its_advice_is_followed() {
+    let (mut mcp, dir) = instance_session("instadvice");
+    let mut checks = Checks::default();
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+import builtins
+def slide(o):
+    for frame, x in ((1, 0), (10, 7)):
+        o.location.x = x
+        o.keyframe_insert('location', frame=frame)
+def offset_kit():
+    c = kit()
+    c.instance_offset.x = 1
+    return c
+def second():
+    return D.scenes.new('Second').collection
+for f in (slide, offset_kit, second):
+    setattr(builtins, f.__name__, f)
+"#}),
+    );
+    let misplaced = |option: &str| {
+        format!(
+            "{option} misplaces what it instances, by the offset of 'Kit': set that offset to 0, or switch the option off"
+        )
+    };
+    let flatten = misplaced("export_hierarchy_flatten_objs");
+    let animated = misplaced("export_animations");
+    let first = "Blender lists it in 'AAA' first, not in 'Kit': remove it from 'AAA', or instance a separate copy of it".to_string();
+    let twice = "'Kit' holds it in both 'Kit' and 'Sub': remove it from one of them".to_string();
+    let apart =
+        "it, its parent and its children are not all in 'Kit': move them into one collection"
+            .to_string();
+    let scenes = "it has collection instances, and only the active scene is counted and checked: export with use_active_scene=true".to_string();
+    let sorted_first = "p = cube('Crate', group('Kit'))\ngroup('AAA').objects.link(p)\ninst('A', D.collections['Kit'])";
+    let in_both = "k = kit()\ngroup('Sub', k).objects.link(D.objects['Crate'])\ninst('A', k)";
+    let kits = "D.collections['Kit']";
+    let zero = format!("{kits}.instance_offset = (0, 0, 0)");
+    let none = json!({});
+    let flat = json!({"export_hierarchy_flatten_objs": true});
+    let still = json!({"export_animations": false});
+    let all = json!({"use_active_scene": false});
+    let all_cameras = json!({"use_active_scene": false, "export_cameras": true});
+    // (name, setup, options, the object named, the reason, scene objects
+    // counted, what following the advice changes, and the options then)
+    for (name, setup, options, object, reason, count, fix, then) in [
+        (
+            "other_collection_removed",
+            sorted_first,
+            &none,
+            "Crate",
+            &first,
+            1,
+            "D.collections['AAA'].objects.unlink(D.objects['Crate'])".to_string(),
+            &none,
+        ),
+        (
+            "other_collection_copy",
+            sorted_first,
+            &none,
+            "Crate",
+            &first,
+            1,
+            format!(
+                "p, k = D.objects['Crate'], {kits}\nk.objects.unlink(p)\nk.objects.link(p.copy())"
+            ),
+            &none,
+        ),
+        (
+            "twice_removed_from_the_subcollection",
+            in_both,
+            &none,
+            "Crate",
+            &twice,
+            1,
+            "D.collections['Sub'].objects.unlink(D.objects['Crate'])".to_string(),
+            &none,
+        ),
+        (
+            "twice_removed_from_the_collection",
+            in_both,
+            &none,
+            "Crate",
+            &twice,
+            1,
+            format!("{kits}.objects.unlink(D.objects['Crate'])"),
+            &none,
+        ),
+        (
+            "child_moved_in",
+            "k = kit()\ncube('Lid', group('Another')).parent = D.objects['Crate']\ninst('A', k)",
+            &none,
+            "Crate",
+            &apart,
+            1,
+            format!(
+                "p = D.objects['Lid']\nD.collections['Another'].objects.unlink(p)\n{kits}.objects.link(p)"
+            ),
+            &none,
+        ),
+        (
+            "flattened_offset_cleared",
+            "inst('A', offset_kit())",
+            &flat,
+            "A",
+            &flatten,
+            1,
+            zero.clone(),
+            &flat,
+        ),
+        (
+            "flattened_option_off",
+            "inst('A', offset_kit())",
+            &flat,
+            "A",
+            &flatten,
+            1,
+            String::new(),
+            &none,
+        ),
+        (
+            "nested_flattened",
+            "r = group('Room')\ninst('In', offset_kit(), r)\ninst('A', r)",
+            &flat,
+            "In",
+            &flatten,
+            1,
+            zero.clone(),
+            &flat,
+        ),
+        (
+            "animated_offset_cleared",
+            "slide(inst('A', offset_kit()))",
+            &none,
+            "A",
+            &animated,
+            1,
+            zero.clone(),
+            &none,
+        ),
+        (
+            "animated_option_off",
+            "slide(inst('A', offset_kit()))",
+            &none,
+            "A",
+            &animated,
+            1,
+            String::new(),
+            &still,
+        ),
+        (
+            "nested_animated",
+            "r = group('Room')\nslide(inst('In', offset_kit(), r))\ninst('A', r)",
+            &none,
+            "In",
+            &animated,
+            1,
+            zero.clone(),
+            &none,
+        ),
+        (
+            "animated_parent",
+            "p = add('Rail', None, C.scene.collection)\ninst('A', offset_kit()).parent = p\nslide(p)",
+            &none,
+            "A",
+            &animated,
+            2,
+            zero.clone(),
+            &none,
+        ),
+        (
+            "another_scene",
+            "k = kit()\ninst('A', k)\ninst('Z', k, second())",
+            &all,
+            "Second",
+            &scenes,
+            1,
+            String::new(),
+            &none,
+        ),
+        // The camera of the other scene is lost, which no mesh count shows.
+        (
+            "camera_lost_in_another_scene",
+            "inst('A', kit())\nk = group('CamKit')\no = add('Cam', D.cameras.new('Cam'), k)\ngroup('AAA').objects.link(o)\ninst('Z', k, second())",
+            &all_cameras,
+            "Second",
+            &scenes,
+            1,
+            String::new(),
+            &none,
+        ),
+        (
+            "only_another_scene",
+            "cube('Box')\ninst('Z', kit(), second())",
+            &all,
+            "Second",
+            &scenes,
+            1,
+            String::new(),
+            &none,
+        ),
+        // The instances of another scene do not matter where it is not
+        // exported, nor does another scene without any.
+        (
+            "another_scene_not_exported",
+            "k = kit()\ninst('A', k)\ninst('Z', k, second())",
+            &none,
+            "",
+            &scenes,
+            2,
+            String::new(),
+            &none,
+        ),
+        (
+            "another_scene_without_instances",
+            "inst('A', kit())\nadd('Mark', None, second())",
+            &all,
+            "",
+            &scenes,
+            2,
+            String::new(),
+            &all,
+        ),
+    ] {
+        let out = switched(&mut mcp, &dir, "glb", setup, json!({"options": options}));
+        let verify = &out.data["verify"];
+        let refused = json!({"status": "not_verified", "count": 1, "objects": [{"object": object, "reason": reason}]});
+        let note =
+            format!("Objects inside collection instances are not counted: {object} ({reason}).");
+        let told = if object.is_empty() {
+            verify["parity"] == true && out.data.get("not_counted").is_none()
+        } else {
+            verify["parity"] == false
+                && verify["instances"] == refused
+                && out.data["not_counted"] == note
+        };
+        checks.add(
+            name,
+            told && out.data["objects"] == count,
+            format!("{} {}", out.text, out.data),
+        );
+        mcp.ok(
+            "exec",
+            json!({"code": format!("{fix}\nC.view_layer.update()")}),
+        );
+        let after = mcp.ok(
+            "file",
+            json!({"action": "export", "path": dir.join("y.glb"), "verify_reimport": true, "options": then}),
+        );
+        checks.add(
+            &format!("{name}_then_verified"),
+            after.data["verify"]["parity"] == true,
+            format!("{} {}", after.text, after.data),
+        );
+        mcp.ok(
+            "exec",
+            json!({"code": "if 'Second' in D.scenes:\n    D.scenes.remove(D.scenes['Second'])"}),
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    mcp.ok("session", json!({"action": "close"}));
+    checks.finish("INSTANCE_ADVICE_CHECKS");
+}
+
 #[test]
 #[ignore = "needs Blender installed"]
 fn gltf_verify_matches_a_rig_with_bone_shapes() {

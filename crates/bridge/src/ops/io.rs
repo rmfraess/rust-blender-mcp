@@ -1618,11 +1618,15 @@ def label(o):
 /// FBX_CHOICE.
 const VERIFY: &CStr = cr#"
 import json
+from collections import Counter
 
 import bpy
 
 SHOWN = 8       # objects named in the line of text
 LISTED = 100    # objects in the data
+EXPANDED = 1000000  # objects counted in collection instances
+OWN = "makes instances of its own, or can: the exporter does not write those inside an instance"
+WHOLE = "export_hierarchy_full_collections can change what is written of it: export without that option"
 SKIP = {"window_managers", "screens", "workspaces"}
 
 def ids():
@@ -1651,26 +1655,25 @@ def geometry(objs, evaluated, kinds=("MESH",), needs="any", fbx=False):
     dg = bpy.context.evaluated_depsgraph_get() if live else None
     count = tris = 0
     mats = set()
-    seen = {}
-    for o in objs:
+    for o, copies in Counter(objs).items():
         if o.type not in kinds:
             continue
-        if o not in seen:
-            seen[o] = measured(o, dg if evaluated or o.type != "MESH" else None, needs, fbx)
-        if seen[o] is None:
+        found = measured(o, dg if evaluated or o.type != "MESH" else None, needs, fbx)
+        if found is None:
             continue
-        count += 1
-        tris += seen[o][0]
-        mats |= seen[o][1]
+        count += copies
+        tris += copies * found[0]
+        mats |= found[1]
     return count, tris, len(mats)
 
 def measured(o, dg, needs, fbx):
     """(triangles, materials) of one object's mesh, or None when the format
-    writes no mesh for it. FBX writes one for every object, and tells
-    materials apart by datablock, since a linked and a local one can share a
-    name."""
+    writes no mesh for it. FBX writes one for every object. FBX and glTF
+    (needs "faces") tell materials apart by datablock, since a linked and a
+    local one can share a name."""
+    exact = fbx or needs == "faces"
     src = o.evaluated_get(dg) if dg else o
-    if fbx and dg and (o.type != "MESH" or not o.visible_get()):
+    if exact and dg and (o.type != "MESH" or not o.visible_get()):
         # As the exporter evaluates it: what the view layer does not show can
         # have an evaluated copy whose modifiers have not run yet.
         me = src.to_mesh(preserve_all_data_layers=True, depsgraph=dg)
@@ -1689,12 +1692,12 @@ def measured(o, dg, needs, fbx):
     me.polygons.foreach_get("material_index", idx)
     slots = src.material_slots
     mats = {slots[i].material for i in set(idx) if i < len(slots) and slots[i].material is not None}
-    mats = {m.original if fbx else m.name for m in mats}
+    mats = {m.original if exact else m.name for m in mats}
     if dg or o.type != "MESH":
         src.to_mesh_clear()
     return tris, mats
 
-def fbx_geometry(kw, targets, evaluated):
+def fbx_geometry(kw, targets, evaluated, *_):
     """What the FBX file should hold, by the exporter's own choice."""
     from io_scene_fbx.fbx_utils import BLENDER_OBJECT_TYPES_MESHLIKE
     kw = json.loads(kw)
@@ -1704,9 +1707,12 @@ def fbx_geometry(kw, targets, evaluated):
     meshlike = types & BLENDER_OBJECT_TYPES_MESHLIKE
     return geometry(records, evaluated, meshlike, fbx=True)
 
-def gltf_taken(kw, targets):
-    """The scene objects the glTF exporter takes, by the filters of its
-    tree (io_scene_gltf2, filter_tag)."""
+def gltf_filters(kw, targets):
+    """The filters of the glTF exporter's tree (io_scene_gltf2, filter_tag):
+    whether an object is in the exported collection, and whether the other
+    options keep it. An instanced object is neither selected nor hidden with
+    the eye itself: its instance is. And {object: its users_collection}, which
+    takes a pass over the file for each object when read from Blender."""
     context = bpy.context
     members = None
     if kw.get("collection"):
@@ -1718,19 +1724,26 @@ def gltf_taken(kw, targets):
         members = set(coll.all_objects if nested else coll.objects)
     left_out = bpy.data.collections.get("glTF_not_exported")
 
-    def takes(o):
-        if members is not None and o not in members:
-            return False
+    homes = {}
+    for c in [*bpy.data.collections, *(s.collection for s in bpy.data.scenes)]:
+        for o in c.objects:
+            homes.setdefault(o, []).append(c)
+
+    def member(o):
+        return members is None or o in members
+
+    def kept(o, instanced=False):
         if left_out and o.name in left_out.objects:
             return False
-        if kw.get("use_selection") and not (o in targets if targets else o.select_get()):
+        if kw.get("use_selection") and not instanced and not (o in targets if targets else o.select_get()):
             return False
         if kw.get("use_visible") and (
-            not o.visible_get() or o.hide_viewport or all(c.hide_viewport for c in o.users_collection)
+            not instanced and not o.visible_get()
+            or o.hide_viewport or all(c.hide_viewport for c in homes.get(o, ()))
         ):
             return False
         if kw.get("use_renderable") and (
-            o.hide_render or all(c.hide_render for c in o.users_collection)
+            o.hide_render or all(c.hide_render for c in homes.get(o, ()))
         ):
             return False
         if o.type == "CAMERA" and not kw.get("export_cameras"):
@@ -1739,7 +1752,165 @@ def gltf_taken(kw, targets):
             return False
         return True
 
-    return sorted((o for o in context.scene.objects if takes(o)), key=lambda o: o.name)
+    return member, kept, homes
+
+def gltf_taken(kw, targets):
+    """The scene objects the glTF exporter takes."""
+    member, kept, _ = gltf_filters(kw, targets)
+    return sorted((o for o in bpy.context.scene.objects if member(o) and kept(o)), key=lambda o: o.name)
+
+def instances(o):
+    """The collection the object instances, if any."""
+    return o.instance_collection if o.instance_type == "COLLECTION" else None
+
+def gltf_instances(kw, targets):
+    """What the collection instances the glTF exporter takes hold: (the
+    copies of each object, those outside the exported collection, {what may
+    not be written that way: why}). The exporter writes exactly what an
+    instance holds when each object is linked first to the collection it is
+    reached through, as its parent and children are. What it does with
+    anything else is not predicted."""
+    unsure = {}
+    try:
+        found = gltf_expanded(kw, targets, unsure.setdefault)
+        if sum(found.values()) > EXPANDED:
+            raise ValueError(f"more than {EXPANDED} objects")
+    except Exception as e:
+        return Counter(), set(), {bpy.context.scene: f"its collection instances could not be counted: {e}"}
+    held = Counter({o: n for (o, chosen), n in found.items() if chosen})
+    return held, {o for o, chosen in found if not chosen}, unsure
+
+def gltf_expanded(kw, targets, doubt):
+    """{(object, whether it is in the exported collection): copies} for all
+    instances. Calls doubt(what, why)."""
+    top = bpy.context.scene.collection
+    whole = kw.get("export_hierarchy_full_collections")
+    root = whole and kw.get("collection") and bpy.data.collections.get(kw["collection"])
+    if root and (root.library or root not in [top, *top.children_recursive]):
+        doubt(root, WHOLE)
+    makers = [o for o in bpy.data.objects if instances(o)]
+    if not makers:
+        return Counter()
+    # Without a collection, the exporter takes every scene unless told not to.
+    for other in () if kw.get("use_active_scene") or kw.get("collection") else bpy.data.scenes:
+        if other != bpy.context.scene and not set(makers).isdisjoint(other.collection.all_objects):
+            doubt(other, "it has collection instances, and only the active scene is counted and checked: export with use_active_scene=true")
+    scene = set(top.all_objects)
+    children = {}
+    for o in bpy.data.objects:
+        if o.parent:
+            children.setdefault(o.parent, []).append(o)
+    # The exporter goes by parents, so it leaves the scene or misses a part.
+    astray = [o for p, own in children.items() for o in own if (o in scene) != (p in scene)]
+    for o in astray:
+        doubt(o, "it or its parent is not in the scene")
+    makers = [o for o in makers if o in scene]
+    for o in makers if whole else ():
+        doubt(o, WHOLE)
+    member, kept, homes = gltf_filters(kw, targets)
+    known = {}
+
+    def animated(o):
+        return o and (o.animation_data or animated(o.parent))
+
+    def check(o):
+        p = o.parent
+        if o.is_instancer and not instances(o) and (o.instance_type != "COLLECTION" or o in children):
+            doubt(o, OWN)
+        if p and o.parent_type == "BONE" and o.parent_bone and o.parent_bone not in (p.pose.bones if p.pose else ()):
+            doubt(o, "its parent bone does not exist")
+        rigs = {m.object for m in o.modifiers if m.type == "ARMATURE" and m.object}
+        if rigs and not (rigs == {p} and member(p) and kept(p, True)):
+            doubt(o, "its armature is not its parent, or is left out")
+        if instances(o) and o.instance_collection.instance_offset.length:
+            flat = kw.get("export_hierarchy_flatten_objs")
+            if o in children:
+                doubt(o, "it has children, which the offset of the collection it instances moves in the file")
+            elif flat or kw.get("export_animations", True) and animated(o):
+                option = "export_hierarchy_flatten_objs" if flat else "export_animations"
+                doubt(o, f"{option} misplaces what it instances, by the offset of '{instances(o).name}': set that offset to 0, or switch the option off")
+
+    def contents(coll):
+        if coll in known:
+            if known[coll] is None:
+                doubt(coll, "it instances itself")
+            return known[coll] or {}
+        known[coll] = None
+        out, colls, done, todo = Counter(), set(), set(), [coll]
+        tree = {coll, *coll.children_recursive}
+        while todo:
+            c = todo.pop()
+            if c in colls or colls and c.name == coll.name:
+                doubt(c, f"it is in '{coll.name}' twice, or has the same name")
+                continue
+            colls.add(c)
+            todo.extend(c.children)
+            own = set(c.objects)
+            for o in c.objects:
+                check(o)
+                first, both = homes[o][0], [h.name for h in homes[o] if h in tree]
+                if len(both) > 1:
+                    doubt(o, f"'{coll.name}' holds it in both '{both[0]}' and '{both[1]}': remove it from one of them")
+                elif first != c:
+                    doubt(o, f"Blender lists it in '{first.name}' first, not in '{c.name}': remove it from '{first.name}', or instance a separate copy of it")
+                elif not own.issuperset(children.get(o, ())) or o.parent and o.parent not in own:
+                    doubt(o, f"it, its parent and its children are not all in '{c.name}': move them into one collection")
+                if o not in done and kept(o, True):
+                    done.add(o)
+                    out[o, member(o)] += 1
+                    for (x, chosen), n in contents(instances(o)).items() if instances(o) else ():
+                        out[x, chosen and member(o)] += n
+        known[coll] = out
+        return out
+
+    found = Counter()
+    for e in makers:
+        if member(e) and kept(e):
+            found.update(contents(instances(e)))
+            while e:
+                check(e)
+                e = e.parent
+    return found
+
+def gltf_geometry(kw, targets, evaluated, kinds, needs):
+    """What the glTF file should hold: the scene objects the exporter takes
+    and everything their instances hold."""
+    kw = json.loads(kw)
+    return geometry(Counter(gltf_taken(kw, targets)) + gltf_instances(kw, targets)[0], evaluated, kinds, needs)
+
+def gltf_unverified(_, kw, targets):
+    """[the line for the reply, the findings], or [None, None], as JSON: why
+    the collection instances in the file cannot be verified."""
+    kw = json.loads(kw)
+    held, _, unsure = gltf_instances(kw, targets)
+    dg = bpy.context.evaluated_depsgraph_get()
+    makers = [o for o in gltf_taken(kw, targets) if instances(o)]
+    # What the viewport shows is evaluated for certain. Anything else can be
+    # written where it was before, which only shows when nothing else moves it.
+    shown = {i.object.original for i in dg.object_instances if i.is_instance} if held else set()
+    shown.update(o for o in makers if o.visible_get())
+    for o in dict.fromkeys([*makers, *held]):
+        copy = o.evaluated_get(dg)
+        moved = o.parent or o.constraints or o.animation_data or o.matrix_world != o.matrix_basis
+        if not copy.is_evaluated or o not in shown and moved:
+            unsure.setdefault(o, "it is switched off, so Blender may not have evaluated it")
+        # Older Blender versions cannot tell what Geometry Nodes make.
+        elif any(p.settings.render_type in {"OBJECT", "COLLECTION"} for p in o.particle_systems) or (
+            any(m.type == "NODES" and m.show_viewport for m in o.modifiers)
+            and (o not in shown or not hasattr(copy, "evaluated_geometry") or copy.evaluated_geometry().instances_pointcloud() is not None)
+        ):
+            unsure.setdefault(o, OWN)
+    if not unsure:
+        return json.dumps([None, None])
+    return json.dumps([f"Collection instances: NOT VERIFIED, so parity is false. {reasons(unsure)}.", {
+        "status": "not_verified",
+        "count": len(unsure),
+        "objects": [{"object": label(o), "reason": why} for o, why in list(unsure.items())[:LISTED]],
+    }])
+
+def reasons(unsure):
+    text = "; ".join(f"{label(o)} ({why})" for o, why in list(unsure.items())[:SHOWN])
+    return text + (f"; {len(unsure) - SHOWN} more" if len(unsure) > SHOWN else "")
 
 def modifiers_lost(fmt, kw, targets):
     """[the line for the reply, the findings], or [None, None], as JSON: the
@@ -1752,7 +1923,7 @@ def modifiers_lost(fmt, kw, targets):
         # Left to the armature that is written with the mesh.
         no_armature = "ARMATURE" in types
     else:
-        objs = gltf_taken(kw, targets)
+        objs = dict.fromkeys([*gltf_taken(kw, targets), *gltf_instances(kw, targets)[0]])
         no_armature = kw.get("export_skins", True)
     dg = bpy.context.evaluated_depsgraph_get()
     lost = []
@@ -1885,24 +2056,30 @@ def written(objs, visibility, layer_only):
     return keep, left
 
 def choice(fmt, kw, targets, asked, visibility, layer_only):
-    """written() for every format. FBX and glTF choose by filters of their
-    own, the ones their checks use, so what those keep is what counts."""
+    """written() for every format, and what is not counted. FBX and glTF
+    choose by filters of their own, the ones their checks use, so what those
+    keep is what counts."""
     kw = json.loads(kw)
     if fmt in {"glb", "gltf"}:
-        return gltf_taken(kw, targets), []
+        objs = gltf_taken(kw, targets)
+        held, beyond, unsure = gltf_instances(kw, targets)
+        if unsure:
+            return objs, [], f"Objects inside collection instances are not counted: {reasons(unsure)}."
+        why = "instanced, and not in the exported collection itself"
+        return objs + list(held.elements()), [(name, why) for name in sorted({o.name for o in beyond})], None
     if fmt != "fbx":
-        return written(asked, visibility, layer_only)
+        return *written(asked, visibility, layer_only), None
     types = taken(kw)
     objs = [o for o in exported(kw, targets) if o.type in types]
     if kw.get("use_active_collection") or kw.get("collection"):
         # A collection's objects are written in the view layer or not.
-        return objs, []
+        return objs, [], None
     # The options can override the selection asked for.
     scene = bpy.context.scene.objects
     asked = (targets or [o for o in scene if o.select_get()]) if kw.get("use_selection") else scene
     keep, left = written([o for o in asked if o.type in types], visibility, layer_only)
     kept = set(keep)
-    return [o for o in objs if o in kept], left
+    return [o for o in objs if o in kept], left, None
 "#;
 
 /// Imports the written file into a scratch collection, measures it and
@@ -2538,7 +2715,8 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
         layer_only,
     ));
     ov.exit();
-    let (exported, left_out): (Vec<Obj<'_>>, Vec<(String, String)>) = chosen
+    type Choice<'py> = (Vec<Obj<'py>>, Vec<(String, String)>, Option<String>);
+    let (exported, left_out, not_counted): Choice<'_> = chosen
         .map_err(|e| invalid(format!("export failed: {}", describe(py, &e))))?
         .extract()?;
     let count = exported.len();
@@ -2551,39 +2729,54 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
     let verify = if a.verify_reimport {
         let failed = |e: PyErr| invalid(format!("verify_reimport failed: {}", describe(py, &e)));
         update(py);
-        let expected = if ext == "fbx" {
-            let geometry = helper("fbx_geometry")?;
+        let (kinds, needs) = mesh_kinds(&ext);
+        let is_gltf = matches!(ext.as_str(), "glb" | "gltf");
+        let expected = if is_gltf || ext == "fbx" {
+            let geometry = helper(if is_gltf {
+                "gltf_geometry"
+            } else {
+                "fbx_geometry"
+            })?;
             // In the exporter's context, which its object filters read.
             let ov = ctx::enter(py)?;
-            let counted =
-                geometry.call1((Value::Object(given()).to_string(), targets.clone(), applied));
+            let counted = geometry.call1((
+                Value::Object(given()).to_string(),
+                targets.clone(),
+                applied,
+                kinds.to_vec(),
+                needs,
+            ));
             ov.exit();
             counted.map_err(failed)?
         } else {
-            let (kinds, needs) = mesh_kinds(&ext);
             helper("geometry")?
                 .call1((exported, applied, kinds.to_vec(), needs))
                 .map_err(failed)?
         };
+        // The line for the reply and the data of a check, if it found anything.
+        let check = |name: &str| -> Result<(Option<String>, Option<Value>), OpErr> {
+            let check = helper(name)?;
+            let ov = ctx::enter(py)?;
+            let kw = Value::Object(given()).to_string();
+            let found = check.call1((ext.as_str(), kw, targets.clone()));
+            ov.exit();
+            let report: String = found.map_err(failed)?.extract()?;
+            serde_json::from_str(&report)
+                .map_err(|e| invalid(format!("verify_reimport failed: {e}")))
+        };
         // FBX and glTF write an object the view layer does not evaluate from
         // its own data. The other exporters evaluate it or leave it out.
-        let lost: (Option<String>, Option<Value>) =
-            if applied && matches!(ext.as_str(), "fbx" | "glb" | "gltf") {
-                let check = helper("modifiers_lost")?;
-                let ov = ctx::enter(py)?;
-                let found = check.call1((
-                    ext.as_str(),
-                    Value::Object(given()).to_string(),
-                    targets.clone(),
-                ));
-                ov.exit();
-                let report: String = found.map_err(failed)?.extract()?;
-                serde_json::from_str(&report)
-                    .map_err(|e| invalid(format!("verify_reimport failed: {e}")))?
-            } else {
-                (None, None)
-            };
-        Some((helpers, geometry_json(&expected)?, lost))
+        let lost = if applied && (is_gltf || ext == "fbx") {
+            check("modifiers_lost")?
+        } else {
+            (None, None)
+        };
+        let instances = if is_gltf {
+            check("gltf_unverified")?
+        } else {
+            (None, None)
+        };
+        Some((helpers, geometry_json(&expected)?, lost, instances))
     } else {
         None
     };
@@ -2651,10 +2844,14 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
         "size_bytes": size,
         "sha256": sha,
     });
+    if let Some(note) = not_counted {
+        text.push_str(&format!(" {note}"));
+        data["not_counted"] = json!(note);
+    }
     if ext.starts_with("usd") {
         report_usd_colors(py, a, comparable, &mut text, &mut data);
     }
-    if let Some((helpers, mut expected, (lost_line, lost))) = verify {
+    if let Some((helpers, mut expected, (lost_line, lost), (instances_line, instances))) = verify {
         // STL and PLY files hold one merged mesh, without materials.
         let merged = matches!(ext.as_str(), "stl" | "ply");
         let no_materials = merged || ext == "abc";
@@ -2707,12 +2904,14 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
                 format!("{left} datablock(s) from the scratch import could not be removed.")
             }
         ));
-        for line in lost_line.into_iter().chain(rig_line) {
+        for line in lost_line.into_iter().chain(instances_line).chain(rig_line) {
             text.push('\n');
             text.push_str(&line);
         }
-        let parity =
-            geometry && lost.is_none() && rig.as_ref().is_none_or(|r| r["status"] == "match");
+        let parity = geometry
+            && lost.is_none()
+            && instances.is_none()
+            && rig.as_ref().is_none_or(|r| r["status"] == "match");
         data["verify"] = json!({
             "expected": expected,
             "imported": imported,
@@ -2722,6 +2921,9 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
         });
         if let Some(lost) = lost {
             data["verify"]["lost_modifiers"] = lost;
+        }
+        if let Some(instances) = instances {
+            data["verify"]["instances"] = instances;
         }
         if let Some(rig) = rig {
             data["verify"]["rig"] = rig;
