@@ -12459,31 +12459,26 @@ fn misspelt_arguments_and_lossy_steps_are_refused() {
 /// through their own environment only, so their discovery folder holds just
 /// what this test makes, whatever runs beside it. Removed on drop.
 struct Home {
-    root: std::path::PathBuf,
+    root: TestDir,
 }
 
 impl Home {
     fn new(test: &str) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("bmcp-e2e-{test}-{}-{nanos:x}", std::process::id()));
+        let root = TestDir::new(test);
         for sub in [
             "AppData/Local",
             "AppData/Roaming",
             ".local/share",
             ".config",
         ] {
-            std::fs::create_dir_all(root.join(sub)).unwrap();
+            std::fs::create_dir_all(root.0.join(sub)).unwrap();
         }
         Self { root }
     }
 
     /// The variables dirs::data_local_dir and Blender's user folders follow.
     fn env(&self) -> Vec<(&'static str, String)> {
-        let at = |sub: &str| self.root.join(sub).to_string_lossy().into_owned();
+        let at = |sub: &str| self.root.0.join(sub).to_string_lossy().into_owned();
         vec![
             ("HOME", at("")),
             ("USERPROFILE", at("")),
@@ -12503,11 +12498,11 @@ impl Home {
     /// Where the server keeps its files under this home.
     fn app_dir(&self) -> std::path::PathBuf {
         let base = if cfg!(windows) {
-            self.root.join("AppData/Local")
+            self.root.0.join("AppData/Local")
         } else if cfg!(target_os = "macos") {
-            self.root.join("Library/Application Support")
+            self.root.0.join("Library/Application Support")
         } else {
-            self.root.join(".local/share")
+            self.root.0.join(".local/share")
         };
         base.join("rust-blender-mcp")
     }
@@ -12515,12 +12510,6 @@ impl Home {
     /// The instance file a bridge started under this home writes.
     fn record(&self, pid: u32) -> std::path::PathBuf {
         self.app_dir().join("instances").join(format!("{pid}.json"))
-    }
-}
-
-impl Drop for Home {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
@@ -12631,7 +12620,7 @@ impl SessionChecks {
     fn finish(self, test: &str) {
         let report = json!({"test": test, "passed": self.passed, "failed": self.failed,
                             "not_run": self.not_run});
-        println!("T36_CHECKS {report}");
+        println!("SESSION_CHECKS {report}");
         assert!(self.failed.is_empty(), "{report:#}");
     }
 }
@@ -12936,10 +12925,14 @@ fn session_list_never_calls_unchecked_instances_dead() {
     let shape = exited_pid();
     bad.plant_bytes(
         shape,
-        br#"{"pid": "T36-SECRET-1", "pipe": "T36-SECRET-2", "token": "T36-SECRET-3"}"#.to_vec(),
+        br#"{"pid": "SECRET-VALUE-1", "pipe": "SECRET-VALUE-2", "token": "SECRET-VALUE-3"}"#
+            .to_vec(),
     );
     let cut = exited_pid();
-    bad.plant_bytes(cut, br#"{"pid": 1, "token": "T36-SECRET-4"#.to_vec());
+    bad.plant_bytes(cut, br#"{"pid": 1, "token": "SECRET-VALUE-4"#.to_vec());
+    // A record that parses, with its token where the socket name belongs.
+    let swapped = exited_pid();
+    bad.plant(swapped, "SECRET-VALUE-5");
     let denied = exited_pid();
     let denied_file = bad.plant(denied, &unused_pipe(denied));
     let unlock = deny_read(&denied_file);
@@ -12969,6 +12962,12 @@ fn session_list_never_calls_unchecked_instances_dead() {
         ),
         None => checks.skip("denied_named", "the record stayed readable"),
     }
+    checks.check(
+        "rejected_name_reported",
+        listed.status(swapped) == "inaccessible"
+            && line_of(&text, &format!("pid {swapped} |")).contains("INACCESSIBLE"),
+        &listed.text,
+    );
     checks.check(
         "contents_not_repeated",
         !listed.text.contains("SECRET")
@@ -13092,7 +13091,10 @@ fn session_probe_leaves_an_unconnected_headless_blender_running() {
         .expect("Blender starts");
     let pid = blender.id();
     let started = Instant::now();
-    while !home.record(pid).is_file() && started.elapsed() < Duration::from_secs(90) {
+    let written = || {
+        std::fs::read(home.record(pid)).is_ok_and(|b| serde_json::from_slice::<Value>(&b).is_ok())
+    };
+    while !written() && started.elapsed() < Duration::from_secs(90) {
         assert!(
             blender.try_wait().unwrap().is_none(),
             "Blender exited at startup"
@@ -13100,65 +13102,56 @@ fn session_probe_leaves_an_unconnected_headless_blender_running() {
         std::thread::sleep(Duration::from_millis(100));
     }
 
-    // Probe it again and again for longer than the 2 s exit. A probe counted
-    // as a client that left would start the 2 s exit; but each new probe
-    // could also restart that timer, so probing alone cannot show it never
-    // started. The silence after the last probe can.
+    // Probe it once, then stay silent for longer than the 2 s exit. A probe
+    // counted as a client that left would end the Blender in that silence;
+    // probing again could restart the timer and hide it.
     let mut observer = home.mcp();
-    let first = Instant::now();
-    let mut probes = 0;
-    let mut not_live = Vec::new();
-    while first.elapsed() < Duration::from_millis(4500) {
-        let listed = Listed::of(&mut observer);
-        probes += 1;
-        if listed.status(pid) != "live" {
-            not_live.push(format!("{:?}: {}", first.elapsed(), listed.line(pid)));
-        }
-        let _ = instances_resource(&mut observer);
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    let listed = Listed::of(&mut observer);
+    let probed = Instant::now();
     checks.check(
-        "live_at_every_probe",
-        probes >= 8 && not_live.is_empty(),
-        format!("{probes} probes; {not_live:?}"),
+        "probed_once_is_live",
+        listed.status(pid) == "live",
+        &listed.text,
     );
-    // 3 s of silence, longer than the 2 s exit: a timer started or restarted
-    // by the last probe would have ended the Blender by now.
-    let last_probe = Instant::now();
-    std::thread::sleep(Duration::from_secs(3));
+    std::thread::sleep(Duration::from_secs(5));
     checks.check(
-        "unconnected_blender_outlives_probes",
+        "unconnected_blender_outlives_a_probe",
         blender.try_wait().unwrap().is_none() && home.record(pid).is_file(),
-        format!(
-            "it exited within {:?} of the last probe",
-            last_probe.elapsed()
-        ),
+        format!("it was gone {:?} after the probe", probed.elapsed()),
     );
 
     // A real client connects and leaves; the Blender then exits on its own.
     let used = observer.call("session", json!({"action": "use", "pid": pid}));
     let scene = observer.call("scene", json!({}));
+    let running = blender.try_wait().unwrap().is_none();
+    let served = !used.error && !scene.error && running;
     checks.check(
         "serves_a_real_client",
-        !used.error && !scene.error,
-        format!("{}\n{}", used.text, scene.text),
+        served,
+        format!("running: {running}\n{}\n{}", used.text, scene.text),
     );
     drop(observer);
-    let left = Instant::now();
-    let exited = loop {
-        if blender.try_wait().unwrap().is_some() {
-            break true;
-        }
-        if left.elapsed() > Duration::from_secs(30) {
-            break false;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    checks.check(
-        "exits_on_its_own_after_its_client",
-        exited && !home.record(pid).exists(),
-        format!("pid {pid} did not exit within 30 s of its client leaving; nothing was ended"),
-    );
+    if served {
+        let left = Instant::now();
+        let exit = loop {
+            let exit = blender.try_wait().unwrap();
+            if exit.is_some() || left.elapsed() > Duration::from_secs(30) {
+                break exit;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let recorded = home.record(pid).exists();
+        checks.check(
+            "exits_on_its_own_after_its_client",
+            exit.is_some_and(|status| status.success()) && !recorded,
+            format!("pid {pid} within 30 s: exit {exit:?}, record left: {recorded}"),
+        );
+    } else {
+        checks.skip(
+            "exits_on_its_own_after_its_client",
+            "no client was served by a running Blender",
+        );
+    }
     drop(home);
     checks.finish("session_probe_leaves_an_unconnected_headless_blender_running");
 }
@@ -17030,7 +17023,7 @@ print('VOL', json.dumps(part_volumes(NAME)))
     }
 
     // Benign at the same ratio: the brackets keep their volume and the reply
-    // says the shape was kept.
+    // reports no loss above the thresholds.
     let before = volumes(&mut mcp, "E2E_Brackets");
     let (out, shape) = decimate(&mut mcp, "E2E_Brackets", json!({"ratio": 0.3}));
     let after = volumes(&mut mcp, "E2E_Brackets");
@@ -17192,8 +17185,8 @@ print('VOL', json.dumps(part_volumes(NAME)))
     assert_eq!(shape["lost"], false, "{}", out.text);
     assert!(silhouettes(&shape).iter().all(|s| *s <= 0.02), "{shape}");
 
-    // The welded bolts lose most of their 3 cm, yet every measurement stays
-    // under its threshold: the reply must not claim the shape was kept, and
+    // The welded bolts shrink visibly, yet every measurement stays under
+    // its threshold: the reply must not claim the shape was kept, and
     // the data names the silhouette limit among what goes undetected.
     let reach = json!({"code": "print('REACH', max(abs(v.co.x) for v in D.objects['E2E_Welded'].data.vertices))", "read_only": true});
     let reach_of = |t: String| -> f64 {
@@ -17289,6 +17282,145 @@ print('VOL', json.dumps(part_volumes(NAME)))
     mcp.ok("session", json!({"action": "close"}));
 }
 
+/// The Python source of the shape check, to run it with a clock or a mesh of
+/// the test's own.
+fn shape_helper() -> &'static str {
+    include_str!("../../bridge/src/ops/mesh_edit.rs")
+        .split_once("const SHAPE: &CStr = cr#\"")
+        .and_then(|(_, rest)| rest.split_once("\"#;"))
+        .expect("the shape helper")
+        .0
+}
+
+/// The check shares one time limit over the request. Out of time it says so,
+/// keeps the edit and never reports a clean result.
+#[test]
+#[ignore = "needs Blender installed"]
+fn decimate_shape_check_stops_at_its_time_limit() {
+    let mut mcp = Mcp::start_with(&["--exec", "full"]);
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    // Coincident triangles make every lookup visit the whole tree.
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+import bpy
+def add(name, me):
+    bpy.context.scene.collection.objects.link(bpy.data.objects.new(name, me))
+n = 22000
+me = bpy.data.meshes.new('E2E_Stack')
+me.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)] * n, [], [(i, i + 1, i + 2) for i in range(0, 3 * n, 3)])
+add('E2E_Stack', me)
+bpy.ops.mesh.primitive_uv_sphere_add()
+bpy.context.object.name = 'E2E_Next'
+"#}),
+    );
+    let start = std::time::Instant::now();
+    let out = mcp.ok(
+        "mesh_edit",
+        json!({"objects": ["E2E_Stack", "E2E_Next"], "op": "decimate", "ratio": 0.5}),
+    );
+    let took = start.elapsed().as_secs_f64();
+    for row in out.data["objects"].as_array().unwrap() {
+        assert_eq!(
+            row["shape"],
+            json!({"checked": false, "reason": "the check reached its time limit of 5 s"}),
+            "{took} s: {}",
+            out.text
+        );
+        let tris = |k: &str| row[k]["tris"].as_u64().unwrap();
+        assert!(tris("after") <= tris("before") / 2, "{row}");
+    }
+    assert!(took < 10.0, "{took} s: {}", out.text);
+
+    // With a clock that stands still and then races, wherever time runs out
+    // the answer is the same, and every lookup and ray reads the clock.
+    let code = format!(
+        "SHAPE = {}\n{}",
+        json!(shape_helper()),
+        r#"
+import bpy
+bpy.ops.mesh.primitive_uv_sphere_add()
+old = bpy.context.object
+bpy.ops.mesh.primitive_uv_sphere_add(segments=16, ring_count=8)
+new = bpy.context.object
+def check(stop, **other):
+    g, reads = {}, [0]
+    exec(SHAPE, g)
+    g.update(other)
+    def clock():
+        reads[0] += 1
+        return max(0.0, reads[0] - stop) * 1e9
+    g['CLOCK'] = clock
+    r = g['compare'](g['snapshot'](old), g['snapshot'](new, False), 0.05)
+    return r, reads[0], g
+r, total, g = check(float('inf'))
+lookups = check(float('inf'), silhouettes=lambda *_: [None] * 3)[1]
+assert r['checked'] and lookups > r['sampled'] + r['sampled_after'], (r, lookups)
+assert total - lookups > 4 * g['RAYS'], (total, lookups)
+for stop in [*range(1, 40), *range(40, total - 10, total // 9)]:
+    r = check(stop)[0]
+    assert r == {'checked': False, 'reason': 'the check reached its time limit of 5 s'}, (stop, total, r)
+print('STOPS OK')
+"#
+    );
+    let out = mcp.ok("exec", json!({"code": code}));
+    assert!(out.text.contains("STOPS OK"), "{}", out.text);
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+/// A mesh over a limit is turned away by its counts, before the step that
+/// cannot be interrupted: triangulating it.
+#[test]
+#[ignore = "needs Blender installed"]
+fn decimate_shape_check_counts_before_it_triangulates() {
+    let mut mcp = Mcp::start_with(&["--exec", "full"]);
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    let code = format!(
+        "SHAPE = {}\n{}",
+        json!(shape_helper()),
+        r#"
+class Items:
+    def __init__(self, n, corners=0):
+        self.n, self.corners = n, corners
+    def __len__(self):
+        return self.n
+    def foreach_get(self, name, out):
+        out[:] = self.corners
+class Mesh:
+    def __init__(self, faces, corners):
+        self.vertices = Items(4)
+        self.polygons = Items(faces, corners)
+        self.loops = Items(faces * corners)
+    def calc_loop_triangles(self):
+        raise AssertionError('triangulated a mesh over the limit')
+class Object:
+    def __init__(self, *mesh):
+        self.data = Mesh(*mesh)
+g = {}
+exec(SHAPE, g)
+for args, spent, reason in [
+    ((1000001, 4), 0, '2000002 triangles is over the 2000000 the check reads'),
+    ((1, 400000), 0, 'faces with up to 400000 corners take too long to triangulate'),
+    ((40, 50000), 0, 'faces with up to 50000 corners take too long to triangulate'),
+    ((10, 4), g['REQUEST_TRIS'], 'this request already used its check budget of'),
+]:
+    g['SPENT'][0] = spent
+    r = g['snapshot'](Object(*args))
+    assert isinstance(r, str) and r.startswith(reason), r
+print('COUNTS OK')
+"#
+    );
+    let out = mcp.ok("exec", json!({"code": code}));
+    assert!(out.text.contains("COUNTS OK"), "{}", out.text);
+    mcp.ok("session", json!({"action": "close"}));
+}
+
 /// The pixels that differ from the corner pixel (the background): mask,
 /// count and box (width, height).
 struct KeyedPoseShape {
@@ -17349,14 +17481,53 @@ impl KeyedPoseShape {
     }
 }
 
-/// Server and headless Blender with factory settings (also for render
-/// workers), and a new folder for this run's files.
+/// Runs in the editor and in render workers. Notes each comparison (the only
+/// reader of frame_current_final) in scans.txt and fails it while a file
+/// fail_scan exists; registers properties whose getters note each read in
+/// reads.txt, one more on cameras (shape_keys.txt) and a pointer whose group
+/// notes each time it is made (made.txt).
+const KEYED_POSE_HOOK: &str = r#"
+import bpy, os
+here = os.environ['BLENDER_USER_RESOURCES']
+def note(name):
+    with open(os.path.join(here, name), 'a') as f:
+        f.write('1\n')
+def read(value, name='reads.txt'):
+    def get(self):
+        note(name)
+        return value
+    return get
+class KeyedPoseItem(bpy.types.PropertyGroup):
+    name: bpy.props.StringProperty(get=read('x'))
+    v: bpy.props.FloatProperty()
+class KeyedPoseGroup(bpy.types.PropertyGroup):
+    v: bpy.props.FloatProperty()
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        note('made.txt')
+def register():
+    bpy.utils.register_class(KeyedPoseItem)
+    bpy.utils.register_class(KeyedPoseGroup)
+    bpy.types.Object.kp_ptr = bpy.props.PointerProperty(type=KeyedPoseGroup)
+    bpy.types.Camera.shape_keys = bpy.props.FloatProperty(get=read(1.0, 'shape_keys.txt'))
+    bpy.types.Object.kp_read = bpy.props.FloatProperty(get=read(2.0), set=lambda self, v: None)
+    bpy.types.Object.kp_items = bpy.props.CollectionProperty(type=KeyedPoseItem)
+    base = bpy.types.Scene.__getattribute__
+    def hook(self, name):
+        if name == 'frame_current_final':
+            note('scans.txt')
+            if os.path.exists(os.path.join(here, 'fail_scan')):
+                raise RuntimeError('forced failure')
+        return base(self, name)
+    bpy.types.Scene.__getattribute__ = hook
+def unregister():
+    pass
+"#;
+
+/// Server and headless Blender with an own, otherwise empty user folder
+/// (default settings, also in render workers), and a new folder for this
+/// run's files.
 fn keyed_pose_session(tag: &str) -> (Mcp, std::path::PathBuf) {
-    let mut mcp = Mcp::start_with(&["--factory-startup"]);
-    mcp.ok(
-        "session",
-        json!({"action": "launch", "headless": true, "factory_startup": true}),
-    );
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -17365,7 +17536,15 @@ fn keyed_pose_session(tag: &str) -> (Mcp, std::path::PathBuf) {
         "bmcp_e2e_keyed_pose_{tag}_{}_{stamp}",
         std::process::id()
     ));
-    std::fs::create_dir(&dir).expect("a new folder for this run");
+    let startup = dir.join("scripts").join("startup");
+    std::fs::create_dir_all(&startup).expect("a new folder for this run");
+    std::fs::write(startup.join("scan_hook.py"), KEYED_POSE_HOOK).unwrap();
+    // Full exec: one test saves copies of the file to compare them.
+    let mut mcp = Mcp::start_env(
+        &["--exec", "full"],
+        &[("BLENDER_USER_RESOURCES", dir.to_str().unwrap())],
+    );
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
     (mcp, dir)
 }
 
@@ -17689,6 +17868,30 @@ sc.frame_set(1)
         format!("flat {:?}, turned {:?}", base_shape.size, keyed_shape.size),
     );
 
+    // An error inside the comparison is said; the render goes ahead.
+    exec(&mut mcp, "D.objects['Bar'].rotation_euler[2] = 0.0");
+    std::fs::write(dir.join("fail_scan"), "").unwrap();
+    let failed = mcp.call(
+        "render",
+        json!({"engine": "WORKBENCH", "resolution": [64, 64], "preview_size": 0,
+               "file_format": "png", "output": png("failed.png")}),
+    );
+    c.check(
+        "scan_error_does_not_stop_the_render",
+        !failed.error
+            && dir.join("failed.png").is_file()
+            && failed.data["keyed_pose"].is_null()
+            && failed.data["warnings"].as_array().is_some_and(|w| {
+                w.len() == 1
+                    && w[0].as_str().is_some_and(|w| {
+                        w.contains("could not check for unkeyed changes")
+                            && w.contains("forced failure")
+                    })
+            }),
+        &failed.text,
+    );
+    std::fs::remove_file(dir.join("fail_scan")).unwrap();
+
     // Animations and background jobs warn too.
     exec(&mut mcp, "D.objects['Bar'].rotation_euler[2] = 0.0");
     let frames = mcp.ok(
@@ -17703,11 +17906,45 @@ sc.frame_set(1)
         ),
         &frames.text,
     );
+
+    // With skip_existing a verified file may be kept: the text and the
+    // effect say what a new render would do. A kept still, a range with one
+    // kept frame, then a job.
+    for (name, args) in [
+        ("still", json!({"output": png("keyed.png")})),
+        (
+            "range",
+            json!({"output": png("frames_"), "frames": [1, 2, 1]}),
+        ),
+    ] {
+        exec(&mut mcp, "D.objects['Bar'].rotation_euler[2] = 0.0");
+        let mut a = json!({"engine": "WORKBENCH", "resolution": [64, 64], "preview_size": 0,
+                           "file_format": "png", "skip_existing": true});
+        a.as_object_mut()
+            .unwrap()
+            .extend(args.as_object().unwrap().clone());
+        let kept = mcp.ok("render", a);
+        c.check(
+            &format!("skip_existing_{name}_is_conditional"),
+            kept.text.to_lowercase().contains("skipped")
+                && kept.text.contains("a new render would use the keyed value")
+                && !kept.text.contains("the render uses")
+                && kept.data["keyed_pose"]["differs"][0]["effect"] == "would_render_keyed",
+            format!("{} {}", kept.text, kept.data["keyed_pose"]["differs"]),
+        );
+    }
     exec(&mut mcp, "D.objects['Bar'].rotation_euler[2] = 0.0");
+    let noted = |file: &str| {
+        std::fs::read_to_string(dir.join(file))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let scans_before = noted("scans.txt");
     let started = mcp.ok(
         "render",
         json!({"action": "start", "engine": "WORKBENCH", "resolution": [64, 64],
-               "file_format": "png", "output": png("job.png")}),
+               "file_format": "png", "skip_existing": true, "output": png("job.png")}),
     );
     c.check(
         "job_start_warned",
@@ -17729,6 +17966,21 @@ sc.frame_set(1)
         }),
         &job,
     );
+    let compared = noted("scans.txt") - scans_before;
+    c.check("job_compares_once", compared == 1, compared);
+    let job_text = job["warnings"].to_string();
+    c.check(
+        "job_text_is_conditional",
+        job_text.contains("a new render would use the keyed value")
+            && !job_text.contains("the render uses"),
+        &job_text,
+    );
+    c.check(
+        "job_text_names_no_missing_field",
+        job_text.contains("could not be compared with their keys")
+            && !job_text.contains("keyed_pose"),
+        &job_text,
+    );
     let job_shape = keyed_pose_silhouette(&dir.join("job.png"));
     c.check(
         "engine_job_renders_keyed_turn",
@@ -17747,6 +17999,141 @@ sc.frame_set(1)
             && curves.contains("curves Aux 5 5 1 0 0")
             && curves.contains("curves Nla 1 1 0 1 0"),
         &curves,
+    );
+
+    // Values as Blender applies them, in a new scene: clamped to the range of
+    // a built-in and a shape key value; a custom property's limits are not
+    // read, and the text says so; a curve without keys is skipped unless a
+    // modifier gives it values.
+    let scene = r#"
+e = mesh('Edge')
+e['p'] = 1.0
+e.id_properties_ui('p').update(min=0.0, max=2.0)
+e.shape_key_add(name='Basis')
+k = e.shape_key_add(name='K')
+k.slider_max = 3.0
+def key(owner, path, y, index=-1):
+    owner.keyframe_insert(path, index=index, frame=1)
+    f = bag(owner).fcurves.find(path, index=max(index, 0))
+    f.keyframe_points[0].co.y = y
+    f.update()
+    return f
+key(e, 'pass_index', -4)
+key(e, '["p"]', 9)
+key(k.id_data, 'key_blocks["K"].value', 5)
+key(e, 'location', 0, 1).keyframe_points.clear()
+f = key(e, 'location', 0, 2)
+f.keyframe_points.clear()
+f.modifiers.new('GENERATOR')
+e.kp_items.add()
+key(e, 'kp_read', 2)
+key(e, 'kp_items[0].v', 0).data_path = 'kp_items["x"].v'
+key(e, 'kp_ptr.v', 0)
+sc.frame_set(1)
+e.location = (0.0, 5.0, 7.0)
+sc.camera = camera('Cam', 0.0)
+"#;
+    exec(&mut mcp, &format!("{KEYED_POSE_PRELUDE}{scene}"));
+    let edge = still(&mut mcp, "edge.png");
+    let differs = edge.data["keyed_pose"]["differs"].to_string();
+    c.check(
+        "keyed_values_are_clamped",
+        !["pass_index", "key_blocks"]
+            .iter()
+            .any(|p| differs.contains(p))
+            && edge.data["keyed_pose"]["checked"] == json!(4),
+        &edge.data["keyed_pose"],
+    );
+    c.check(
+        "custom_property_text_says_limits_are_not_applied",
+        edge.text.contains(
+            "[\"p\"] is 2 here, but its keyed animation gives 9 at frame 1, before any limit set on this custom property; the render uses",
+        ),
+        &edge.text,
+    );
+    c.check(
+        "empty_curve_is_skipped",
+        !edge.text.contains("location[1]"),
+        &edge.text,
+    );
+    c.check(
+        "curve_with_only_a_modifier_is_compared",
+        edge.text
+            .contains("location[2] is 7 here, but its keyed animation gives 1 at"),
+        &edge.text,
+    );
+    let applied = exec(
+        &mut mcp,
+        "e = D.objects['Edge']\nprint('applied', e.pass_index, e['p'], e.data.shape_keys.key_blocks['K'].value, *e.location)",
+    );
+    c.check(
+        "engine_applies_clamped_and_skips_empty",
+        applied.contains("applied 0 2.0 3.0 0.0 5.0 1.0"),
+        &applied,
+    );
+
+    // Registered properties can run Python when read, also to find an item
+    // by name: a refused render, which evaluates nothing, must not run it.
+    c.check(
+        "registered_properties_are_unchecked",
+        edge.text.contains("3 x runtime property"),
+        &edge.text,
+    );
+    let reads_before = noted("reads.txt");
+    let refused = mcp.call("render", json!({"engine": "NOPE"}));
+    let reads = noted("reads.txt") - reads_before;
+    c.check(
+        "refused_render_runs_no_getter",
+        refused.error && reads_before > 0 && reads == 0,
+        format!("{reads} read(s), {reads_before} before"),
+    );
+    // Nor look into a registered pointer (which makes its group), read a
+    // property registered under a name other types have built in, or create
+    // UI data for a custom property. After each, the same is done on purpose
+    // to show that it would have been seen.
+    exec(
+        &mut mcp,
+        "e = D.objects['Edge']\ne['raw'] = 3.0\ne.keyframe_insert('[\"raw\"]', frame=1)",
+    );
+    let save = |mcp: &mut Mcp, name: &str| {
+        let path = dir.join(name);
+        let code = format!(
+            "bpy.ops.wm.save_as_mainfile(filepath={:?}, copy=True, compress=False)",
+            path.to_str().unwrap()
+        );
+        exec(mcp, &code);
+        std::fs::metadata(&path).unwrap().len()
+    };
+    let size = save(&mut mcp, "before.blend");
+    let (made, shape_keys) = (noted("made.txt"), noted("shape_keys.txt"));
+    let refused = mcp.call("render", json!({"engine": "NOPE"}));
+    let made_by_scan = noted("made.txt") - made;
+    let shape_keys_by_scan = noted("shape_keys.txt") - shape_keys;
+    let size_after = save(&mut mcp, "after.blend");
+    let (made, shape_keys) = (noted("made.txt"), noted("shape_keys.txt"));
+    exec(
+        &mut mcp,
+        "e = D.objects['Edge']\ne.kp_ptr.v\nsc = C.scene.camera.data.shape_keys\ne.id_properties_ui('raw').as_dict()",
+    );
+    let (made, shape_keys) = (
+        noted("made.txt") - made,
+        noted("shape_keys.txt") - shape_keys,
+    );
+    let size_with_ui = save(&mut mcp, "ui.blend");
+    c.check(
+        "refused_render_makes_no_registered_group",
+        refused.error && made_by_scan == 0 && made > 0,
+        format!("{made_by_scan} made by the render, {made} on purpose"),
+    );
+    c.check(
+        "refused_render_reads_no_registered_shape_keys",
+        refused.error && shape_keys_by_scan == 0 && shape_keys > 0,
+        format!("{shape_keys_by_scan} read(s) by the render, {shape_keys} on purpose"),
+    );
+    c.check(
+        "refused_render_creates_no_ui_data",
+        refused.error && size_after == size && size_with_ui > size,
+        format!("{size} bytes before, {size_after} after, {size_with_ui} with UI data"),
     );
     mcp.ok("session", json!({"action": "close"}));
     std::fs::remove_dir_all(&dir).unwrap();
@@ -18207,7 +18594,7 @@ for i in range(300):
 #[test]
 #[ignore = "needs Blender installed"]
 fn render_keyed_pose_maps_time_and_reports_what_it_cannot_compare() {
-    let (mut mcp, dir) = keyed_pose_session("r3");
+    let (mut mcp, dir) = keyed_pose_session("mapped");
     let png = |name: &str| dir.join(name).to_string_lossy().replace('\\', "/");
     let exec = |mcp: &mut Mcp, code: &str| mcp.ok("exec", json!({"code": code})).text;
     let mut c = KeyedPoseChecks::default();
@@ -18497,7 +18884,7 @@ for i in range(300):
     );
     mcp.ok("session", json!({"action": "close"}));
     std::fs::remove_dir_all(&dir).unwrap();
-    c.finish("r3");
+    c.finish("mapped");
 }
 
 /// Starts Blender with rig(name, bones), body(name, keys, rig, ...) and

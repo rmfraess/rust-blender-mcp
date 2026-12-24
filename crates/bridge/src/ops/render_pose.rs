@@ -11,6 +11,7 @@
 //! reads: nothing is keyed, cleared or muted.
 
 use crate::px::{Obj, Px, num};
+use pyo3::exceptions::{PyLookupError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyString};
 use serde_json::{Map, Value, json};
@@ -62,58 +63,243 @@ impl Frames {
     }
 }
 
+/// Who asks: only a blocking render's reply carries `keyed_pose`, and a job
+/// is compared once, when it is planned.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Caller {
+    Reply,
+    Plan,
+    Worker,
+}
+
+/// What is being rendered, for the wording.
+#[derive(Clone, Copy)]
+pub(crate) struct Ask {
+    pub frames: Frames,
+    /// Verified outputs are kept: whether anything renders is not known yet.
+    pub skip_existing: bool,
+    /// The text goes to a job, whose replies do not carry `keyed_pose`.
+    pub job: bool,
+}
+
 /// What the scan found: `data` for the reply (None when nothing in scope is
 /// animated) and the warning lines.
+#[derive(Default)]
 pub(crate) struct Scan {
     pub data: Option<Value>,
     pub warnings: Vec<String>,
 }
 
 enum Read {
-    /// The value, its kind, and whether the path names an array element.
-    Num(f64, Kind, bool),
-    Unchecked(&'static str),
-    Missing,
+    Num(Current),
+    /// A fixed kind and the reason.
+    Unchecked(&'static str, &'static str),
 }
 
-#[derive(Clone, Copy)]
+struct Current {
+    value: f64,
+    kind: Kind,
+    /// Whether the path names an array element.
+    array: bool,
+    /// The range Blender clamps keyed values to.
+    min: f64,
+    max: f64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Float,
     Int,
     Bool,
 }
 
-/// The property's current value, as a number of a known kind.
-fn current<'py>(id: &Obj<'py>, path: &str, index: i64) -> Read {
-    let Ok(v) = id.call_method1("path_resolve", (path,)) else {
-        return Read::Missing;
+/// One named property on the way along a path: where it is and its name.
+type Step<'a> = (&'a str, &'a str);
+
+/// Splits an RNA path without resolving it: every property on the way, in
+/// order, and what the path ends in (Ok: a property, Err: a [key]).
+fn steps(path: &str) -> (Vec<Step<'_>>, Result<Step<'_>, Step<'_>>) {
+    let b = path.as_bytes();
+    let owner = |start: usize| path[..start].strip_suffix('.').unwrap_or("");
+    let (mut on_the_way, mut key) = (Vec::new(), ("", ""));
+    let (mut i, mut start) = (0, 0);
+    while i < b.len() {
+        if matches!(b[i], b'.' | b'[') && i > start {
+            on_the_way.push((owner(start), &path[start..i]));
+        }
+        if b[i] == b'.' {
+            start = i + 1;
+        } else if b[i] == b'[' {
+            let open = i;
+            let mut quoted = false;
+            i += 1;
+            while i < b.len() && (quoted || b[i] != b']') {
+                match b[i] {
+                    b'\\' if quoted => i += 1,
+                    b'"' => quoted = !quoted,
+                    _ => {}
+                }
+                i += 1;
+            }
+            key = (&path[..open], path.get(open + 1..i).unwrap_or(""));
+            start = (i + 1).min(b.len());
+        }
+        i += 1;
+    }
+    let end = if start < b.len() {
+        Ok((owner(start), &path[start..]))
+    } else {
+        Err(key)
     };
-    let scalar = |v: &Obj<'py>, array: bool| -> Option<Read> {
-        if v.is_instance_of::<PyBool>() {
-            let b = v.extract::<bool>().ok()?;
-            return Some(Read::Num(f64::from(u8::from(b)), Kind::Bool, array));
-        }
-        if v.is_instance_of::<PyInt>() {
-            return Some(Read::Num(v.extract::<i64>().ok()? as f64, Kind::Int, array));
-        }
-        if v.is_instance_of::<PyFloat>() {
-            return Some(Read::Num(v.extract::<f64>().ok()?, Kind::Float, array));
-        }
-        if v.is_instance_of::<PyString>() {
-            return Some(Read::Unchecked("not a number (a text or enum property)"));
-        }
-        None
+    (on_the_way, end)
+}
+
+/// What a property's definition says, found without reading the property.
+#[derive(Clone, Copy)]
+enum Definition {
+    /// Registered while Blender runs: reading it can run a Python getter.
+    Runtime,
+    Range(f64, f64),
+}
+
+/// Built-in properties whose range depends on other data and is not in
+/// their definition.
+const DEPENDENT: &[(&str, &str)] = &[
+    ("MultiresModifier", "levels"),
+    ("MultiresModifier", "sculpt_levels"),
+    ("MultiresModifier", "render_levels"),
+    ("ShapeKey", "slider_min"),
+    ("ShapeKey", "slider_max"),
+];
+
+/// Definitions already read, by the owner's class and the property's name.
+type Definitions = HashMap<(usize, String), Definition>;
+
+fn owner<'py>(id: &Obj<'py>, path: &str) -> PyResult<Obj<'py>> {
+    if path.is_empty() {
+        return Ok(id.clone());
+    }
+    let at = id.call_method1("path_resolve", (path, false))?;
+    if at.is_none() {
+        return Err(PyValueError::new_err("nothing there"));
+    }
+    Ok(at)
+}
+
+fn definition(owner: &Obj<'_>, name: &str, known: &mut Definitions) -> PyResult<Definition> {
+    let key = (owner.get_type().as_ptr() as usize, name.to_string());
+    if let Some(d) = known.get(&key) {
+        return Ok(*d);
+    }
+    let p = owner.path("bl_rna.properties")?.get_item(name)?;
+    let d = if p.b("is_runtime")? {
+        Definition::Runtime
+    } else if matches!(p.string("type")?.as_str(), "FLOAT" | "INT") {
+        Definition::Range(p.f("hard_min")?, p.f("hard_max")?)
+    } else {
+        Definition::Range(f64::NEG_INFINITY, f64::INFINITY)
     };
-    if let Some(r) = scalar(&v, false) {
-        return r;
+    known.insert(key, d);
+    Ok(d)
+}
+
+/// An optional property, read only when it is one of the type's own: an
+/// add-on can register the same name on a type that lacks it.
+fn built_in<'py>(owner: &Obj<'py>, name: &str, known: &mut Definitions) -> Option<Obj<'py>> {
+    match definition(owner, name, known) {
+        Ok(Definition::Range(..)) => owner.opt(name).ok().flatten(),
+        _ => None,
     }
-    if index < 0 {
-        return Read::Unchecked("negative array index");
+}
+
+/// The property's current value, as a number of a known kind, and its range.
+/// `passed` keeps, per datablock, whether a property on the way is a
+/// registered one: looking into it can run Python too.
+fn current<'py>(
+    id: &Obj<'py>,
+    path: &str,
+    index: i64,
+    known: &mut Definitions,
+    passed: &mut HashMap<String, bool>,
+) -> PyResult<Read> {
+    const RUNTIME: Read = Read::Unchecked(
+        "runtime property",
+        "registered while Blender runs (by an add-on, for example); not read, because that can run its code",
+    );
+    let (on_the_way, end) = steps(path);
+    for (at, name) in on_the_way {
+        let key = format!("{at}.{name}");
+        let runtime = match passed.get(&key) {
+            Some(r) => *r,
+            None => {
+                let d = definition(&owner(id, at)?, name, known)?;
+                let r = matches!(d, Definition::Runtime);
+                passed.insert(key, r);
+                r
+            }
+        };
+        if runtime {
+            return Ok(RUNTIME);
+        }
     }
-    match v.get_item(index) {
-        Ok(item) => scalar(&item, true).unwrap_or(Read::Unchecked("not a number")),
-        Err(_) => Read::Missing,
+    // A custom property's own limits stay unknown: asking for them creates
+    // its UI data where it has none.
+    let (mut min, mut max) = (f64::NEG_INFINITY, f64::INFINITY);
+    if let Ok((at, name)) = end {
+        let holder = owner(id, at)?;
+        match definition(&holder, name, known)? {
+            Definition::Runtime => return Ok(RUNTIME),
+            Definition::Range(a, b) => (min, max) = (a, b),
+        }
+        let class = holder.type_name();
+        if DEPENDENT.contains(&(class.as_str(), name)) {
+            return Ok(Read::Unchecked(
+                "range set by other data",
+                "the values Blender accepts here depend on other data; not compared",
+            ));
+        }
+        if class == "ShapeKey" && name == "value" {
+            (min, max) = (holder.f("slider_min")?, holder.f("slider_max")?);
+        }
+    } else if !path.ends_with("\"]") {
+        return Ok(Read::Unchecked(
+            "unreadable",
+            "the path names an array element; not compared",
+        ));
     }
+    let v = id.call_method1("path_resolve", (path,))?;
+    let number = |v: &Obj<'py>| -> PyResult<Option<(f64, Kind)>> {
+        Ok(if v.is_instance_of::<PyBool>() {
+            Some((f64::from(u8::from(v.extract::<bool>()?)), Kind::Bool))
+        } else if v.is_instance_of::<PyInt>() {
+            Some((v.extract::<i64>()? as f64, Kind::Int))
+        } else if v.is_instance_of::<PyFloat>() {
+            Some((v.extract::<f64>()?, Kind::Float))
+        } else {
+            None
+        })
+    };
+    let text = "not a number (a text or enum property)";
+    let (found, array) = match number(&v)? {
+        Some(n) => (Some(n), false),
+        None if v.is_instance_of::<PyString>() => {
+            return Ok(Read::Unchecked("not a number", text));
+        }
+        None if index < 0 => {
+            return Ok(Read::Unchecked("not a number", "negative array index"));
+        }
+        None => (number(&v.get_item(index)?)?, true),
+    };
+    let Some((value, kind)) = found else {
+        return Ok(Read::Unchecked("not a number", "not a number"));
+    };
+    Ok(Read::Num(Current {
+        value,
+        kind,
+        array,
+        min,
+        max,
+    }))
 }
 
 /// A number as the property holds it: keyed values are written to integer
@@ -201,7 +387,10 @@ fn blended(ad: &Obj<'_>, action: Option<&Obj<'_>>) -> Option<(&'static str, Stri
         }
     }
     let action = action?;
-    if let Ok(layers) = action.g("layers") {
+    // Older Blender has neither slots nor layers of its own.
+    if ad.hasattr("action_slot").unwrap_or(false)
+        && let Ok(layers) = action.g("layers")
+    {
         let layers = layers.each().unwrap_or_default();
         let simple = layers.len() <= 1
             && layers.iter().all(|l| {
@@ -263,26 +452,35 @@ impl Found {
 }
 
 /// The one line about what could not be compared, by kind.
-fn summary(total: usize, reasons: &BTreeMap<&'static str, usize>) -> String {
+fn summary(total: usize, reasons: &BTreeMap<&'static str, usize>, job: bool) -> String {
     format!(
-        "{total} animated channel(s) or datablock(s) could not be compared with their keys: {} (keyed_pose.unchecked lists up to {MAX_ENTRIES})",
+        "{total} animated channel(s) or datablock(s) could not be compared with their keys: {}{}",
         reasons
             .iter()
             .map(|(r, n)| format!("{n} x {r}"))
             .collect::<Vec<_>>()
-            .join(", ")
+            .join(", "),
+        listed("unchecked", job)
     )
 }
 
+/// Where the reply lists the rest; a job's replies do not.
+fn listed(field: &str, job: bool) -> String {
+    if job {
+        return String::new();
+    }
+    format!(" (keyed_pose.{field} lists up to {MAX_ENTRIES})")
+}
+
 /// Reads the scene's animated properties; call before anything changes
-/// them. `frames` are the frames the render will show; `viewpoint_cameras`
-/// names the cameras a saved viewpoint sets for the render (their object
-/// and camera data keys are detached there).
+/// them. `viewpoint_cameras` names the cameras a saved viewpoint sets for
+/// the render (their object and camera data keys are detached there).
 pub(crate) fn scan<'py>(
     scene: &Obj<'py>,
-    frames: Frames,
+    ask: Ask,
     viewpoint_cameras: &[String],
 ) -> PyResult<Scan> {
+    let frames = ask.frames;
     // Scene frame (what a render asks for) and animation time (where keys
     // are evaluated): different when the scene remaps time.
     let scene_frame = scene.i("frame_current")?;
@@ -311,6 +509,7 @@ pub(crate) fn scan<'py>(
     let mut at: HashMap<usize, usize> = HashMap::new();
     let mut holders: Vec<Holder<'py>> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
+    let mut known = Definitions::new();
     for ob in scene.g("objects")?.each()? {
         let name = id_name(&ob);
         let mut add = |id: Obj<'py>| {
@@ -333,7 +532,7 @@ pub(crate) fn scan<'py>(
         };
         add(ob.clone());
         if let Ok(Some(data)) = ob.opt("data") {
-            if let Ok(Some(keys)) = data.opt("shape_keys") {
+            if let Some(keys) = built_in(&data, "shape_keys", &mut known) {
                 add(data.clone());
                 add(keys);
             } else {
@@ -352,7 +551,7 @@ pub(crate) fn scan<'py>(
     };
     'ids: for h in &holders {
         let id = &h.id;
-        let Ok(Some(ad)) = id.opt("animation_data") else {
+        let Some(ad) = built_in(id, "animation_data", &mut known) else {
             continue;
         };
         let action = ad.opt("action").ok().flatten();
@@ -418,6 +617,7 @@ pub(crate) fn scan<'py>(
                 continue;
             }
         };
+        let mut passed = HashMap::new();
         for fc in curves.try_iter()? {
             let fc = fc?;
             visited += 1;
@@ -427,6 +627,10 @@ pub(crate) fn scan<'py>(
             }
             if fc.b("mute").unwrap_or(false) {
                 muted += 1;
+                continue;
+            }
+            // No keys and no modifier that makes values: Blender skips it.
+            if fc.b("is_empty")? {
                 continue;
             }
             let (Ok(path), Ok(index)) = (fc.string("data_path"), fc.i("array_index")) else {
@@ -440,18 +644,36 @@ pub(crate) fn scan<'py>(
                 skip_with("driver", "a driver controls it; not compared");
                 continue;
             }
-            let (now, kind, array) = match current(id, &path, index) {
-                Read::Num(v, k, a) => (v, k, a),
+            let c = match current(id, &path, index, &mut known, &mut passed) {
+                Ok(Read::Num(c)) => c,
                 // Blender skips curves whose path does not resolve.
-                Read::Missing => continue,
-                Read::Unchecked(why) => {
-                    skip_with("not a number", why);
+                Err(e)
+                    if e.is_instance_of::<PyValueError>(id.py())
+                        || e.is_instance_of::<PyLookupError>(id.py()) =>
+                {
+                    continue;
+                }
+                Err(_) => {
+                    skip_with("unreadable", "the property could not be read");
+                    continue;
+                }
+                Ok(Read::Unchecked(code, why)) => {
+                    skip_with(code, why);
                     continue;
                 }
             };
+            let (now, kind) = (c.value, c.kind);
+            // As Blender applies it: clamped to the property's range.
             let eval = |t: f64| {
                 fc.call_method1("evaluate", (t,))
                     .and_then(|k| k.extract::<f64>())
+                    .map(|k| {
+                        if k.is_finite() {
+                            k.max(c.min).min(c.max)
+                        } else {
+                            k
+                        }
+                    })
             };
             let keyed = match eval(time) {
                 Ok(k) if k.is_finite() && now.is_finite() => k,
@@ -472,13 +694,18 @@ pub(crate) fn scan<'py>(
             if f.differs.len() >= MAX_ENTRIES {
                 continue;
             }
-            let mut e = base(Some(&path), array.then_some(index));
+            let mut e = base(Some(&path), c.array.then_some(index));
             e.insert("frame".into(), json!(frame));
             e.insert("time".into(), json!(time));
             e.insert("current".into(), value(now, kind));
             e.insert("keyed".into(), value(keyed, kind));
             if shown {
-                e.insert("effect".into(), json!("rendered_keyed"));
+                let effect = if ask.skip_existing {
+                    "would_render_keyed"
+                } else {
+                    "rendered_keyed"
+                };
+                e.insert("effect".into(), json!(effect));
             } else {
                 e.insert("effect".into(), json!("not_rendered"));
                 // The value at another frame only where frames are times.
@@ -504,16 +731,22 @@ pub(crate) fn scan<'py>(
         .differs
         .iter()
         .take(MAX_LINES)
-        .map(|d| line(d, frames))
+        .map(|d| line(d, ask))
         .collect();
     if f.differs_total > MAX_LINES {
         warnings.push(format!(
-            "{} more unkeyed changes differ from their keys and are not kept by this render (keyed_pose.differs lists up to {MAX_ENTRIES})",
-            f.differs_total - MAX_LINES
+            "{} more unkeyed changes differ from their keys and {}{}",
+            f.differs_total - MAX_LINES,
+            if ask.skip_existing {
+                "would not be kept by a new render"
+            } else {
+                "are not kept by this render"
+            },
+            listed("differs", ask.job)
         ));
     }
     if f.unchecked_total > 0 {
-        warnings.push(summary(f.unchecked_total, &f.reasons));
+        warnings.push(summary(f.unchecked_total, &f.reasons, ask.job));
     }
     if !complete {
         warnings.push(format!(
@@ -543,7 +776,8 @@ pub(crate) fn scan<'py>(
     })
 }
 
-fn line(d: &Value, frames: Frames) -> String {
+fn line(d: &Value, ask: Ask) -> String {
+    let frames = ask.frames;
     let id = d["id"].as_str().unwrap_or("?");
     let kind = match d["id_type"].as_str().unwrap_or("") {
         "" => "ID".to_string(),
@@ -579,25 +813,35 @@ fn line(d: &Value, frames: Frames) -> String {
         frame = format!("{frame} (animation time {})", num(time));
     }
     let (now, keyed) = (show(&d["current"]), show(&d["keyed"]));
-    if d["effect"] == "rendered_keyed" {
+    let limits = if path.ends_with("\"]") {
+        ", before any limit set on this custom property"
+    } else {
+        ""
+    };
+    if d["effect"] != "not_rendered" {
+        let render = if ask.skip_existing {
+            "a new render would use"
+        } else {
+            "the render uses"
+        };
         return format!(
-            "{kind} \"{id}\"{owner}: {path}{index} is {now} here, but its keyed animation gives {keyed} at frame {frame}; the render uses the keyed value (insert a key to render this one)"
+            "{kind} \"{id}\"{owner}: {path}{index} is {now} here, but its keyed animation gives {keyed} at frame {frame}{limits}; {render} the keyed value (insert a key to render this one)"
         );
     }
+    let render = if ask.skip_existing {
+        format!("a new render of {} would use", frames.describe())
+    } else {
+        format!("rendering {} uses", frames.describe())
+    };
     let there = match (frames, d["keyed_at_render"].is_null()) {
-        (Frames::Still(_), false) => format!(
-            "rendering {} uses the keys there ({})",
-            frames.describe(),
-            show(&d["keyed_at_render"])
-        ),
-        (Frames::Still(_), true) => format!("rendering {} uses its keys there", frames.describe()),
-        _ => format!(
-            "rendering {} uses the keys of each frame",
-            frames.describe()
-        ),
+        (Frames::Still(_), false) => {
+            format!("{render} the keys there ({})", show(&d["keyed_at_render"]))
+        }
+        (Frames::Still(_), true) => format!("{render} its keys there"),
+        _ => format!("{render} the keys of each frame"),
     };
     format!(
-        "{kind} \"{id}\"{owner}: {path}{index} is {now} at frame {frame} without a key (its keys give {keyed} there); {there}, not this edit (a frame change discards unkeyed edits; insert a key to keep it)"
+        "{kind} \"{id}\"{owner}: {path}{index} is {now} at frame {frame} without a key (its keys give {keyed} there{limits}); {there}, not this edit (a frame change discards unkeyed edits; insert a key to keep it)"
     )
 }
 
@@ -625,6 +869,14 @@ mod tests {
         assert!(!differs(1000.0, 1000.05, Kind::Float) && differs(0.0, 0.001, Kind::Float));
     }
 
+    fn ask(frames: Frames) -> Ask {
+        Ask {
+            frames,
+            skip_existing: false,
+            job: false,
+        }
+    }
+
     fn entry(effect: &str, time: f64, keyed_at_render: Value) -> Value {
         json!({"id": "Rig", "id_type": "OBJECT", "objects": ["Rig"], "data_path": "location",
                "index": 1, "frame": 5.0, "time": time, "current": 2.0, "keyed": 1.0,
@@ -633,14 +885,23 @@ mod tests {
 
     #[test]
     fn lines_name_mapped_time_and_predict_only_unmapped_frames() {
-        let l = line(&entry("rendered_keyed", 2.5, Value::Null), Frames::Current);
+        let l = line(
+            &entry("rendered_keyed", 2.5, Value::Null),
+            ask(Frames::Current),
+        );
         assert!(
             l.contains("gives 1 at frame 5 (animation time 2.5); the render uses"),
             "{l}"
         );
-        let l = line(&entry("not_rendered", 5.0, json!(4.0)), Frames::Still(10));
+        let l = line(
+            &entry("not_rendered", 5.0, json!(4.0)),
+            ask(Frames::Still(10)),
+        );
         assert!(l.contains("at frame 5 without a key (its keys give 1 there); rendering frame 10 uses the keys there (4), not this edit"), "{l}");
-        let l = line(&entry("not_rendered", 2.5, Value::Null), Frames::Still(10));
+        let l = line(
+            &entry("not_rendered", 2.5, Value::Null),
+            ask(Frames::Still(10)),
+        );
         assert!(
             l.contains("rendering frame 10 uses its keys there, not this edit"),
             "{l}"
@@ -648,7 +909,7 @@ mod tests {
         assert!(!l.contains("reset in the scene"), "{l}");
         let l = line(
             &entry("not_rendered", 5.0, Value::Null),
-            Frames::Range([10, 11, 1]),
+            ask(Frames::Range([10, 11, 1])),
         );
         assert!(
             l.contains("rendering frames 10-11 uses the keys of each frame, not this edit"),
@@ -657,14 +918,38 @@ mod tests {
     }
 
     #[test]
+    fn paths_split_before_anything_is_read() {
+        assert_eq!(steps("location"), (vec![], Ok(("", "location"))));
+        assert_eq!(
+            steps("pose.bones[\"a].\\\"b\"].grp.v"),
+            (
+                vec![
+                    ("", "pose"),
+                    ("pose", "bones"),
+                    ("pose.bones[\"a].\\\"b\"]", "grp")
+                ],
+                Ok(("pose.bones[\"a].\\\"b\"].grp", "v"))
+            )
+        );
+        assert_eq!(
+            steps("modifiers[\"M\"][\"S\"]"),
+            (vec![("", "modifiers")], Err(("modifiers[\"M\"]", "\"S\"")))
+        );
+        assert_eq!(steps("ptr.v"), (vec![("", "ptr")], Ok(("ptr", "v"))));
+        assert_eq!(steps("[\"p\"]"), (vec![], Err(("", "\"p\""))));
+        assert_eq!(steps("vec[0]"), (vec![("", "vec")], Err(("vec", "0"))));
+    }
+
+    #[test]
     fn the_summary_is_one_bucket_per_kind() {
         let mut r = BTreeMap::new();
         r.insert("action blended over NLA", 300);
         r.insert("NLA", 1);
-        let s = summary(301, &r);
+        let s = summary(301, &r, false);
         assert_eq!(
             s,
             "301 animated channel(s) or datablock(s) could not be compared with their keys: 1 x NLA, 300 x action blended over NLA (keyed_pose.unchecked lists up to 200)"
         );
+        assert!(summary(301, &r, true).ends_with("300 x action blended over NLA"));
     }
 }

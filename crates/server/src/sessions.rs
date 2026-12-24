@@ -250,12 +250,21 @@ async fn connect_once(pipe: String, _wait: Duration) -> std::io::Result<()> {
 /// One connection attempt, waiting at most `wait`; `TimedOut` if busy.
 #[cfg(not(windows))]
 async fn connect_once(pipe: String, wait: Duration) -> std::io::Result<()> {
-    interprocess::local_socket::ConnectOptions::new()
+    use interprocess::local_socket::{ConnectOptions, tokio::Stream};
+    let Stream::UdSocket(stream) = ConnectOptions::new()
         .name(bmcp_proto::socket_name(&pipe)?)
         .wait_mode(ConnectWaitMode::Timeout(wait))
         .connect_tokio()
-        .await
-        .map(drop)
+        .await?;
+    // Linux refuses a nonblocking connect to a full accept queue with EAGAIN.
+    // interprocess takes that as in progress and waits until the socket is
+    // writable, which an unconnected one is at once: only a peer proves the
+    // connection. Other systems return an error for a full queue.
+    if cfg!(any(target_os = "linux", target_os = "android")) && stream.inner().peer_addr().is_err()
+    {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    Ok(())
 }
 
 /// Checks whether the bridge an instance file names still listens. It
@@ -278,9 +287,10 @@ where
     Fut: Future<Output = std::io::Result<()>>,
 {
     if !is_bridge_pipe(&info.pipe, info.pid) {
+        // The name stays out of the reason: it could be a misplaced token.
         return Liveness::Inaccessible(format!(
-            "its socket name {:?} is not a bridge socket of pid {}",
-            info.pipe, info.pid
+            "its socket name is not a bridge socket of pid {}",
+            info.pid
         ));
     }
     let mut busy = None;
@@ -1111,10 +1121,14 @@ mod liveness_tests {
         // Valid JSON of the wrong shape: serde would quote the value.
         std::fs::write(
             dir.0.join("2.json"),
-            br#"{"pid": "SECRET-T36", "pipe": "SECRET-T36", "token": "SECRET-T36"}"#,
+            br#"{"pid": "SECRET-VALUE", "pipe": "SECRET-VALUE", "token": "SECRET-VALUE"}"#,
         )
         .unwrap();
-        std::fs::write(dir.0.join("3.json"), br#"{"pid": 3, "token": "SECRET-T36"#).unwrap();
+        std::fs::write(
+            dir.0.join("3.json"),
+            br#"{"pid": 3, "token": "SECRET-VALUE"#,
+        )
+        .unwrap();
         std::fs::write(dir.0.join("4.json"), b"").unwrap();
         std::fs::create_dir(dir.0.join("5.json")).unwrap();
         let found = discover_in(&dir.0);
@@ -1217,23 +1231,27 @@ mod liveness_tests {
         std::io::Error::from(std::io::ErrorKind::TimedOut)
     }
 
-    /// Timer slack: Windows timers tick every ~16 ms.
-    const SLACK: Duration = Duration::from_millis(60);
+    /// How late a busy machine may finish a probe.
+    const SLACK: Duration = Duration::from_millis(250);
+
+    /// How early a coarse timer may end one: Windows timers tick every ~16 ms.
+    const EARLY: Duration = Duration::from_millis(20);
 
     #[tokio::test]
     async fn keeps_one_deadline_across_retries() {
         let pid = std::process::id();
         let info = file(pid, &unique_pipe(pid));
-        // Every attempt takes 300 ms and finds the socket busy.
+        // Every attempt takes 420 ms and finds the socket busy: two full ones
+        // would run past the deadline and its slack.
         let slow = |_: String, _: Duration| async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::sleep(Duration::from_millis(420)).await;
             Err::<(), _>(timed_out())
         };
         let started = Instant::now();
         let state = probe_with(&info, started + PROBE_WAIT, slow).await;
         let took = started.elapsed();
         assert_eq!(state.status(), "inaccessible", "{state:?}");
-        assert!(took + SLACK / 3 >= PROBE_WAIT, "gave up early: {took:?}");
+        assert!(took + EARLY >= PROBE_WAIT, "gave up early: {took:?}");
         assert!(took < PROBE_WAIT + SLACK, "ran past the deadline: {took:?}");
 
         // An attempt that never returns is cut off at the same deadline.
@@ -1345,6 +1363,44 @@ mod liveness_tests {
             "{state:?}"
         );
         drop(listener);
+        // The rejected value is not repeated: it could be a misplaced token.
+        let state = probe(&file(pid, "SECRET-VALUE")).await;
+        assert_eq!(state.status(), "inaccessible", "{state:?}");
+        assert!(!state.reason().unwrap().contains("SECRET"), "{state:?}");
+    }
+
+    /// Linux refuses a nonblocking connect to a full accept queue and leaves
+    /// the socket unconnected but writable. That is busy, not live, until the
+    /// server accepts.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn probes_a_full_accept_queue_as_inaccessible() {
+        use tokio::net::{UnixSocket, UnixStream};
+        let pid = std::process::id();
+        let pipe = unique_pipe(pid);
+        // The abstract address `socket_name` gives, with the shortest queue.
+        let path = format!("\0{pipe}");
+        let socket = UnixSocket::new_stream().unwrap();
+        socket.bind(&path).unwrap();
+        let listener = socket.listen(0).unwrap();
+        let mut queued = Vec::new();
+        let refused = loop {
+            match UnixStream::connect(&path).await {
+                Ok(stream) => queued.push(stream),
+                Err(e) => break e,
+            }
+            assert!(queued.len() < 16, "the queue never filled");
+        };
+        assert_eq!(refused.kind(), std::io::ErrorKind::WouldBlock);
+        let state = probe(&file(pid, &pipe)).await;
+        assert_eq!(state.status(), "inaccessible", "{state:?}");
+        assert!(
+            state.reason().unwrap().contains("could not be checked"),
+            "{state:?}"
+        );
+        // Accepting makes room: the same socket is live.
+        let _accepted = listener.accept().await.unwrap();
+        assert_eq!(probe(&file(pid, &pipe)).await, Liveness::Live);
     }
 
     /// A pipe that is busy only until its server accepts, as a live bridge's

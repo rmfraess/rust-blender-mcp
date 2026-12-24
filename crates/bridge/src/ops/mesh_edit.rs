@@ -1259,6 +1259,8 @@ fn check_args(a: &MeshEditArgs) -> Result<(), OpErr> {
 /// Defines snapshot(o) and compare(before, after, limit): how far an edit
 /// moved the surface of a mesh, in world space and within a fixed budget.
 const SHAPE: &CStr = cr#"
+import time
+
 import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -1278,37 +1280,82 @@ MAX_PASSES = 64
 RAYS = 16384
 SPENT = [0, 0]
 
+# Time budget of one request, over all its objects: only time spent in here
+# counts, not the edits. A step inside numpy or Blender cannot be interrupted;
+# MAX_TRIS, MAX_VERTS and MAX_CORNERS_SQ bound how far one can overrun. The last
+# is the sum of corners squared over all faces: triangulating one large face
+# takes time quadratic in its corners.
+MAX_CORNERS_SQ = 5e9
+BUDGET_S = 5.0
+CLOCK = time.perf_counter
+LEFT = [BUDGET_S]
+DEADLINE = [0.0]
 
+
+class OutOfTime(Exception):
+    pass
+
+
+def tick():
+    if CLOCK() >= DEADLINE[0]:
+        raise OutOfTime
+
+
+def timed(f):
+    """f on what is left of the time budget; the reason when that runs out."""
+    def run(*args):
+        start = CLOCK()
+        DEADLINE[0] = start + LEFT[0]
+        try:
+            tick()
+            return f(*args)
+        except OutOfTime:
+            return "the check reached its time limit of %g s" % BUDGET_S
+        finally:
+            LEFT[0] -= CLOCK() - start
+    return run
+
+
+@timed
 def snapshot(o, before=True):
     """World-space vertices and triangles of the mesh, or why it is not read."""
     me = o.data
-    me.calc_loop_triangles()
-    t = len(me.loop_triangles)
+    # Counted, not triangulated: a mesh over a limit costs nothing.
+    t = len(me.loops) - 2 * len(me.polygons)
     if t > MAX_TRIS:
         return "%d triangles is over the %d the check reads" % (t, MAX_TRIS)
     nv = len(me.vertices)
     if nv > MAX_VERTS:
         return "%d vertices is over the %d the check reads" % (nv, MAX_VERTS)
+    corners = np.zeros(len(me.polygons), np.int32)
+    me.polygons.foreach_get("loop_total", corners)
+    if (corners.astype(np.float64) ** 2).sum() > MAX_CORNERS_SQ:
+        return "faces with up to %d corners take too long to triangulate" % corners.max()
     if before:
         if SPENT[0] + t > REQUEST_TRIS or SPENT[1] + nv > REQUEST_VERTS:
             return "this request already used its check budget of %d triangles and %d vertices" % (
                 REQUEST_TRIS, REQUEST_VERTS)
         SPENT[0] += t
         SPENT[1] += nv
-    co = np.empty(len(me.vertices) * 3, np.float32)
+    me.calc_loop_triangles()
+    tick()
+    co = np.empty(nv * 3, np.float32)
     me.vertices.foreach_get("co", co)
     tri = np.empty(t * 3, np.int32)
     me.loop_triangles.foreach_get("vertices", tri)
+    tick()
     m = np.array(o.matrix_world, np.float64)
     if not np.isfinite(m).all():
         return "the object transform is not finite"
     tri = tri.reshape(-1, 3)
     used = np.unique(tri)
+    tick()
     # Only vertices of faces are kept: loose ones are never transformed.
     co = co.reshape(-1, 3)[used].astype(np.float64) @ m[:3, :3].T + m[:3, 3]
     bad = int((~np.isfinite(co)).any(axis=1).sum())
     if bad:
         return "%d vertex position(s) are not finite" % bad
+    tick()
     tri = np.searchsorted(used, tri).astype(np.int64)
     return {"co": co, "tri": tri, "used": np.arange(len(used))}
 
@@ -1319,6 +1366,7 @@ def parts(n, tri):
     a = np.concatenate([tri[:, 0], tri[:, 1]])
     b = np.concatenate([tri[:, 1], tri[:, 2]])
     for _ in range(MAX_PASSES):
+        tick()
         la, lb = lab[a], lab[b]
         if (la == lb).all():
             return lab
@@ -1326,6 +1374,7 @@ def parts(n, tri):
         np.minimum.at(lab, la, m)
         np.minimum.at(lab, lb, m)
         for _ in range(MAX_PASSES):
+            tick()
             nxt = lab[lab]
             if (nxt == lab).all():
                 break
@@ -1335,7 +1384,9 @@ def parts(n, tri):
 
 def sizes(p, lab):
     """Per label: twice the farthest point from the part's centroid."""
+    tick()
     keys, inv = np.unique(lab, return_inverse=True)
+    tick()
     cnt = np.bincount(inv)
     cen = np.stack([np.bincount(inv, p[:, i]) for i in range(3)], 1) / cnt[:, None]
     far = np.zeros(len(keys))
@@ -1345,12 +1396,16 @@ def sizes(p, lab):
 
 def tree(co, tri):
     # BVHTree stores 32-bit floats: callers pass coordinates near the origin.
-    return BVHTree.FromPolygons(co.tolist(), tri.tolist(), all_triangles=True)
+    tick()
+    co, tri = co.tolist(), tri.tolist()
+    tick()
+    return BVHTree.FromPolygons(co, tri, all_triangles=True)
 
 
 def nearest(t, pts):
     out = np.empty(len(pts))
     for i, p in enumerate(pts.tolist()):
+        tick()
         hit = t.find_nearest(p)
         out[i] = np.inf if hit[0] is None else hit[3]
     return out
@@ -1419,6 +1474,7 @@ def silhouettes(tb, ta, pts):
             for i in range(nu):
                 o[u] = lo[u] + (i - 0.5) * px
                 for j in range(nv):
+                    tick()
                     o[v] = lo[v] + (j - 0.5) * px
                     mask[i, j] = t.ray_cast(o, d)[0] is not None
             masks.append(mask)
@@ -1433,8 +1489,12 @@ def silhouettes(tb, ta, pts):
 
 def compare(b, a, limit):
     """How far the mesh after an edit is from before, in world space."""
-    if isinstance(b, str) or isinstance(a, str):
-        return {"checked": False, "reason": b if isinstance(b, str) else a}
+    r = next((x for x in (b, a) if isinstance(x, str)), None) or measure(b, a, limit)
+    return {"checked": False, "reason": r} if isinstance(r, str) else r
+
+
+@timed
+def measure(b, a, limit):
     if len(b["tri"]) == 0:
         return {"checked": False, "reason": "the mesh had no faces"}
     pb = b["co"][b["used"]]
@@ -1449,7 +1509,9 @@ def compare(b, a, limit):
     if not size > 0:
         return {"checked": False, "reason": "the mesh has no extent"}
     lab = parts(len(cb), b["tri"])
+    tick()
     nparts = None if lab is None else int(len(np.unique(lab[b["used"]])))
+    tick()
     if lab is None:
         lab = np.zeros(len(cb), np.int64)
     if (
@@ -1465,6 +1527,7 @@ def compare(b, a, limit):
     tri = b["tri"]
     pts = np.r_[pb, cb[tri].mean(axis=1)]
     plab = np.r_[lab[b["used"]], lab[tri[:, 0]]]
+    tick()
     idx = pick(plab)
     tb, ta = tree(cb, tri), tree(ca, a["tri"])
     dist = nearest(ta, pts[idx])
@@ -1473,10 +1536,12 @@ def compare(b, a, limit):
     seen[np.searchsorted(keys, plab[idx])] = True
     worst = np.zeros(len(keys))
     np.maximum.at(worst, np.searchsorted(keys, plab[idx]), dist)
+    tick()
     ok = part_size > 0
     rel = np.where(ok, worst / np.where(ok, part_size, 1.0), 0.0)
     top = np.argsort(-rel, kind="stable")[:5]
     la = parts(len(ca), a["tri"])
+    tick()
     after_parts = None if la is None else int(len(np.unique(la[a["used"]])))
     apts = ca[a["used"]]
     ja = pick(np.zeros(len(apts), np.int64))
@@ -1819,7 +1884,7 @@ fn shape_report(c: &ShapeCheck) -> (Value, String) {
     };
     let text = if lost {
         format!(
-            "; WARNING: shape lost: {}{partial}. Look at it before keeping it; undo restores the mesh",
+            "; WARNING: shape lost: {}{partial}. Look at it before keeping it; undo, if available, restores the mesh",
             reasons.join("; ")
         )
     } else if !complete {
@@ -2158,7 +2223,7 @@ mod shape_tests {
         assert_eq!(data["max_part_deviation"], 0.3);
         assert_eq!(
             text,
-            "; WARNING: shape lost: 1 loose part of 2 moved more than 5.0% of their size (worst 30.0%). Look at it before keeping it; undo restores the mesh"
+            "; WARNING: shape lost: 1 loose part of 2 moved more than 5.0% of their size (worst 30.0%). Look at it before keeping it; undo, if available, restores the mesh"
         );
         // Without a part count (over budget) the count stands alone, and the
         // gap is named.
