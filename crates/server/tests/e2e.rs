@@ -20821,3 +20821,44 @@ tube('E2E_Tool', .5)",
     mcp.ok("session", json!({"action": "close"}));
     checks.finish("HARD_CHECKS");
 }
+
+/// The size options of a search are checked before the site or Blender is
+/// asked for anything.
+#[test]
+fn asset_search_refuses_size_options_it_cannot_apply() {
+    let mut mcp = Mcp::start();
+    for (args, wanted) in [
+        (json!({"min_width": -1}), "min_width must be"),
+        (json!({"max_width": -0.5}), "max_width must be"),
+        (
+            json!({"min_width": 3, "max_width": 1}),
+            "min_width 3 is larger than max_width 1",
+        ),
+        (
+            json!({"kind": "hdri", "max_width": 3}),
+            "only apply to a Poly Haven texture search",
+        ),
+        (
+            json!({"kind": "model", "sheet": true}),
+            "only apply to a Poly Haven texture search",
+        ),
+        (
+            json!({"source": "sketchfab", "min_width": 1}),
+            "only apply to a Poly Haven texture search",
+        ),
+        (
+            json!({"source": "polypizza", "sheet": true}),
+            "only apply to a Poly Haven texture search",
+        ),
+    ] {
+        let mut call = args.clone();
+        call["action"] = json!("search");
+        call["query"] = json!("mud");
+        let out = mcp.call("assets", call);
+        assert!(
+            out.error && out.text.contains(wanted),
+            "{args}: {}",
+            out.text
+        );
+    }
+}

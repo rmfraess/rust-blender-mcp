@@ -129,6 +129,18 @@ pub struct AssetsArgs {
     /// For search: maximum results (default 20).
     #[serde(default)]
     pub limit: Option<usize>,
+    /// For a Poly Haven texture search: leave out textures narrower than
+    /// this many metres (the first of the two sizes on a line).
+    #[serde(default)]
+    pub min_width: Option<f64>,
+    /// For a Poly Haven texture search: leave out textures wider than this
+    /// many metres.
+    #[serde(default)]
+    pub max_width: Option<f64>,
+    /// For a Poly Haven texture search: add one picture with the thumbnails
+    /// of the first 16 hits, numbered like the lines. Default false.
+    #[serde(default)]
+    pub sheet: bool,
     /// For mark and unmark: "kind:Name" (object, collection, material,
     /// node_group, world, action); Name may be a glob.
     #[serde(default)]
@@ -1054,7 +1066,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Free assets from three libraries. source=polyhaven (default): CC0 HDRIs, PBR textures and models. source=sketchfab: a large catalogue of user-made models, each with its own licence (mostly Creative Commons; some forbid commercial use); search is open, import needs a Sketchfab API token. source=polypizza: low-poly models, CC0 or CC-BY; needs a Poly Pizza API key. search lists matches with their licence; import downloads one (cached) and sets it up: an HDRI becomes the world lighting, a texture becomes a full PBR material (optionally assigned to an object), a model is added to the scene at its author's scale (check its size with measure). The import reply gives the credit line when the licence asks for one. Blender's asset library: mark and unmark objects, collections, materials and node groups as assets of the open file (catalog, tags, description, author, previews); catalogs lists or creates catalogs in the library's blender_assets.cats.txt; inspect_file lists the assets of another .blend without opening it; import_asset appends or links one of them, a collection optionally as an instance. User preferences are never written."
+        description = "Free assets from three libraries. source=polyhaven (default): CC0 HDRIs, PBR textures and models. source=sketchfab: a large catalogue of user-made models, each with its own licence (mostly Creative Commons; some forbid commercial use); search is open, import needs a Sketchfab API token. source=polypizza: low-poly models, CC0 or CC-BY; needs a Poly Pizza API key. search lists matches with their licence; a Poly Haven texture search also gives each texture's real width and height in metres, filters on the width (min_width, max_width) and with sheet=true adds a labelled picture of the thumbnails. import downloads one (cached) and sets it up: an HDRI becomes the world lighting, a texture becomes a full PBR material (optionally assigned to an object), a model is added to the scene at its author's scale (check its size with measure). The import reply gives the credit line when the licence asks for one. Blender's asset library: mark and unmark objects, collections, materials and node groups as assets of the open file (catalog, tags, description, author, previews); catalogs lists or creates catalogs in the library's blender_assets.cats.txt; inspect_file lists the assets of another .blend without opening it; import_asset appends or links one of them, a collection optionally as an instance. User preferences are never written."
     )]
     async fn assets(
         &self,
@@ -1096,24 +1108,47 @@ impl BlenderServer {
                     )));
                 }
                 let kind = args.kind.unwrap_or(AssetKind::Texture);
+                let options = assets::TextureOptions {
+                    min_width: args.min_width,
+                    max_width: args.max_width,
+                    sheet: args.sheet,
+                };
+                if options.asked()
+                    && (source != AssetSource::Polyhaven || kind != AssetKind::Texture)
+                {
+                    return Ok(error_result(
+                        "min_width, max_width and sheet only apply to a Poly Haven texture search: leave them out",
+                    ));
+                }
                 let query = args.query.unwrap_or_default();
                 let limit = args.limit.unwrap_or(20).clamp(1, 100);
                 let keys = self.sessions.cfg.asset_keys.or_saved();
                 // Nothing goes to Blender: later calls need not wait for the web.
                 crate::order::let_next_go();
                 let found = tokio::task::spawn_blocking(move || match source {
-                    AssetSource::Polyhaven => assets::search(kind, &query, limit),
+                    AssetSource::Polyhaven => assets::search(kind, &query, limit, options),
                     AssetSource::Sketchfab => {
                         assets::sketchfab::search(&query, limit, keys.sketchfab.is_some())
+                            .map(|text| (text, None))
                     }
                     AssetSource::Polypizza => {
                         assets::polypizza::search(&query, limit, keys.polypizza.as_deref())
+                            .map(|text| (text, None))
                     }
                 })
                 .await
                 .map_err(blocking_err)?;
                 Ok(match found {
-                    Ok(text) => text_result(text),
+                    Ok((text, sheet)) => {
+                        let mut res = text_result(text);
+                        if let Some(jpeg) = sheet {
+                            res.content.push(ContentBlock::image(
+                                base64::engine::general_purpose::STANDARD.encode(jpeg),
+                                "image/jpeg",
+                            ));
+                        }
+                        res
+                    }
                     Err(e) => error_result(format!("{e:#}")),
                 })
             }
