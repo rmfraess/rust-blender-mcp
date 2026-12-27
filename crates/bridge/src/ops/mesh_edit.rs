@@ -11,9 +11,11 @@ use crate::ops::util::{matrix, object_mode, rad, remove_orphans, select_only, up
 use crate::ops::uv::loop_triangles;
 use crate::px::{Obj, Px, bpy, foreach_set_bool};
 use crate::rna::assign;
-use crate::{kwargs, lookup};
+use crate::transport::JobKey;
+use crate::{kwargs, lookup, runtime};
 use bmcp_geom::{Gaps, Solid, Surface, surface};
 use bmcp_proto::{MeshEditArgs, MeshEditOp, Reply};
+use pyo3::exceptions::PyKeyboardInterrupt;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PySet};
 use serde_json::{Value, json};
@@ -1615,12 +1617,32 @@ impl ShapeCheck {
     }
 }
 
+/// The value, or why the check failed: that never stops the edit. A cancel
+/// is no failure of the check: it stays an error and ends the call.
+fn unless_interrupted<T>(py: Python<'_>, r: PyResult<T>) -> PyResult<Result<T, String>> {
+    let r = match r {
+        Err(e) if e.is_instance_of::<PyKeyboardInterrupt>(py) => return Err(e),
+        r => r.map_err(|e| describe(py, &e)),
+    };
+    // A client cancel sets its flag before its exception, which can be late
+    // or lost on the way. Wait until it has been raised (interrupt holds the
+    // lock until then; no job has this key), so it cannot hit the rollback.
+    if runtime::cancelled() {
+        if let Some((shared, _)) = runtime::handles() {
+            let (conn, id) = (u64::MAX, u64::MAX);
+            py.detach(|| shared.interrupt(JobKey { conn, id }, false));
+        }
+        runtime::clear_interrupt(py);
+        return Err(PyKeyboardInterrupt::new_err("cancelled"));
+    }
+    Ok(r)
+}
+
 /// The shape helper, compiled once per request; its triangle budget spans
 /// the request.
-fn shape_scope(py: Python<'_>) -> Result<Bound<'_, PyDict>, String> {
+fn shape_scope(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     let scope = PyDict::new(py);
-    py.run(SHAPE, Some(&scope), None)
-        .map_err(|e| describe(py, &e))?;
+    py.run(SHAPE, Some(&scope), None)?;
     Ok(scope)
 }
 
@@ -1630,31 +1652,28 @@ struct ShapeBefore<'py> {
     mesh: Obj<'py>,
 }
 
-fn shape_fn<'py>(scope: &Bound<'py, PyDict>, name: &str) -> Result<Obj<'py>, String> {
-    scope
-        .get_item(name)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("the shape helper has no {name}"))
-}
-
 fn shape_before<'py>(
     py: Python<'py>,
     scope: &Result<Bound<'py, PyDict>, String>,
     o: &Obj<'py>,
-) -> Result<ShapeBefore<'py>, String> {
-    let scope = scope.clone()?;
-    let mesh = shape_fn(&scope, "snapshot")?
-        .call1((o, true))
-        .map_err(|e| describe(py, &e))?;
-    Ok(ShapeBefore { scope, mesh })
+) -> PyResult<Result<ShapeBefore<'py>, String>> {
+    let scope = match scope {
+        Ok(s) => s.clone(),
+        Err(e) => return Ok(Err(e.clone())),
+    };
+    let mesh = scope
+        .as_any()
+        .get_item("snapshot")
+        .and_then(|f| f.call1((o, true)));
+    Ok(unless_interrupted(py, mesh)?.map(|mesh| ShapeBefore { scope, mesh }))
 }
 
 fn shape_after<'py>(
     py: Python<'py>,
     before: Result<ShapeBefore<'py>, String>,
     o: &Obj<'py>,
-) -> ShapeCheck {
-    let measured = before.and_then(|b| {
+) -> PyResult<ShapeCheck> {
+    let measure = |b: ShapeBefore<'py>| -> PyResult<ShapeCheck> {
         // A mesh the check refused before the edit is not read after it.
         if let Ok(reason) = b.mesh.extract::<String>() {
             return Ok(ShapeCheck {
@@ -1662,18 +1681,21 @@ fn shape_after<'py>(
                 ..Default::default()
             });
         }
-        let after = shape_fn(&b.scope, "snapshot")?
-            .call1((o, false))
-            .map_err(|e| describe(py, &e))?;
-        let r = shape_fn(&b.scope, "compare")?
-            .call1((&b.mesh, after, PART_LIMIT))
-            .map_err(|e| describe(py, &e))?;
-        read_shape(&r).map_err(|e| describe(py, &e))
-    });
-    measured.unwrap_or_else(|e| ShapeCheck {
+        let scope = b.scope.as_any();
+        let after = scope.get_item("snapshot")?.call1((o, false))?;
+        let r = scope
+            .get_item("compare")?
+            .call1((&b.mesh, after, PART_LIMIT))?;
+        read_shape(&r)
+    };
+    let measured = match before {
+        Ok(b) => unless_interrupted(py, measure(b))?,
+        Err(e) => Err(e),
+    };
+    Ok(measured.unwrap_or_else(|e| ShapeCheck {
         unchecked: Some(format!("the check failed: {e}")),
         ..Default::default()
-    })
+    }))
 }
 
 fn read_shape(r: &Obj<'_>) -> PyResult<ShapeCheck> {
@@ -1923,7 +1945,8 @@ pub fn run(py: Python<'_>, a: &MeshEditArgs) -> OpResult {
     // Decimate reports how much shape it lost; the helper is compiled once.
     let helper = (a.op == MeshEditOp::Decimate
         && (a.ratio.is_some() || a.target_tris.is_some() || a.angle.is_some()))
-    .then(|| shape_scope(py));
+    .then(|| unless_interrupted(py, shape_scope(py)))
+    .transpose()?;
     let mut lines = Vec::new();
     let mut report = Vec::new();
     let mut edited_data = std::collections::HashSet::new();
@@ -1947,7 +1970,10 @@ pub fn run(py: Python<'_>, a: &MeshEditArgs) -> OpResult {
         }
         let before = mesh_counts(&mesh)?;
         // Read before the edit, so the check never sees its own changes.
-        let shape = helper.as_ref().map(|h| shape_before(py, h, o));
+        let shape = helper
+            .as_ref()
+            .map(|h| shape_before(py, h, o))
+            .transpose()?;
         let solid = cutter
             .is_some()
             .then(|| evaluated_surface(py, o, a.keep_modifier));
@@ -2014,11 +2040,14 @@ pub fn run(py: Python<'_>, a: &MeshEditArgs) -> OpResult {
             ),
             None => {}
         }
-        let shape = shape.map(|b| {
-            let (data, text) = shape_report(&shape_after(py, b, o));
-            line.push_str(&text);
-            data
-        });
+        let shape = match shape {
+            Some(b) => {
+                let (data, text) = shape_report(&shape_after(py, b, o)?);
+                line.push_str(&text);
+                Some(data)
+            }
+            None => None,
+        };
         let mut evaluated = Value::Null;
         if let Some(m) = &done.modifier {
             update(py);

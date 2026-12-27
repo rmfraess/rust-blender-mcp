@@ -17371,6 +17371,184 @@ print('STOPS OK')
     mcp.ok("session", json!({"action": "close"}));
 }
 
+/// A cancel during the shape check ends the call: it is not taken for a check
+/// that failed. Nothing stays edited, neither the object being checked nor
+/// the others, whether the check was reading the mesh before the edit or
+/// comparing it afterwards.
+#[test]
+#[ignore = "needs Blender installed"]
+fn decimate_cancelled_during_the_shape_check_changes_nothing() {
+    let mut mcp = Mcp::start_with(&["--exec", "full"]);
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+import bpy
+n = 1000
+me = bpy.data.meshes.new('E2E_Stack')
+me.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)] * n, [], [(i, i + 1, i + 2) for i in range(0, 3 * n, 3)])
+bpy.context.scene.collection.objects.link(bpy.data.objects.new('E2E_Stack', me))
+bpy.ops.mesh.primitive_uv_sphere_add()
+bpy.context.object.name = 'E2E_Next'
+"#}),
+    );
+    let meshes = json!({"read_only": true, "code": r#"
+import hashlib
+import numpy as np
+def state(name):
+    me = D.objects[name].data
+    co = np.empty(len(me.vertices) * 3, np.float32)
+    me.vertices.foreach_get('co', co)
+    return name, len(me.vertices), len(me.polygons), hashlib.sha256(co.tobytes()).hexdigest()
+[state('E2E_Stack'), state('E2E_Next')]
+"#});
+    let before = mcp.ok("exec", meshes.clone()).text;
+    let decimate = json!({"objects": ["E2E_Stack", "E2E_Next"], "op": "decimate", "ratio": 0.5});
+    let marker = std::env::temp_dir().join(format!("bmcp_e2e_check_{}", std::process::id()));
+    // The check reads its clock at every step. This clock stands still until
+    // the named function of the check reads it, acts there once, and then has
+    // run far past the time limit. wait() returns only after the cancel.
+    let clock = |step: &str, act: &str| {
+        json!({"read_only": true, "code": format!(
+            r#"
+import sys, time
+real = time.perf_counter
+now = [0.0]
+marker = {}
+def note(text):
+    with open(marker, 'w') as f:
+        f.write(text)
+def spin():
+    note('')
+    end = real() + 60
+    while real() < end: pass
+    note('no cancel within 60 s')
+def wait():
+    # A try around the loop itself can miss it (Python 3.13).
+    try:
+        spin()
+    except KeyboardInterrupt:
+        note('cancelled')
+        raise
+def drop():
+    try:
+        wait()
+    except KeyboardInterrupt:
+        pass
+class Told(ValueError):
+    def __str__(self):
+        wait()
+        return 'no cancel'
+def fail(e):
+    raise e
+def clock():
+    f = sys._getframe(1)
+    if not now[0] and f.f_code.co_name == 'tick' and f.f_back.f_code.co_name == {step:?}:
+        now[0] = 1e9
+        time.perf_counter = real
+        {act}
+    return now[0]
+time.perf_counter = clock
+"#,
+            json!(marker)
+        )})
+    };
+    let mut wrong = Vec::new();
+    let check = |mcp: &mut Mcp, wrong: &mut Vec<String>, case: String| {
+        // Another call works, and finds the meshes as they were.
+        let after = mcp.ok("exec", meshes.clone()).text;
+        if after != before {
+            wrong.push(format!("{case}: the meshes changed\n{before}{after}"));
+            mcp.ok("undo", json!({}));
+            assert_eq!(mcp.ok("exec", meshes.clone()).text, before, "{case}");
+        }
+    };
+
+    // The client cancels once the check says where it is, and the check stays
+    // there until the cancel arrives. The exception ends the check, or is
+    // caught on the way, or is dropped while the text of another error is
+    // made.
+    for (step, act) in [
+        ("snapshot", "wait()"),
+        ("nearest", "wait()"),
+        ("nearest", "drop()"),
+        ("nearest", "fail(Told)"),
+    ] {
+        let _ = std::fs::remove_file(&marker);
+        mcp.ok("exec", clock(step, act));
+        let id = mcp.next;
+        mcp.next += 1;
+        mcp.send(&json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "mesh_edit", "arguments": decimate}
+        }));
+        let sent = Instant::now();
+        while !marker.exists() {
+            assert!(
+                sent.elapsed() < Duration::from_secs(60),
+                "{step}, {act}: not reached"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        mcp.send(&json!({
+            "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}
+        }));
+        check(&mut mcp, &mut wrong, format!("cancelled in {step}, {act}"));
+        let seen = std::fs::read_to_string(&marker).unwrap();
+        assert_eq!(seen, "cancelled", "{step}, {act}: {wrong:?}");
+        std::fs::remove_file(&marker).unwrap();
+    }
+
+    // A client never sees the bridge's reply to a request it cancelled, so
+    // that is read by raising the same exception without a client cancel.
+    let setup = json!({"read_only": true, "code": r#"
+import sys
+real = sys.modules['time']
+class Time:
+    @property
+    def perf_counter(self):
+        sys.modules['time'] = real
+        raise KeyboardInterrupt
+sys.modules['time'] = Time()
+"#});
+    for (step, code) in [
+        ("set-up", setup),
+        ("snapshot", clock("snapshot", "fail(KeyboardInterrupt)")),
+        ("nearest", clock("nearest", "fail(KeyboardInterrupt)")),
+    ] {
+        mcp.ok("exec", code);
+        let out = mcp.call("mesh_edit", decimate.clone());
+        check(&mut mcp, &mut wrong, format!("interrupted in {step}"));
+        if !out.error || !out.text.starts_with("Cancelled: interrupted") {
+            wrong.push(format!("interrupted in {step}: {}", out.text));
+        }
+    }
+
+    // Any other failure of the check still leaves the edit in place.
+    mcp.ok("exec", clock("nearest", "fail(ValueError('no luck'))"));
+    let out = mcp.ok("mesh_edit", decimate);
+    assert_eq!(
+        out.data["objects"][0]["shape"],
+        json!({"checked": false, "reason": "the check failed: ValueError: no luck"}),
+        "{}",
+        out.text
+    );
+    let kept = mcp.ok("exec", meshes).text;
+    for row in out.data["objects"].as_array().unwrap() {
+        let (v, f) = (&row["after"]["verts"], &row["after"]["faces"]);
+        assert_ne!(row["after"], row["before"], "{row}");
+        assert!(
+            kept.contains(&format!("{}, {v}, {f},", row["name"]).replace('"', "'")),
+            "{row} {kept}"
+        );
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    mcp.ok("session", json!({"action": "close"}));
+}
+
 /// A mesh over a limit is turned away by its counts, before the step that
 /// cannot be interrupted: triangulating it.
 #[test]
