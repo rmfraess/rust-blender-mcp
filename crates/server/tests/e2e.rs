@@ -22293,6 +22293,172 @@ tube('E2E_Tool', .5)",
     checks.finish("HARD_CHECKS");
 }
 
+/// A cancel while a boolean reads a target to check it ends the call: it is
+/// not taken for a check that failed. Neither target stays edited, whichever
+/// one was being read, before its edit or after it.
+#[test]
+#[ignore = "needs Blender installed"]
+fn mesh_edit_boolean_cancelled_during_its_check_changes_nothing() {
+    let mut mcp = Mcp::start_with(&["--exec", "full"]);
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    // The targets differ in vertex count, and the cutter crosses both.
+    let scene = "box('E2E_A', .2)
+bm = bmesh.new()
+bmesh.ops.create_uvsphere(bm, u_segments=32, v_segments=16, radius=.1)
+link('E2E_B', bm, (.5, 0, 0), Matrix())
+box('E2E_Tool', .1, (.25, 0, .1)).scale.x = 9";
+    mcp.ok("exec", json!({"code": format!("{BOOLEAN_KIT}{scene}")}));
+    let boolean = json!({"objects": ["E2E_A", "E2E_B"], "op": "boolean", "other": "E2E_Tool", "mode": "difference"});
+    let meshes = json!({"read_only": true, "code": r#"
+import hashlib
+import numpy as np
+def state(o):
+    me = o.data
+    co = np.empty(len(me.vertices) * 3, np.float32)
+    me.vertices.foreach_get('co', co)
+    return o.name, len(me.vertices), len(me.polygons), len(o.modifiers), hashlib.sha256(co.tobytes()).hexdigest()
+sorted(state(o) for o in D.objects if o.type == 'MESH')
+"#});
+    let before = mcp.ok("exec", meshes.clone()).text;
+    assert!(before.contains("E2E_Tool"), "{before}");
+    let marker = std::env::temp_dir().join(format!("bmcp_e2e_boolean_{}", std::process::id()));
+    // Every buffer of a mesh is read through builtins.memoryview, the vertex
+    // positions first. This one acts once, on the positions of the named
+    // target before or after its edit. wait() returns only after the cancel.
+    let hook = |target: &str, edited: bool, act: &str| {
+        let edited = if edited { "!=" } else { "==" };
+        json!({"read_only": true, "code": format!(
+            r#"
+import builtins, bpy, time
+marker = {}
+real = builtins.memoryview
+count = len(bpy.data.objects['{target}'].data.vertices)
+def note(text):
+    with open(marker, 'w') as f:
+        f.write(text)
+def spin():
+    note('')
+    end = time.perf_counter() + 60
+    while time.perf_counter() < end: pass
+    note('no cancel within 60 s')
+def wait():
+    # A try around the loop itself can miss it (Python 3.13).
+    try:
+        spin()
+    except KeyboardInterrupt:
+        note('cancelled')
+        raise
+def drop():
+    try:
+        wait()
+    except KeyboardInterrupt:
+        pass
+def fail(e):
+    raise e
+def view(data):
+    n = len(bpy.data.objects['{target}'].data.vertices)
+    if n {edited} count and len(data) == n * 12:
+        builtins.memoryview = real
+        {act}
+    return real(data)
+builtins.memoryview = view
+"#,
+            json!(marker)
+        )})
+    };
+    let mut wrong = Vec::new();
+    let check = |mcp: &mut Mcp, wrong: &mut Vec<String>, case: &str| {
+        // Another call works, and finds the scene as it was.
+        let after = mcp.ok("exec", meshes.clone()).text;
+        if after != before {
+            wrong.push(format!("{case}: the scene changed\n{before}{after}"));
+            mcp.ok("undo", json!({}));
+            assert_eq!(mcp.ok("exec", meshes.clone()).text, before, "{case}");
+        }
+    };
+
+    for (target, edited) in [
+        ("E2E_A", false),
+        ("E2E_A", true),
+        ("E2E_B", false),
+        ("E2E_B", true),
+    ] {
+        // The exception ends the read, or is dropped on the way as Blender
+        // does when it prints an error of its own.
+        for act in ["wait()", "drop()"] {
+            let case = format!("cancelled reading {target}, edited: {edited}, {act}");
+            let _ = std::fs::remove_file(&marker);
+            mcp.ok("exec", hook(target, edited, act));
+            let id = mcp.next;
+            mcp.next += 1;
+            mcp.send(&json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "mesh_edit", "arguments": boolean}
+            }));
+            let sent = Instant::now();
+            while !marker.exists() {
+                assert!(
+                    sent.elapsed() < Duration::from_secs(60),
+                    "{case}: not reached"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            mcp.send(&json!({
+                "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}
+            }));
+            check(&mut mcp, &mut wrong, &case);
+            let seen = std::fs::read_to_string(&marker).unwrap();
+            assert_eq!(seen, "cancelled", "{case}: {wrong:?}");
+            std::fs::remove_file(&marker).unwrap();
+        }
+
+        // A client never sees the bridge's reply to a request it cancelled,
+        // so that is read by raising the same exception without a cancel.
+        let case = format!("interrupted reading {target}, edited: {edited}");
+        mcp.ok("exec", hook(target, edited, "fail(KeyboardInterrupt)"));
+        let out = mcp.call("mesh_edit", boolean.clone());
+        check(&mut mcp, &mut wrong, &case);
+        if !out.error || !out.text.starts_with("Cancelled: interrupted") {
+            wrong.push(format!("{case}: {}", out.text));
+        }
+    }
+
+    // Any other failure of the check still leaves the edits in place.
+    for edited in [false, true] {
+        mcp.ok("exec", hook("E2E_A", edited, "fail(ValueError('no luck'))"));
+        let out = mcp.ok("mesh_edit", boolean.clone());
+        let rows = &out.data["objects"];
+        assert_eq!(
+            rows[0]["boolean"]["reason"], "Blender raised ValueError: no luck",
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text
+                .contains("; result not checked: Blender raised ValueError: no luck"),
+            "{}",
+            out.text
+        );
+        assert_eq!(rows[1]["boolean"]["changed"], true, "{}", out.text);
+        let kept = mcp.ok("exec", meshes.clone()).text;
+        for row in rows.as_array().unwrap() {
+            let (v, f) = (&row["after"]["verts"], &row["after"]["faces"]);
+            assert_ne!(row["after"], row["before"], "{row}");
+            assert!(
+                kept.contains(&format!("{}, {v}, {f},", row["name"]).replace('"', "'")),
+                "{row} {kept}"
+            );
+        }
+        mcp.ok("undo", json!({}));
+        assert_eq!(mcp.ok("exec", meshes.clone()).text, before);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    mcp.ok("session", json!({"action": "close"}));
+}
+
 /// The size options of a search are checked before the site or Blender is
 /// asked for anything.
 #[test]

@@ -597,8 +597,8 @@ fn determinant(o: &Obj<'_>) -> PyResult<f64> {
 }
 
 /// The evaluated surface of o in world space, or why it is not known. With
-/// `live` its modifiers must have been evaluated.
-fn evaluated_surface(py: Python<'_>, o: &Obj<'_>, live: bool) -> Result<Surface, String> {
+/// `live` its modifiers must have been evaluated. A cancel stays an error.
+fn evaluated_surface(py: Python<'_>, o: &Obj<'_>, live: bool) -> PyResult<Result<Surface, String>> {
     let got = (|| -> Result<Option<Surface>, OpErr> {
         if live {
             let depsgraph = bpy(py)?.path("context.evaluated_depsgraph_get")?.call0()?;
@@ -616,11 +616,14 @@ fn evaluated_surface(py: Python<'_>, o: &Obj<'_>, live: bool) -> Result<Surface,
         let (data, tris) = data?;
         Ok(surface(&data, &tris, linear(o)?))
     })();
-    match got {
+    let got = match got {
         Ok(Some(s)) => Ok(s),
         Ok(None) => Err("a position is not finite or the scale is zero".into()),
+        Err(OpErr::Py(e)) if e.is_instance_of::<PyKeyboardInterrupt>(py) => return Err(e),
         Err(e) => Err(e.message(py)),
-    }
+    };
+    // The flag also shows a cancel whose exception was lost while reading.
+    Ok(unless_interrupted(py, Ok(got))?.and_then(|s| s))
 }
 
 /// What a boolean did to one target.
@@ -1976,7 +1979,8 @@ pub fn run(py: Python<'_>, a: &MeshEditArgs) -> OpResult {
             .transpose()?;
         let solid = cutter
             .is_some()
-            .then(|| evaluated_surface(py, o, a.keep_modifier));
+            .then(|| evaluated_surface(py, o, a.keep_modifier))
+            .transpose()?;
         let done = one(py, a, o, cutter.as_ref())?;
         let mesh = o.g("data")?;
         let after = mesh_counts(&mesh)?;
@@ -1986,7 +1990,7 @@ pub fn run(py: Python<'_>, a: &MeshEditArgs) -> OpResult {
                 let unit = bpy(py)?
                     .path("context.scene.unit_settings")?
                     .f("scale_length")?;
-                let now = evaluated_surface(py, o, a.keep_modifier);
+                let now = evaluated_surface(py, o, a.keep_modifier)?;
                 let operation = boolean_operation(a.mode.as_deref())?;
                 Some(boolean_verdict(operation, &b, &now, unit))
             }
