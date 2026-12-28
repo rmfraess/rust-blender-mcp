@@ -22728,3 +22728,665 @@ fn asset_search_refuses_size_options_it_cannot_apply() {
         );
     }
 }
+
+/// Two quads P and Q, each vertex weighted 0.25 in group G, and an armature A
+/// with one bone, in a new file with P active.
+const MODE_SCENE: &str = r#"
+def add(name, data):
+    o = D.objects.new(name, data)
+    C.scene.collection.objects.link(o)
+    return o
+for name in ('P', 'Q'):
+    me = D.meshes.new(name)
+    me.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [], [(0, 1, 2, 3)])
+    add(name, me).vertex_groups.new(name='G').add([0, 1, 2, 3], 0.25, 'REPLACE')
+a = add('A', D.armatures.new('A'))
+C.view_layer.objects.active = a
+bpy.ops.object.mode_set(mode='EDIT')
+a.data.edit_bones.new('root').tail = (0, 0, 1)
+bpy.ops.object.mode_set(mode='OBJECT')
+C.view_layer.objects.active = D.objects['P']
+D.objects['P'].select_set(True)
+"#;
+
+/// The mode, every object, each mesh's coordinates and weights, P's height
+/// and the pose of the bone.
+const MODE_READ: &str = r#"
+def mesh(o):
+    if o.mode == 'EDIT':
+        o.update_from_editmode()
+    return ([tuple(round(c, 3) for c in v.co) for v in o.data.vertices],
+            [round(g.weight, 3) for v in o.data.vertices for g in v.groups])
+(C.mode, sorted(D.objects.keys()), mesh(D.objects['P']), mesh(D.objects['Q']),
+ round(D.objects['P'].location.z, 3),
+ tuple(round(c, 3) for c in D.objects['A'].pose.bones['root'].location))
+"#;
+
+/// One ordinary edit that the undo step of the current mode holds.
+const MODE_EDIT: &str = r#"
+if C.mode == 'EDIT_MESH':
+    bm = bmesh.from_edit_mesh(C.object.data)
+    bm.verts.ensure_lookup_table()
+    bm.verts[2].co.z += 1
+    bmesh.update_edit_mesh(C.object.data)
+else:
+    D.objects['P'].location.z += 1
+"#;
+
+/// Moves vertex 1 of P in Edit Mode to the given y.
+fn edit_mesh_y(y: f64) -> String {
+    format!(
+        "bm = bmesh.from_edit_mesh(D.objects['P'].data)\nbm.verts.ensure_lookup_table()\nbm.verts[1].co.y = {y}\nbmesh.update_edit_mesh(D.objects['P'].data)\n"
+    )
+}
+
+/// What MODE_READ returns: vertex 1 and the weight of vertex 0 of P and of Q,
+/// and the bone's pose along x.
+fn mode_state(
+    mode: &str,
+    p: (f64, f64, f64),
+    pw: f64,
+    q: (f64, f64, f64),
+    qw: f64,
+    pose: f64,
+) -> String {
+    let mesh = |v: (f64, f64, f64), w: f64| {
+        format!(
+            "([(0.0, 0.0, 0.0), {v:?}, (1.0, 1.0, 0.0), (0.0, 1.0, 0.0)], [{w:?}, 0.25, 0.25, 0.25])"
+        )
+    };
+    format!(
+        "=> ('{mode}', ['A', 'P', 'Q'], {}, {}, 0.0, ({pose:?}, 0.0, 0.0))\n",
+        mesh(p, pw),
+        mesh(q, qw)
+    )
+}
+
+/// One MCP session and what was wrong with its cases, so a run reports all.
+struct Rollbacks {
+    mcp: Mcp,
+    wrong: Vec<String>,
+}
+
+impl Rollbacks {
+    fn start() -> Self {
+        let mut mcp = Mcp::start_with(&["--exec", "full", "--factory-startup"]);
+        mcp.ok("session", json!({"action": "launch", "headless": true}));
+        Self {
+            mcp,
+            wrong: Vec::new(),
+        }
+    }
+
+    fn scene(&mut self) {
+        self.mcp.ok(
+            "file",
+            json!({"action": "new", "empty": true, "discard_changes": true}),
+        );
+        self.run(MODE_SCENE);
+    }
+
+    /// A call that succeeds and so ends in an undo step.
+    fn run(&mut self, code: &str) {
+        self.mcp.ok("exec", json!({"code": code}));
+    }
+
+    /// A change that no undo step records.
+    fn unrecorded(&mut self, code: &str) {
+        self.mcp
+            .ok("exec", json!({"code": code, "read_only": true}));
+    }
+
+    /// The text of an error too: a lost object is something wrong to report.
+    fn read(&mut self) -> String {
+        self.mcp
+            .call("exec", json!({"code": MODE_READ, "read_only": true}))
+            .text
+    }
+
+    fn state(&mut self, case: &str, when: &str, expected: &str) {
+        let found = self.read();
+        if found != expected {
+            self.wrong
+                .push(format!("{case}, {when}:\n  want {expected}  got  {found}"));
+        }
+    }
+
+    /// The call fails, its reply says `claim` about the rollback, and a
+    /// separate read finds `expected`. One more edit then undoes on its own.
+    fn fails(&mut self, case: &str, tool: &str, args: Value, claim: &str, expected: &str) {
+        self.fails_then(case, tool, args, claim, expected, expected);
+    }
+
+    /// The reply and the state of a failed call alone.
+    fn reports(&mut self, case: &str, tool: &str, args: Value, claim: &str, expected: &str) {
+        let out = self.mcp.call(tool, args);
+        if !out.error || !out.text.contains(claim) {
+            self.wrong
+                .push(format!("{case}, reply lacks {claim:?}:\n  {}", out.text));
+        }
+        self.state(case, "after the failure", expected);
+    }
+
+    fn verdict(&self, case: &str, wrong_before: usize) {
+        let word = if self.wrong.len() == wrong_before {
+            "right"
+        } else {
+            "WRONG"
+        };
+        println!("CASE {word}: {case}");
+    }
+
+    /// As `fails`, where undoing the next edit reads `undone`.
+    fn fails_then(
+        &mut self,
+        case: &str,
+        tool: &str,
+        args: Value,
+        claim: &str,
+        expected: &str,
+        undone: &str,
+    ) {
+        let wrong_before = self.wrong.len();
+        self.reports(case, tool, args, claim, expected);
+        self.run(MODE_EDIT);
+        if self.read() == expected {
+            self.wrong
+                .push(format!("{case}: the next edit did nothing"));
+        }
+        self.mcp.ok("undo", json!({}));
+        self.state(case, "after undoing the next edit", undone);
+        self.verdict(case, wrong_before);
+    }
+
+    /// What was wrong comes first: a crashed Blender cannot be closed.
+    fn finish(mut self) {
+        let closed = self.mcp.call("session", json!({"action": "close"}));
+        assert!(self.wrong.is_empty(), "{}", self.wrong.join("\n"));
+        assert!(!closed.error, "{}", closed.text);
+    }
+}
+
+const EXEC_ROLLED_BACK: &str = "The scene was rolled back to its state before this call.";
+const BATCH_ROLLED_BACK: &str =
+    "The whole batch was rolled back: no step is applied and the scene is unchanged";
+const NOT_ROLLED_BACK: &str = "Rollback was not possible: partial changes may remain.";
+const RECORDED: &str =
+    "Rollback was not possible: partial changes may remain, now recorded as an undo step.";
+
+/// Weight and vertex coordinates changed in place, on two objects and a bone.
+/// Nothing is created: a new data-block makes Blender save the whole file by
+/// itself, which hides a rollback that cannot reach it.
+const IN_PLACE: &str = "D.objects['P'].data.vertices[1].co.x = 9\nD.objects['P'].vertex_groups['G'].add([0], 0.9, 'REPLACE')\nD.objects['Q'].vertex_groups['G'].add([0], 0.7, 'REPLACE')\nD.objects['A'].pose.bones['root'].location.x = 2\n";
+const ADD_HAIR: &str = "D.objects['P'].modifiers.new('hair', 'PARTICLE_SYSTEM').particle_system.settings.type = 'HAIR'";
+
+/// Paint mode with a brush whose strokes follow a curve: its undo steps hold
+/// the curve only.
+fn curve_brush(mode: &str) -> String {
+    format!(
+        "bpy.ops.object.mode_set(mode='{mode}')\nbrush = C.tool_settings.{}.brush\nbrush.stroke_method = 'CURVE'\nif not D.paint_curves:\n    bpy.ops.paintcurve.new()\nbrush.paint_curve = D.paint_curves[0]\n",
+        mode.to_lowercase()
+    )
+}
+
+/// A call that began in Object Mode is undone in full, whatever mode it was
+/// in when it failed.
+#[test]
+#[ignore = "needs Blender installed"]
+fn rollback_restores_a_call_that_ended_in_another_mode() {
+    let mut r = Rollbacks::start();
+    let one = (1.0, 0.0, 0.0);
+    let clean = mode_state("OBJECT", one, 0.25, one, 0.25, 0.0);
+    let exec = |code: String| json!({"code": code});
+    let step = |code: &str| json!({"op": "exec", "args": {"code": code}});
+    let raise = "raise RuntimeError('boom')";
+    let weigh = "D.objects['P'].vertex_groups['G'].add([0], 0.9, 'REPLACE')\n";
+    let change = IN_PLACE;
+    let edit = "bpy.ops.object.mode_set(mode='EDIT')\n";
+    let to = |mode: &str| format!("bpy.ops.object.mode_set(mode='{mode}')\n");
+
+    r.scene();
+    r.state("setup", "as built", &clean);
+    let moved = "bpy.ops.object.mode_set(mode='EDIT')\nbpy.ops.mesh.select_all(action='SELECT')\nbpy.ops.transform.translate(value=(0, 0, 3))";
+    r.fails(
+        "batch: a vertex, then a move in Edit Mode",
+        "batch",
+        json!({"steps": [step("D.objects['P'].data.vertices[1].co.x = 9"), step(moved), step(raise)]}),
+        BATCH_ROLLED_BACK,
+        &clean,
+    );
+    r.scene();
+    r.fails(
+        "batch: a weight, then Edit Mode",
+        "batch",
+        json!({"steps": [step(weigh), step(edit), step(raise)]}),
+        BATCH_ROLLED_BACK,
+        &clean,
+    );
+    r.scene();
+    r.fails(
+        "batch: a typed tool fails in Edit Mode",
+        "batch",
+        json!({"steps": [
+            step(&format!("{change}{edit}")),
+            {"op": "object", "args": {"action": "delete", "objects": ["Missing"]}}
+        ]}),
+        BATCH_ROLLED_BACK,
+        &clean,
+    );
+    for (case, end) in [
+        ("exec: Edit Mode", edit.to_string()),
+        (
+            "exec: two meshes in Edit Mode",
+            format!("D.objects['Q'].select_set(True)\n{edit}"),
+        ),
+        (
+            "exec: Edit Mode, object hidden",
+            format!("{edit}D.objects['P'].hide_viewport = True\n"),
+        ),
+        ("exec: Weight Paint", to("WEIGHT_PAINT")),
+        ("exec: Sculpt", to("SCULPT")),
+        (
+            "exec: Pose Mode",
+            format!(
+                "C.view_layer.objects.active = D.objects['A']\n{}",
+                to("POSE")
+            ),
+        ),
+        (
+            "exec: Edit Mode, another object active",
+            format!("{edit}C.view_layer.objects.active = D.objects['Q']\n"),
+        ),
+        (
+            "exec: Edit Mode, the object deleted",
+            format!("{edit}D.objects.remove(D.objects['P'])\n"),
+        ),
+        ("control: no mode switch", String::new()),
+        (
+            "control: into Edit Mode and out",
+            format!("{edit}{}", to("OBJECT")),
+        ),
+    ] {
+        r.scene();
+        r.fails(
+            case,
+            "exec",
+            exec(format!("{change}{end}{raise}")),
+            EXEC_ROLLED_BACK,
+            &clean,
+        );
+    }
+
+    // The hair is there before the call: making it would hide the bug.
+    r.scene();
+    r.run(ADD_HAIR);
+    r.fails(
+        "exec: Particle Edit on hair",
+        "exec",
+        exec(format!("{change}{}{raise}", to("PARTICLE_EDIT"))),
+        EXEC_ROLLED_BACK,
+        &clean,
+    );
+
+    // A new object apart from the in-place changes.
+    for (case, end) in [("new object, Edit Mode", edit), ("new object", "")] {
+        r.scene();
+        r.fails(
+            case,
+            "exec",
+            exec(format!(
+                "C.scene.collection.objects.link(D.objects.new('New', None))\n{end}{raise}"
+            )),
+            EXEC_ROLLED_BACK,
+            &clean,
+        );
+    }
+
+    // The mode of the step before was left without one of its own, so going
+    // back to that step lands there. An Edit Mode step holds the edited mesh
+    // only: the weight of Q that came with it would be lost.
+    r.scene();
+    r.run(&format!(
+        "{edit}{}D.objects['Q'].vertex_groups['G'].add([0], 0.9, 'REPLACE')",
+        edit_mesh_y(5.0)
+    ));
+    r.unrecorded(&to("OBJECT"));
+    r.fails(
+        "after an Edit Mode step",
+        "exec",
+        exec(format!("D.objects['Q'].data.vertices[1].co.x = 7\n{raise}")),
+        RECORDED,
+        &mode_state("OBJECT", (1.0, 5.0, 0.0), 0.25, (7.0, 0.0, 0.0), 0.9, 0.0),
+    );
+    // The same for the steps of a curve brush. The second call in the mode has
+    // no whole-file step of its own, so its weight of Q would be lost.
+    r.scene();
+    r.run(&curve_brush("WEIGHT_PAINT"));
+    r.run("D.objects['Q'].vertex_groups['G'].add([0], 0.9, 'REPLACE')");
+    r.unrecorded(&format!(
+        "C.tool_settings.weight_paint.brush.stroke_method = 'SPACE'\n{}",
+        to("OBJECT")
+    ));
+    r.fails(
+        "after a curve brush step",
+        "exec",
+        exec(format!("D.objects['Q'].data.vertices[1].co.x = 7\n{raise}")),
+        RECORDED,
+        &mode_state("OBJECT", one, 0.25, (7.0, 0.0, 0.0), 0.9, 0.0),
+    );
+    r.scene();
+    r.run(&format!(
+        "{}D.objects['P'].vertex_groups['G'].add([0], 0.6, 'REPLACE')",
+        to("WEIGHT_PAINT")
+    ));
+    r.unrecorded(&to("OBJECT"));
+    // Undoing the next edit lands on the Weight Paint step, mode and all.
+    r.fails_then(
+        "after a Weight Paint step",
+        "exec",
+        exec(format!("{change}{raise}")),
+        EXEC_ROLLED_BACK,
+        &mode_state("OBJECT", one, 0.6, one, 0.25, 0.0),
+        &mode_state("PAINT_WEIGHT", one, 0.6, one, 0.25, 0.0),
+    );
+
+    // A script that saves a step of its own, or loads a file and then does:
+    // undo would go back only that far.
+    let move_q = "D.objects['Q'].data.vertices[1].co.x = 7\n";
+    let push = "bpy.ops.ed.undo_push(message='script')\n";
+    let halfway = mode_state("OBJECT", one, 0.9, (7.0, 0.0, 0.0), 0.25, 0.0);
+    r.scene();
+    r.fails(
+        "the script saves an undo step",
+        "exec",
+        exec(format!("{weigh}{push}{move_q}{raise}")),
+        RECORDED,
+        &halfway,
+    );
+    let other = std::env::temp_dir().join(format!("bmcp_rollback_{}.blend", std::process::id()));
+    let path = json!(other.to_str().unwrap()).to_string();
+    r.scene();
+    r.run(&format!(
+        "bpy.ops.wm.save_as_mainfile(filepath={path}, copy=True)"
+    ));
+    r.fails(
+        "the script loads a file",
+        "exec",
+        exec(format!(
+            "bpy.ops.wm.open_mainfile(filepath={path})\n{weigh}{push}{move_q}{raise}"
+        )),
+        RECORDED,
+        &halfway,
+    );
+    let _ = std::fs::remove_file(&other);
+
+    // A script that steps back first frees the step the call started on, and
+    // the next one can get its address. That happens a few times in twenty.
+    r.scene();
+    let case = "the script steps back and saves a step";
+    let wrong_before = r.wrong.len();
+    for _ in 0..40 {
+        r.run("D.objects['P'].location.z += 1");
+        let out = r
+            .mcp
+            .call("exec", exec(format!("bpy.ops.ed.undo()\n{push}{raise}")));
+        if !out.error || !out.text.contains(RECORDED) {
+            r.wrong.push(format!("{case}, reply:\n  {}", out.text));
+            break;
+        }
+    }
+    r.verdict(case, wrong_before);
+
+    // Without undo there is no rollback, the reply says so and earlier calls
+    // stay. Last: the session keeps the preferences.
+    for off in ["use_global_undo = False", "undo_steps = 0"] {
+        for (case, end) in [("Edit Mode", edit), ("Object Mode", "")] {
+            r.run("C.preferences.edit.use_global_undo = True\nC.preferences.edit.undo_steps = 32");
+            r.scene();
+            r.run(&format!("C.preferences.edit.{off}"));
+            let case = format!("{off}, {case}");
+            let mode = if end.is_empty() {
+                "OBJECT"
+            } else {
+                "EDIT_MESH"
+            };
+            let wrong_before = r.wrong.len();
+            let steps = |r: &mut Rollbacks| {
+                r.mcp
+                    .ok(
+                        "exec",
+                        json!({"code": "us = C.window_manager.undo_stack\nlen(us.steps) if us else 0", "read_only": true}),
+                    )
+                    .text
+            };
+            let saved = steps(&mut r);
+            r.reports(
+                &case,
+                "exec",
+                exec(format!("{weigh}{end}{raise}")),
+                NOT_ROLLED_BACK,
+                &mode_state(mode, one, 0.9, one, 0.25, 0.0),
+            );
+            if steps(&mut r) != saved {
+                r.wrong.push(format!("{case}: an undo step was added"));
+            }
+            r.verdict(&case, wrong_before);
+        }
+    }
+    // Turning undo on in the failing call does not bring back the steps that
+    // were never saved: undo would drop the earlier call made without them.
+    r.run("C.preferences.edit.use_global_undo = True\nC.preferences.edit.undo_steps = 32");
+    r.scene();
+    r.run("C.preferences.edit.use_global_undo = False");
+    r.run(&weigh.replace("0.9", "0.6"));
+    let case = "the script turns undo on";
+    let wrong_before = r.wrong.len();
+    r.reports(
+        case,
+        "exec",
+        exec(format!(
+            "C.preferences.edit.use_global_undo = True\n{move_q}{raise}"
+        )),
+        RECORDED,
+        &mode_state("OBJECT", one, 0.6, (7.0, 0.0, 0.0), 0.25, 0.0),
+    );
+    r.verdict(case, wrong_before);
+    r.finish();
+}
+
+/// A call that began in another mode leaves earlier work there alone, and
+/// claims a rollback only where the step before it holds the whole file.
+#[test]
+#[ignore = "needs Blender installed"]
+fn rollback_of_a_call_that_began_in_a_mode_keeps_earlier_edits() {
+    let mut r = Rollbacks::start();
+    let one = (1.0, 0.0, 0.0);
+    let q7 = (7.0, 0.0, 0.0);
+    let exec = |code: String| json!({"code": code});
+    let raise = "raise RuntimeError('boom')";
+    let move_q = "D.objects['Q'].data.vertices[1].co.x = 7\n";
+    let weigh = |w: f64| format!("D.objects['P'].vertex_groups['G'].add([0], {w}, 'REPLACE')\n");
+    let to = |mode: &str| format!("bpy.ops.object.mode_set(mode='{mode}')\n");
+    // Earlier work in Edit Mode: the mesh, and a weight of another object.
+    let earlier = format!(
+        "{}{}D.objects['Q'].vertex_groups['G'].add([0], 0.9, 'REPLACE')",
+        to("EDIT"),
+        edit_mesh_y(5.0)
+    );
+    let before = mode_state("EDIT_MESH", (1.0, 5.0, 0.0), 0.25, one, 0.9, 0.0);
+    let changed = mode_state("EDIT_MESH", (1.0, 8.0, 0.0), 0.25, q7, 0.9, 0.0);
+    let fail = format!("{}{move_q}{raise}", edit_mesh_y(8.0));
+
+    r.scene();
+    r.run(&earlier);
+    r.state("Edit Mode", "before the call", &before);
+    r.fails(
+        "Edit Mode: exec",
+        "exec",
+        exec(fail.clone()),
+        RECORDED,
+        &changed,
+    );
+    r.scene();
+    r.run(&earlier);
+    r.fails(
+        "Edit Mode: batch",
+        "batch",
+        json!({"steps": [
+            {"op": "exec", "args": {"code": format!("{}{move_q}", edit_mesh_y(8.0))}},
+            {"op": "exec", "args": {"code": raise}}
+        ]}),
+        RECORDED,
+        &changed,
+    );
+    r.scene();
+    r.run(&earlier);
+    r.fails(
+        "Edit Mode: typed tool",
+        "object",
+        json!({"action": "delete", "objects": ["Missing"]}),
+        RECORDED,
+        &before,
+    );
+    r.scene();
+    r.run(&earlier);
+    r.fails(
+        "Edit Mode: the call leaves it",
+        "exec",
+        exec(format!("{}{move_q}{raise}", to("OBJECT"))),
+        RECORDED,
+        &mode_state("OBJECT", (1.0, 5.0, 0.0), 0.25, q7, 0.9, 0.0),
+    );
+    r.scene();
+    r.run(&to("EDIT"));
+    r.unrecorded(&edit_mesh_y(5.0));
+    r.fails(
+        "Edit Mode: earlier edit without an undo step",
+        "exec",
+        exec(format!("{move_q}{raise}")),
+        RECORDED,
+        &mode_state("EDIT_MESH", (1.0, 5.0, 0.0), 0.25, q7, 0.25, 0.0),
+    );
+
+    r.scene();
+    r.run(&format!("{}{}", to("SCULPT"), weigh(0.6)));
+    r.fails(
+        "Sculpt",
+        "exec",
+        exec(format!("{move_q}{raise}")),
+        RECORDED,
+        &mode_state("SCULPT", one, 0.6, q7, 0.25, 0.0),
+    );
+    // Under a curve brush a paint mode saves no whole-file step. No next edit:
+    // undo cannot take that back either.
+    for (mode, context) in [
+        ("WEIGHT_PAINT", "PAINT_WEIGHT"),
+        ("VERTEX_PAINT", "PAINT_VERTEX"),
+    ] {
+        r.scene();
+        r.run(&curve_brush(mode));
+        let case = format!("{context}, curve brush");
+        let wrong_before = r.wrong.len();
+        r.reports(
+            &case,
+            "exec",
+            exec(format!("{}{move_q}{raise}", weigh(0.9))),
+            RECORDED,
+            &mode_state(context, one, 0.9, q7, 0.25, 0.0),
+        );
+        r.verdict(&case, wrong_before);
+    }
+
+    // Paint and pose steps hold the whole file, so these are complete.
+    for (mode, context) in [
+        ("WEIGHT_PAINT", "PAINT_WEIGHT"),
+        ("VERTEX_PAINT", "PAINT_VERTEX"),
+    ] {
+        r.scene();
+        r.run(&format!("{}{}", to(mode), weigh(0.6)));
+        r.fails(
+            context,
+            "exec",
+            exec(format!("{}{move_q}{raise}", weigh(0.9))),
+            EXEC_ROLLED_BACK,
+            &mode_state(context, one, 0.6, one, 0.25, 0.0),
+        );
+    }
+    let pose = format!(
+        "C.view_layer.objects.active = D.objects['A']\n{}D.objects['A'].pose.bones['root'].location.x = 1",
+        to("POSE")
+    );
+    r.scene();
+    r.run(&pose);
+    r.fails(
+        "Pose Mode",
+        "exec",
+        exec(format!(
+            "D.objects['A'].pose.bones['root'].location.x = 4\n{move_q}{raise}"
+        )),
+        EXEC_ROLLED_BACK,
+        &mode_state("POSE", one, 0.25, one, 0.25, 1.0),
+    );
+    r.scene();
+    r.run(&pose);
+    r.fails(
+        "Pose Mode, into Edit Mode",
+        "exec",
+        exec(format!(
+            "C.view_layer.objects.active = D.objects['P']\n{move_q}{}{raise}",
+            to("EDIT")
+        )),
+        RECORDED,
+        &mode_state("EDIT_MESH", one, 0.25, q7, 0.25, 1.0),
+    );
+    r.scene();
+    r.run(ADD_HAIR);
+    r.run(&pose);
+    // No next edit here: a Particle Edit step cannot take it back.
+    let case = "Pose Mode, into Particle Edit";
+    let wrong_before = r.wrong.len();
+    r.reports(
+        case,
+        "exec",
+        exec(format!(
+            "C.view_layer.objects.active = D.objects['P']\n{}{move_q}{}{raise}",
+            to("PARTICLE_EDIT"),
+            weigh(0.9)
+        )),
+        RECORDED,
+        &mode_state("PARTICLE", one, 0.9, q7, 0.25, 1.0),
+    );
+    r.verdict(case, wrong_before);
+    r.scene();
+    r.unrecorded(&format!("{}{}", to("WEIGHT_PAINT"), weigh(0.6)));
+    r.fails(
+        "Weight Paint entered without an undo step",
+        "exec",
+        exec(format!("{move_q}{raise}")),
+        RECORDED,
+        &mode_state("PAINT_WEIGHT", one, 0.6, q7, 0.25, 0.0),
+    );
+    r.finish();
+}
+
+/// Blender 5.3 crashes saving a step in Particle Edit on an object disabled in
+/// viewports, which Object Mode cannot be reached from: the rollback must not
+/// try. No next edit: its own undo step would crash the same way.
+#[test]
+#[ignore = "needs Blender installed"]
+fn rollback_does_not_crash_blender_in_a_hidden_particle_edit() {
+    let mut r = Rollbacks::start();
+    let one = (1.0, 0.0, 0.0);
+    let case = "Particle Edit, object disabled in viewports";
+    r.scene();
+    r.run(ADD_HAIR);
+    r.reports(
+        case,
+        "exec",
+        json!({"code": "D.objects['P'].vertex_groups['G'].add([0], 0.9, 'REPLACE')\nbpy.ops.object.mode_set(mode='PARTICLE_EDIT')\nD.objects['P'].hide_viewport = True\nraise RuntimeError('boom')"}),
+        NOT_ROLLED_BACK,
+        &mode_state("PARTICLE", one, 0.9, one, 0.25, 0.0),
+    );
+    r.verdict(case, 0);
+    r.finish();
+}

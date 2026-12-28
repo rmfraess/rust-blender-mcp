@@ -2429,9 +2429,10 @@ pub struct BatchArgs {
     #[serde(default)]
     pub expected_revision: Option<u64>,
     /// All or nothing (default true): the steps form one undo step, and if
-    /// one fails every change is rolled back. With false each step is its own
-    /// undo step and a failed step does not stop the ones after it. Files
-    /// written by export or file save are not undone either way.
+    /// one fails every change is rolled back, or the error says it was not.
+    /// With false each step is its own undo step and a failed step does not
+    /// stop the ones after it. Files written by export or file save are not
+    /// undone either way.
     #[serde(default = "yes")]
     pub atomic: bool,
     /// Only check that every step names a supported tool with valid

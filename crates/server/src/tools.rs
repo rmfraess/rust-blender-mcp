@@ -631,7 +631,7 @@ fn configure_only_fields(a: &RenderArgs) -> Vec<&'static str> {
 #[tool_router]
 impl BlenderServer {
     #[tool(
-        description = "Run Python in Blender as one transaction. Returns printed output, the value of a trailing expression, and a diff of what changed in the scene. On an exception the scene is rolled back. Use it for anything the dedicated tools do not cover. Use read_only=true for scripts that only read: a read-write call always marks the file changed and adds an undo step."
+        description = "Run Python in Blender as one transaction. Returns printed output, the value of a trailing expression, and a diff of what changed in the scene. On an exception the scene is rolled back; the error says if that was not possible. Use it for anything the dedicated tools do not cover. Use read_only=true for scripts that only read: a read-write call always marks the file changed and adds an undo step."
     )]
     async fn exec(
         &self,
@@ -1056,7 +1056,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Undo or redo steps in Blender's history and report what changed. Every mutating tool call is one step."
+        description = "Undo or redo steps in Blender's history and report what changed. Every mutating tool call is one step, and so is a failed one whose error says it was recorded."
     )]
     async fn undo(
         &self,
@@ -1328,7 +1328,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Several tool calls in one round trip. Each step names a tool (object, set, modifier, material, mesh_edit, nodes, uv, animate, stage, scene, inspect, measure, file, exec, or render with action settings or configure) and its usual arguments, including its action. Every step is checked before any runs. By default the batch is atomic: one undo step, and if any step fails all of them are rolled back. dry_run only validates. expected_revision (the revision scene and file report) refuses to run if the scene changed meanwhile. Returns each step's result and the revision before and after."
+        description = "Several tool calls in one round trip. Each step names a tool (object, set, modifier, material, mesh_edit, nodes, uv, animate, stage, scene, inspect, measure, file, exec, or render with action settings or configure) and its usual arguments, including its action. Every step is checked before any runs. By default the batch is atomic: one undo step, and if any step fails all of them are rolled back; the error says if that was not possible. dry_run only validates. expected_revision (the revision scene and file report) refuses to run if the scene changed meanwhile. Returns each step's result and the revision before and after."
     )]
     async fn batch(
         &self,

@@ -230,7 +230,7 @@ pub fn run(py: Python<'_>, job: &Job, a: &ExecArgs) -> OpResult {
     };
 
     let label = a.label.as_deref().unwrap_or("script");
-    let mut rolled_back = false;
+    let mut rolled_back = Ok(());
     if !a.read_only {
         match &outcome {
             Ok(_) => {
@@ -242,7 +242,7 @@ pub fn run(py: Python<'_>, job: &Job, a: &ExecArgs) -> OpResult {
             }
             Err(_) => {
                 rolled_back = ctx::rollback(py);
-                if !rolled_back {
+                if rolled_back.is_err() {
                     runtime::scene_changed();
                 }
             }
@@ -294,11 +294,11 @@ pub fn run(py: Python<'_>, job: &Job, a: &ExecArgs) -> OpResult {
                 ));
             }
             if !a.read_only {
-                text.push_str(if rolled_back {
-                    "The scene was rolled back to its state before this call.\n"
-                } else {
-                    "Rollback was not possible: partial changes may remain.\n"
+                text.push_str(match rolled_back {
+                    Ok(()) => "The scene was rolled back to its state before this call.",
+                    Err(why) => why,
                 });
+                text.push('\n');
             }
             let kind = if interrupted {
                 FailKind::Cancelled

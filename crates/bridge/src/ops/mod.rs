@@ -96,15 +96,14 @@ pub fn transaction(py: Python<'_>, label: &str, f: impl FnOnce() -> OpResult) ->
         }
         Err(e) => {
             let rolled_back = ctx::rollback(py);
-            if !rolled_back {
+            if rolled_back.is_err() {
                 runtime::scene_changed();
             }
             let mut failure = e.into_failure(py);
-            failure.message.push_str(if rolled_back {
-                "\nThe scene was rolled back."
-            } else {
-                "\nRollback was not possible: partial changes may remain."
-            });
+            failure.message.push('\n');
+            failure
+                .message
+                .push_str(rolled_back.map_or_else(|why| why, |()| "The scene was rolled back."));
             Err(OpErr::Fail(failure))
         }
     };

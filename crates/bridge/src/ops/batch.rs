@@ -298,9 +298,10 @@ fn atomic(
                     &format!("MCP: {}", a.label.as_deref().unwrap_or("batch")),
                 );
             }
-            false
+            Ok(())
         }
-        Some(_) => !ran_change || ctx::rollback(py),
+        Some(_) if !ran_change => Ok(()),
+        Some(_) => ctx::rollback(py),
     };
     ov.exit();
     let after = snapshot::take(py)?;
@@ -337,19 +338,19 @@ fn atomic(
         message.push_str(&format!("Steps that had run before it:\n{}", results.text));
     }
     match (rolled_back, diff) {
-        (true, None) => message.push_str(&format!(
+        (Ok(()), None) => message.push_str(&format!(
             "The whole batch was rolled back: no step is applied and the scene is unchanged (revision {}).",
             runtime::revision()
         )),
-        (true, Some(d)) => {
+        (Ok(()), Some(d)) => {
             runtime::scene_changed();
             message.push_str(&format!(
                 "The batch was rolled back, but these changes remain:\n{d}"
             ));
         }
-        (false, d) => {
+        (Err(why), d) => {
             runtime::scene_changed();
-            message.push_str("Rollback was not possible: partial changes may remain.");
+            message.push_str(why);
             if let Some(d) = d {
                 message.push_str(&format!("\nchanges:\n{d}"));
             }
