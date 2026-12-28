@@ -66,6 +66,36 @@ pub fn clear_interrupt(_py: Python<'_>) {
     }
 }
 
+/// While it lives, no cancel or timeout is raised in the running job: a cancel
+/// only sets the flag that `cancelled` reads. Covers the undo step of a finished
+/// edit and the rollback of a failed one, which an exception would break.
+pub struct Shield {
+    shared: Option<Arc<Shared>>,
+    /// A cancel came before the shield. An edit that finished regardless is to
+    /// be rolled back; one that comes later is too late for it.
+    pub cancelled: bool,
+}
+
+pub fn shield(py: Python<'_>) -> Shield {
+    let shared = handles().map(|(shared, _)| shared);
+    // An interrupt holds the jobs lock while it waits for the GIL, so the GIL
+    // is released here; once the lock is ours that interrupt is delivered and
+    // the next line drops it.
+    let cancelled = shared
+        .as_ref()
+        .is_some_and(|s| py.detach(|| s.set_shield(true)));
+    clear_interrupt(py);
+    Shield { shared, cancelled }
+}
+
+impl Drop for Shield {
+    fn drop(&mut self) {
+        if let Some(shared) = &self.shared {
+            Python::attach(|py| py.detach(|| shared.set_shield(false)));
+        }
+    }
+}
+
 pub struct Watchdog {
     done: crossbeam_channel::Sender<()>,
 }

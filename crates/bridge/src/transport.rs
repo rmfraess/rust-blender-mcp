@@ -128,6 +128,9 @@ struct Jobs {
     /// Keys the main thread has yet to pick up, with their cancellation flags.
     queued: HashMap<JobKey, bool>,
     running: Option<JobKey>,
+    /// The running job is saving its undo step or rolling back: a cancel is
+    /// only noted, nothing is raised.
+    shielded: bool,
 }
 
 pub struct Shared {
@@ -174,6 +177,7 @@ impl Shared {
         }
         self.cancel.store(false, Ordering::SeqCst);
         jobs.running = Some(key);
+        jobs.shielded = false;
         true
     }
 
@@ -181,16 +185,33 @@ impl Shared {
         crate::runtime::lock(&self.jobs).running = None;
     }
 
+    /// Turns the shield of the running job on or off (see runtime::shield) and
+    /// says whether a cancel came before. Called with the GIL released, too.
+    pub fn set_shield(&self, on: bool) -> bool {
+        let mut jobs = crate::runtime::lock(&self.jobs);
+        jobs.shielded = on;
+        self.cancel.load(Ordering::SeqCst)
+    }
+
     pub fn interrupt(&self, key: JobKey, cancelled: bool) {
         let mut jobs = crate::runtime::lock(&self.jobs);
+        if self.note_interrupt(&mut jobs, key, cancelled) {
+            crate::runtime::raise_interrupt();
+        }
+    }
+
+    /// Notes a cancel; true when the running job is to be interrupted as well.
+    fn note_interrupt(&self, jobs: &mut Jobs, key: JobKey, cancelled: bool) -> bool {
         if jobs.running == Some(key) {
             if cancelled {
                 self.cancel.store(true, Ordering::SeqCst);
             }
-            crate::runtime::raise_interrupt();
-        } else if cancelled && let Some(flag) = jobs.queued.get_mut(&key) {
+            return !jobs.shielded;
+        }
+        if cancelled && let Some(flag) = jobs.queued.get_mut(&key) {
             *flag = true;
         }
+        false
     }
 }
 
@@ -452,4 +473,70 @@ fn serve(
     sh.connections.fetch_sub(1, Ordering::SeqCst);
     *sh.last_disconnect.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RUNNING: JobKey = JobKey { conn: 1, id: 1 };
+    const QUEUED: JobKey = JobKey { conn: 1, id: 2 };
+
+    /// One job running and one waiting, without a listener or Python.
+    fn shared() -> Shared {
+        Shared {
+            token: String::new(),
+            pipe: String::new(),
+            tcp: None,
+            blender_version: String::new(),
+            headless: true,
+            queue: crossbeam_channel::unbounded().0,
+            shutdown: AtomicBool::new(false),
+            connections: AtomicUsize::new(0),
+            handshaking: AtomicUsize::new(0),
+            ever_connected: AtomicBool::new(false),
+            last_disconnect: Mutex::new(None),
+            jobs: Mutex::new(Jobs {
+                queued: HashMap::from([(QUEUED, false)]),
+                running: Some(RUNNING),
+                shielded: false,
+            }),
+            cancel: AtomicBool::new(false),
+            next_conn: AtomicU64::new(1),
+        }
+    }
+
+    fn raises(sh: &Shared, key: JobKey, cancelled: bool) -> bool {
+        sh.note_interrupt(&mut sh.jobs.lock().unwrap(), key, cancelled)
+    }
+
+    #[test]
+    fn a_shielded_job_is_told_of_a_cancel_but_not_interrupted() {
+        let sh = shared();
+        assert!(!sh.set_shield(true), "no cancel yet");
+        assert!(!raises(&sh, RUNNING, false), "the watchdog");
+        assert!(!sh.cancel.load(Ordering::SeqCst));
+        assert!(!raises(&sh, RUNNING, true), "a cancel");
+        assert!(sh.cancel.load(Ordering::SeqCst), "the batch still sees it");
+
+        sh.set_shield(false);
+        assert!(raises(&sh, RUNNING, true));
+        assert!(raises(&sh, RUNNING, false));
+    }
+
+    #[test]
+    fn the_shield_reports_a_cancel_that_came_before_it() {
+        let sh = shared();
+        assert!(raises(&sh, RUNNING, true));
+        assert!(sh.set_shield(true));
+    }
+
+    #[test]
+    fn a_waiting_job_is_marked_and_the_running_one_left_alone() {
+        let sh = shared();
+        sh.set_shield(true);
+        assert!(!raises(&sh, QUEUED, true));
+        assert!(sh.jobs.lock().unwrap().queued[&QUEUED]);
+        assert!(!sh.cancel.load(Ordering::SeqCst));
+    }
 }

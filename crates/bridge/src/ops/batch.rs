@@ -9,7 +9,8 @@ use crate::px::{Px, bpy};
 use crate::transport::Job;
 use crate::{ctx, runtime, snapshot};
 use bmcp_proto::{
-    BatchArgs, BatchStep, Blob, ExecArgs, FailKind, Failure, FileAction, MAX_BATCH_STEPS, Op, Reply,
+    BatchArgs, BatchStep, Blob, ExecArgs, FailKind, Failure, FileAction, MAX_BATCH_STEPS,
+    MaterialAction, Op, Reply,
 };
 use pyo3::prelude::*;
 use serde_json::{Value, json};
@@ -254,7 +255,7 @@ fn atomic(
     let before = snapshot::take(py)?;
     let ov = ctx::enter(py)?;
     if planned.iter().any(|p| p.op.mutates()) {
-        ctx::ensure_baseline(py);
+        ctx::ensure_baseline(py)?;
     }
     let mut results = Results::default();
     let mut failed: Option<(&Planned<'_>, Failure)> = None;
@@ -273,6 +274,20 @@ fn atomic(
             }
         }
     }
+    let shield = runtime::shield(py);
+    // A cancel that no step reported. After a final step that wrote a file it
+    // is too late: the file on disk already holds the batch.
+    let writes = |op: &Op| match op {
+        Op::File(f) => saves(op) || matches!(f.action, FileAction::SaveCopy | FileAction::Export),
+        Op::Material(m) => m.action == MaterialAction::Manifest && m.path.is_some(),
+        _ => false,
+    };
+    if shield.cancelled
+        && failed.is_none()
+        && let Some(last) = planned.last().filter(|p| !writes(&p.op))
+    {
+        failed = Some((last, Failure::new(FailKind::Cancelled, "cancelled")));
+    }
     let rolled_back = match &failed {
         None => {
             if ran_change {
@@ -285,11 +300,7 @@ fn atomic(
             }
             false
         }
-        Some(_) => {
-            // An interrupt that arrived late must not land in the rollback.
-            runtime::clear_interrupt(py);
-            !ran_change || ctx::rollback(py)
-        }
+        Some(_) => !ran_change || ctx::rollback(py),
     };
     ov.exit();
     let after = snapshot::take(py)?;

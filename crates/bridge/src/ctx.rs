@@ -3,6 +3,7 @@
 
 use crate::kwargs;
 use crate::px::{Obj, Px, bpy};
+use pyo3::exceptions::PyKeyboardInterrupt;
 use pyo3::prelude::*;
 
 pub struct Override<'py> {
@@ -63,8 +64,9 @@ static BASELINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 
 /// A background Blender starts with an empty undo history, so there would be
 /// nothing to roll back to. Record the current state once, before the first
-/// change (and again after a file is loaded).
-pub fn ensure_baseline(py: Python<'_>) {
+/// change (and again after a file is loaded). An error means that the call was
+/// cancelled meanwhile: the state may not be recorded, so nothing may change.
+pub fn ensure_baseline(py: Python<'_>) -> PyResult<()> {
     use std::sync::atomic::Ordering;
     let background = bpy(py)
         .and_then(|b| b.path("app.background")?.extract::<bool>())
@@ -72,13 +74,18 @@ pub fn ensure_baseline(py: Python<'_>) {
     if background && !BASELINE.load(Ordering::SeqCst) && undo_push(py, "MCP baseline") {
         BASELINE.store(true, Ordering::SeqCst);
     }
+    if crate::runtime::cancelled() {
+        return Err(PyKeyboardInterrupt::new_err("cancelled"));
+    }
+    Ok(())
 }
 
 pub fn reset_baseline() {
     BASELINE.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Adds an undo step for everything done since the previous one.
+/// Adds an undo step for everything done since the previous one. An edit is
+/// committed or rolled back under a runtime::shield.
 pub fn undo_push(py: Python<'_>, message: &str) -> bool {
     bpy(py)
         .and_then(|b| {

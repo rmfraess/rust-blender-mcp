@@ -3215,6 +3215,235 @@ fn stage_hdri_twopoint_camera_and_color_management() {
     mcp.ok("session", json!({"action": "close"}));
 }
 
+/// A cancel that lands while an undo step is saved or a rollback runs breaks
+/// neither: every edit that stays has an undo step of its own, and a failed
+/// edit is taken back. One that lands before that ends the call and changes
+/// nothing, even when something in Blender swallows the exception.
+///
+/// Where the exception must not arrive, nothing in Blender shows that the
+/// cancel did. Most of those cases are the first step of an atomic=false batch,
+/// which runs it as a call of its own: the second step is skipped only if the
+/// cancel came in time, and if it did not, the case runs again with a longer
+/// hold. "exec, commit", "exec, rollback" and the two of the atomic batch
+/// cannot tell: a cancel later than their 2 s makes them prove nothing, but
+/// never fail. The batch twins of the two exec cases do prove it.
+#[test]
+#[ignore = "needs Blender installed"]
+fn a_cancel_never_leaves_an_edit_without_its_undo_step() {
+    let dir = TestDir::new("undo_cancel");
+    let (held, go) = (dir.0.join("held"), dir.0.join("go"));
+    // hold() says where the call is and stays there until the cancel was sent
+    // and had `margin` seconds to arrive, unless the exception ends it first.
+    // hold_op() does that once, in front of one of the bpy.ops.ed operators.
+    let setup = format!(
+        r#"
+import bpy, functools, itertools, operator, os, time
+def note(text):
+    with open({held} + '.new', 'w') as f:
+        f.write(text)
+    os.replace({held} + '.new', {held})
+def wait():
+    end = time.monotonic() + 60
+    while not os.path.exists({go}):
+        if time.monotonic() > end:
+            raise RuntimeError('no go within 60 s')
+        time.sleep(0.005)
+    end = time.monotonic() + margin
+    while time.monotonic() < end:
+        time.sleep(0.005)
+def hold():
+    try:
+        # In here, for the cancel can come as soon as the file is there.
+        note('held')
+        wait()
+    except KeyboardInterrupt:
+        note('interrupted')
+        raise
+def hold_op(name, message=''):
+    real = bpy.ops.ed
+    class Ed:
+        def __getattr__(self, op):
+            def run(**kw):
+                if op == name and kw.get('message', '').startswith(message):
+                    del bpy.ops.ed
+                    hold()
+                return getattr(real, op)(**kw)
+            return run
+    bpy.ops.ed = Ed()
+def hold_save(*_):
+    bpy.app.handlers.save_pre.remove(hold_save)
+    hold()
+def moved(self, context):
+    self.location.x += 100
+    hold()
+class Slow:
+    # Its text is ready 5 s after the cancel was sent, once, and all of it is
+    # made in C: the exception has to wait. all() ends when the file is there.
+    no_go = map(operator.not_, map(os.access, itertools.repeat({go}, 6000),
+        map(bool, map(time.sleep, itertools.repeat(0.01)))))
+    __str__ = staticmethod(functools.partial(''.join, filter(None, map(operator.call, [
+        functools.partial(os.replace, {held} + '.new', {held}),
+        functools.partial(all, no_go),
+        functools.partial(time.sleep, 5)]))))
+def hold_in_c():
+    with open({held} + '.new', 'w') as f:
+        f.write('held')
+    bpy.app.handlers.depsgraph_update_post.append(functools.partial('{{0}}'.format, Slow()))
+bpy.types.Object.e2e_hold = bpy.props.IntProperty(update=moved)
+bpy.app.driver_namespace['hold'] = hold
+"#,
+        held = json!(held),
+        go = json!(go)
+    );
+    // Where the cube is, and the objects the case made.
+    let state = |mcp: &mut Mcp| {
+        let out = mcp.call(
+            "exec",
+            json!({"read_only": true, "code": "str(round(D.objects['Cube'].location.x)) + ':' + ' '.join(sorted(o.name for o in D.objects if o.name.startswith('E2E_')))"}),
+        );
+        out.text
+            .trim()
+            .trim_start_matches("=> ")
+            .trim_matches('\'')
+            .to_string()
+    };
+    let script = |code: &str| json!({"code": code});
+    let step = |code: &str| json!({"op": "exec", "args": {"code": code}});
+    let batch = |atomic: bool, steps: [Value; 2]| json!({"atomic": atomic, "steps": steps});
+    let make = |name: &str| format!("C.collection.objects.link(D.objects.new('{name}', None))\n");
+    let (a, b) = (make("E2E_A"), make("E2E_B"));
+    let fail = format!("{a}raise ValueError('no luck')");
+    let swallow = format!(
+        "{a}try:\n    bpy.app.driver_namespace['hold']()\nexcept KeyboardInterrupt:\n    pass"
+    );
+    let mesh = json!({"op": "set_geometry", "objects": ["E2E_A"],
+        "verts": [[0,0,0],[1,0,0],[0,1,0]], "faces": [[0,1,2]]});
+    let bad_set = json!({"target": "object:Cube", "values": {"location": [500, 0, 0], "nope": 1}});
+    let save = |action: &str| json!({"op": "file", "args": {"action": action, "path": dir.0.join(format!("{action}.blend"))}});
+    let mesh_step = json!({"op": "mesh_edit", "args": mesh.clone()});
+    let bad_step = json!({"op": "set", "args": bad_set});
+
+    let commit = "hold_op('undo_push', 'MCP: ')";
+    let failed = "hold_op('undo_push', 'MCP failed step')";
+    let undo = "hold_op('undo')";
+    // Case, where it is held, the call, what it made that stays, and whether
+    // the exception may reach Python there.
+    #[rustfmt::skip]
+    let cases = [
+        // The first change of a session: nothing to undo to is saved yet.
+        ("before the first edit", "hold_op('undo_push', 'MCP baseline')", "mesh_edit", mesh, "", true),
+        ("edit, commit", commit, "batch", batch(false, [mesh_step, step(&b)]), "E2E_A", false),
+        ("exec, commit", commit, "exec", script(&a), "E2E_A", false),
+        ("atomic batch, commit", commit, "batch", batch(true, [step(&a), step(&b)]), "E2E_A E2E_B", false),
+        ("sequential batch, commit", commit, "batch", batch(false, [step(&a), step(&b)]), "E2E_A", false),
+        ("edit, rollback step", failed, "batch", batch(false, [bad_step.clone(), step(&b)]), "", false),
+        ("edit, rollback", undo, "batch", batch(false, [bad_step, step(&b)]), "", false),
+        ("exec, rollback step", failed, "batch", batch(false, [step(&fail), step(&b)]), "", false),
+        ("exec, rollback", undo, "exec", script(&fail), "", false),
+        ("atomic batch, rollback", undo, "batch", batch(true, [step(&a), step(&fail)]), "", false),
+        ("sequential batch, rollback", undo, "batch", batch(false, [step(&fail), step(&b)]), "", false),
+        ("edit, swallowed", "0", "set", json!({"target": "object:Cube", "values": {"e2e_hold": 1}}), "", true),
+        ("exec, swallowed", "0", "exec", script(&swallow), "", true),
+        ("atomic batch, swallowed", "0", "batch", batch(true, [step(&b), step(&swallow)]), "", true),
+        ("sequential batch, swallowed", "0", "batch", batch(false, [step(&swallow), step(&b)]), "", true),
+        // Raised in the middle of the edit, but not delivered before its end.
+        ("edit, still pending", "hold_in_c()", "set", json!({"target": "object:Cube", "values": {"location": [500, 0, 0]}}), "", false),
+        // The first step has its own undo step; the second can be interrupted.
+        ("sequential batch, second step", "0", "batch", batch(false, [step(&b), step(&swallow)]), "E2E_B", true),
+        // The file is written, so the scene has to keep what is in it.
+        ("atomic batch, swallowed in its save", "bpy.app.handlers.save_pre.append(hold_save)",
+            "batch", batch(true, [step(&a), save("save_as")]), "E2E_A", true),
+        ("atomic batch, swallowed in its save copy", "bpy.app.handlers.save_pre.append(hold_save)",
+            "batch", batch(true, [step(&a), save("save_copy")]), "E2E_A", true),
+    ];
+    let mut wrong = Vec::new();
+    let mut margins = Vec::new();
+    for (case, at, tool, args, made, reaches) in cases {
+        // Longer costs nothing where the exception ends the hold.
+        margins.extend(if reaches { vec![30] } else { vec![30, 10, 2] });
+        while let Some(margin) = margins.pop() {
+            let _ = std::fs::remove_file(&held);
+            let _ = std::fs::remove_file(&go);
+            // Its own Blender: without the fix, an atomic batch crashed one that
+            // earlier cases had used, and that would hide the cases after it.
+            let mut mcp = Mcp::start_with(&["--exec", "full"]);
+            mcp.ok(
+                "session",
+                json!({"action": "launch", "headless": true, "factory_startup": true}),
+            );
+            // A change before the edit, except where the edit has to be the first.
+            let first = case == "before the first edit";
+            let nudge = json!({"code": "D.objects['Cube'].location.x += 1"});
+            if !first {
+                mcp.ok("exec", nudge.clone());
+            }
+            mcp.ok(
+                "exec",
+                json!({"read_only": true, "code": format!("{setup}\nmargin = {margin}\n{at}")}),
+            );
+            let id = mcp.next;
+            mcp.next += 1;
+            mcp.send(&json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": tool, "arguments": args}
+            }));
+            let sent = Instant::now();
+            while !held.exists() {
+                let reply = mcp.replies.try_recv();
+                assert!(
+                    reply.is_err() && sent.elapsed() < Duration::from_secs(60),
+                    "{case}: not reached: {reply:?}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            mcp.send(&json!({
+                "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}
+            }));
+            std::fs::write(&go, "").unwrap();
+
+            // The next call finds the edit whole or not at all, one undo takes back
+            // that edit alone (or else the change before it), and an ordinary edit
+            // and its undo work afterwards.
+            let mut seen = vec![state(&mut mcp)];
+            let reached = std::fs::read_to_string(&held).unwrap();
+            mcp.call("undo", json!({}));
+            seen.push(state(&mut mcp));
+            mcp.call("exec", nudge);
+            seen.push(state(&mut mcp));
+            mcp.call("undo", json!({}));
+            seen.push(state(&mut mcp));
+            // The step after the tested one ran, so the cancel came too late.
+            let late = !reaches && !made.contains("E2E_B") && seen[0].contains("E2E_B");
+            if late && !margins.is_empty() {
+                mcp.call("session", json!({"action": "close"}));
+                continue;
+            }
+            margins.clear();
+            let x = i32::from(!first);
+            let undone = if made.is_empty() { 0 } else { x };
+            let expected = [
+                format!("{x}:{made}"),
+                format!("{undone}:"),
+                format!("{}:", undone + 1),
+                format!("{undone}:"),
+            ];
+            let expected_reached = if reaches { "interrupted" } else { "held" };
+            if seen != expected || reached != expected_reached {
+                wrong.push(format!(
+                "{case}: {reached}, expected {expected_reached}\n  {seen:?}\n  expected {expected:?}"
+            ));
+            }
+            mcp.call("session", json!({"action": "close"}));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} case(s) wrong\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 #[test]
 #[ignore = "needs Blender installed"]
 fn batch_atomic_transactions_dry_run_and_revisions() {

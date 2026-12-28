@@ -198,7 +198,7 @@ pub fn run(py: Python<'_>, job: &Job, a: &ExecArgs) -> OpResult {
     crate::prof::mark("namespace");
     let ov = ctx::enter(py)?;
     if !a.read_only {
-        ctx::ensure_baseline(py);
+        ctx::ensure_baseline(py)?;
     }
     let capture = Capture::start(py)?;
     // Lets tracebacks show the offending source line.
@@ -220,6 +220,14 @@ pub fn run(py: Python<'_>, job: &Job, a: &ExecArgs) -> OpResult {
     drop(watchdog);
     runtime::clear_interrupt(py);
     crate::prof::mark("run");
+    // Inside an atomic batch the batch commits, and shields that.
+    let shield = (!a.read_only).then(|| runtime::shield(py));
+    let outcome = match outcome {
+        Ok(_) if shield.as_ref().is_some_and(|s| s.cancelled) => {
+            Err(PyKeyboardInterrupt::new_err("cancelled"))
+        }
+        outcome => outcome,
+    };
 
     let label = a.label.as_deref().unwrap_or("script");
     let mut rolled_back = false;

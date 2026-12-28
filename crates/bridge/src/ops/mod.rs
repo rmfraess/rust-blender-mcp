@@ -51,6 +51,7 @@ use crate::{ctx, prof, runtime, snapshot};
 use bmcp_proto::{
     AnimateAction, FileAction, InspectAction, MeasureAction, MeshEditOp, NodesAction, Op, Reply,
 };
+use pyo3::exceptions::PyKeyboardInterrupt;
 use pyo3::prelude::*;
 
 /// Turns a panic in an operation into an ordinary failure, so the caller still
@@ -75,11 +76,16 @@ pub fn transaction(py: Python<'_>, label: &str, f: impl FnOnce() -> OpResult) ->
     let before = snapshot::take(py)?;
     prof::mark("snapshot");
     let ov = ctx::enter(py)?;
-    ctx::ensure_baseline(py);
+    ctx::ensure_baseline(py)?;
     prof::mark("context");
     let result = contain_panics(f);
     prof::mark("op");
+    let shield = runtime::shield(py);
     let outcome = match result {
+        Ok(_) if shield.cancelled => Err(PyKeyboardInterrupt::new_err("cancelled").into()),
+        result => result,
+    };
+    let outcome = match outcome {
         Ok(reply) => {
             runtime::scene_changed();
             let _ = bpy(py).and_then(|b| b.path("context.view_layer")?.call_method0("update"));
