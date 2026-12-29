@@ -963,6 +963,281 @@ fn file_checkpoint_deps_relink_and_purge() {
     mcp.ok("session", json!({"action": "close"}));
 }
 
+/// A cancel during textures pack, unpack or reload, or file relink, stops
+/// before the next image or library and rolls the scene back; an ordinary
+/// failure of one item still lets the others through.
+#[test]
+#[ignore = "needs Blender installed"]
+fn a_cancel_stops_texture_and_relink_loops() {
+    let dir = TestDir::new("texture_cancel");
+    let mut mcp = Mcp::start_with(&["--exec", "full"]);
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    // The bridge fetches the methods of an image by name, so a class attribute
+    // can wrap the one of a chosen image. arm() does that once:
+    //   raised     the exception arrives in there and is raised
+    //   swallowed  it arrives in there and is lost, so only the flag is left
+    //   pending    all of it is made in C, so it cannot arrive in there
+    //   error      an ordinary failure instead of the native call
+    //   interrupt  KeyboardInterrupt without a cancel, as from Ctrl-C
+    let setup = r#"
+import bpy, functools, itertools, operator, os, time
+held, go, tex = d + '/held', d + '/go', d + '/tex'
+def wait():
+    # A folder: the cancel could leave a file open, and then it stays.
+    os.mkdir(held)
+    end = time.monotonic() + 60
+    while time.monotonic() < end:
+        time.sleep(0.005)
+    raise RuntimeError('no cancel within 60 s')
+def arm(cls, attr, name, how):
+    get = bpy.types.bpy_struct.__getattribute__
+    def hook(self, a):
+        if a != attr or get(self, 'name') != name:
+            return get(self, a)
+        del cls.__getattribute__
+        real = getattr(self, a)
+        def run(*args, **kw):
+            if how == 'error':
+                raise RuntimeError('no luck')
+            result = real(*args, **kw)
+            if how == 'interrupt':
+                raise KeyboardInterrupt
+            try:
+                wait()
+            except KeyboardInterrupt:
+                if how == 'raised':
+                    raise
+            return result
+        if how != 'pending':
+            return run
+        no_go = map(operator.not_, map(os.access, itertools.repeat(go, 6000),
+            map(bool, map(time.sleep, itertools.repeat(0.01)))))
+        class Slow:
+            __str__ = staticmethod(functools.partial(''.join, filter(None, map(operator.call, [
+                functools.partial(os.mkdir, held),
+                functools.partial(all, no_go),
+                functools.partial(time.sleep, 5),
+                functools.partial(real, **({'method': 'USE_ORIGINAL'} if a == 'unpack' else {}))]))))
+        return functools.partial('{0}'.format, Slow())
+    cls.__getattribute__ = hook
+def arm_abspath(name):
+    real = bpy.path.abspath
+    def abspath(path, *args, **kw):
+        if name not in path:
+            return real(path, *args, **kw)
+        bpy.path.abspath = real
+        raise KeyboardInterrupt
+    bpy.path.abspath = abspath
+def make(mode):
+    for i in list(D.images):
+        D.images.remove(i)
+    for n in range(4):
+        path = f'{tex}/T{n}.png'
+        if mode == 'libraries':
+            path = f'{tex}/T{n}.blend'
+            mesh = D.meshes.new(f'M{n}')
+            D.libraries.write(path, {mesh})
+            D.meshes.remove(mesh)
+            with D.libraries.load(path, link=True) as (src, dst):
+                dst.meshes = list(src.meshes)
+            dst.meshes[0].use_fake_user = True
+            lib = dst.meshes[0].library
+            lib.name, lib.filepath = f'T{n}', f'/nowhere/T{n}.blend'
+            continue
+        if mode.startswith('relink'):
+            # Loaded from here and then moved: a relink drops the pixels.
+            path = f'{d}/nowhere/T{n}.png'
+            os.makedirs(f'{d}/nowhere', exist_ok=True)
+        new = D.images.new('New', 4, 4)
+        new.filepath_raw, new.file_format = path, 'PNG'
+        new.save()
+        D.images.remove(new)
+        img = D.images.load(path)
+        img.name, img.use_fake_user = f'T{n}', True
+        img.pixels[0]
+        if mode == 'unpack':
+            img.pack()
+            os.remove(path)
+        elif mode.startswith('relink'):
+            os.replace(path, f'{tex}/T{n}.png')
+"#;
+    let run = |mcp: &mut Mcp, code: String, read_only: bool| {
+        let code = format!("d = {}\n{setup}\n{code}", json!(dir.0));
+        mcp.ok("exec", json!({"code": code, "read_only": read_only}))
+            .text
+    };
+    // The scene, and what a rollback does not reach: files, and images whose
+    // pixels a reload dropped.
+    let state = |mcp: &mut Mcp| -> Value {
+        let text = run(
+            mcp,
+            "import json\nprint('STATE', json.dumps({\
+             'scene': [(i.name, bool(i.packed_file), i.filepath) for i in D.images if i.name[0] == 'T'] + [(l.name, l.filepath) for l in D.libraries], \
+             'packed': [i.name for i in D.images if i.packed_file], \
+             'relinked': [os.path.basename(i.filepath)[:2] for i in D.libraries or D.images if 'nowhere' not in i.filepath], \
+             'dropped': [i.name for i in D.images if not i.has_data and i.name[0] == 'T'], \
+             'files': sorted(os.listdir(tex))}))"
+                .into(),
+            true,
+        );
+        let line = text.lines().find_map(|l| l.split_once("STATE "));
+        serde_json::from_str(line.expect("a state").1).unwrap()
+    };
+    let textures = |mode: &str| ("material", json!({"action": "textures", "mode": mode}));
+    let relink = |pack: bool| {
+        (
+            "file",
+            json!({"action": "relink", "roots": [dir.0.join("tex")], "pack": pack}),
+        )
+    };
+    let modes = [
+        ("pack", "pack", textures("pack")),
+        ("unpack", "unpack", textures("unpack")),
+        ("reload", "reload", textures("reload")),
+        ("relink", "reload", relink(false)),
+        ("relink and pack", "pack", relink(true)),
+        ("libraries", "reload", relink(false)),
+    ];
+    let mut checks = Checks::default();
+    for (mode, method, (tool, args)) in modes {
+        // How, at which item, in which method, and how many items got done.
+        let mut cases = vec![
+            ("raised", 1, method, 2),
+            ("pending", 1, method, 2),
+            ("swallowed", 3, method, 4),
+            ("interrupt", 1, method, 2),
+            ("error", 1, method, 4),
+        ];
+        if mode == "unpack" {
+            // While its file is looked at, before it is written.
+            cases.push(("swallowed", 1, "filepath_from_user", 1));
+        }
+        if tool == "file" {
+            // Only the flag is left to stop before the next item.
+            cases.push(("swallowed", 1, method, 2));
+        }
+        if matches!(mode, "relink" | "libraries") {
+            cases.push(("interrupt", 1, "abspath", 1));
+        }
+        for (how, at, attr, done) in cases {
+            let case = format!("{mode}, {how} at {at} in {attr}");
+            for old in ["held", "go", "tex", "nowhere"] {
+                let old = dir.0.join(old);
+                let _ = std::fs::remove_dir_all(&old).or_else(|_| std::fs::remove_file(&old));
+                assert!(!old.exists(), "{case}: {old:?} is left over");
+            }
+            std::fs::create_dir(dir.0.join("tex")).unwrap();
+            mcp.ok("file", json!({"action": "new", "discard_changes": true}));
+            run(&mut mcp, format!("make('{mode}')"), false);
+            let class = if mode == "libraries" {
+                "Library"
+            } else {
+                "Image"
+            };
+            let arm = if attr == "abspath" {
+                format!("arm_abspath('T{at}')")
+            } else {
+                format!("arm(bpy.types.{class}, '{attr}', 'T{at}', '{how}')")
+            };
+            run(&mut mcp, arm, true);
+            let before = state(&mut mcp);
+            // Blender's undo keeps the path of a library it has loaded, so there
+            // only the libraries after the cancel are sure to be as before.
+            let restored = |now: &Value| {
+                if mode != "libraries" {
+                    return now["scene"] == before["scene"];
+                }
+                let relinked = now["relinked"].as_array().unwrap();
+                (done..4).all(|n| !relinked.contains(&json!(format!("T{n}"))))
+            };
+            let revision = mcp.ok("file", json!({})).data["revision"].clone();
+
+            if matches!(how, "error" | "interrupt") {
+                let out = mcp.call(tool, args.clone());
+                let after = state(&mut mcp);
+                if how == "interrupt" {
+                    checks.add(
+                        &case,
+                        out.error && out.text.contains("interrupted") && restored(&after),
+                        format!("{}\n{after}", out.text),
+                    );
+                    continue;
+                }
+                let (told, key, expected) = match mode {
+                    "pack" => (
+                        "Failed: T1: RuntimeError: no luck",
+                        "packed",
+                        json!(["T0", "T2", "T3"]),
+                    ),
+                    "unpack" => ("Failed: T1: RuntimeError: no luck", "packed", json!(["T1"])),
+                    "reload" => (
+                        "Failed: T1: RuntimeError: no luck",
+                        "dropped",
+                        json!(["T0", "T2", "T3"]),
+                    ),
+                    "relink and pack" => ("Relinked 4", "packed", json!(["T0", "T2", "T3"])),
+                    _ => ("Relinked 4", "relinked", json!(["T0", "T1", "T2", "T3"])),
+                };
+                checks.add(
+                    &case,
+                    !out.error && out.text.contains(told) && after[key] == expected,
+                    format!("{}\n{after}", out.text),
+                );
+                continue;
+            }
+
+            let id = mcp.next;
+            mcp.next += 1;
+            mcp.send(&json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": tool, "arguments": args}
+            }));
+            let sent = Instant::now();
+            while !dir.0.join("held").exists() {
+                let reply = mcp.replies.try_recv();
+                assert!(
+                    reply.is_err() && sent.elapsed() < Duration::from_secs(60),
+                    "{case}: not reached: {reply:?}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            mcp.send(&json!({
+                "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}
+            }));
+            std::fs::write(dir.0.join("go"), "").unwrap();
+
+            // Rolled back: the scene is as before and is no new revision.
+            let after = state(&mut mcp);
+            let now = mcp.ok("file", json!({})).data["revision"].clone();
+            let mut ok = restored(&after) && now == revision;
+            // Nothing was done to the items after the cancel.
+            if mode == "unpack" {
+                let files: Vec<String> = (0..done).map(|n| format!("T{n}.png")).collect();
+                ok &= after["files"] == json!(files);
+            }
+            if matches!(mode, "reload" | "relink" | "relink and pack") {
+                let dropped: Vec<String> = (0..done).map(|n| format!("T{n}")).collect();
+                ok &= after["dropped"] == json!(dropped);
+            }
+            // The next edit has an undo step of its own.
+            let nudge = mcp.call("exec", json!({"code": "D.objects['Cube'].location.x = 7"}));
+            let undone = mcp.call("undo", json!({}));
+            let end = state(&mut mcp);
+            ok &= !nudge.error && !undone.error && restored(&end);
+            checks.add(
+                &case,
+                ok,
+                format!("revision {revision} -> {now}\nbefore {before}\nafter {after}\nend {end}"),
+            );
+        }
+    }
+    mcp.ok("session", json!({"action": "close"}));
+    checks.finish("TEXTURE_CANCEL");
+}
+
 /// Names of the objects a mesh check reported, in report order.
 fn checked_objects(text: &str) -> Vec<String> {
     text.lines()

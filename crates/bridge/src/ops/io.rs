@@ -7,6 +7,7 @@ use crate::lookup::glob;
 use crate::px::{Obj, Px, Saved, bpy, json_to_py};
 use crate::{ctx, kwargs, lookup, snapshot};
 use bmcp_proto::{ExportArgs, ExportPreset, FileAction, FileArgs, ImportArgs, Reply, UndoArgs};
+use pyo3::exceptions::PyKeyboardInterrupt;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use serde_json::{Map, Value, json};
@@ -3458,6 +3459,31 @@ fn file_deps(py: Python<'_>) -> OpResult {
     Ok(Reply::text(out))
 }
 
+/// Ends a loop over images or libraries once the client cancelled the call.
+/// The native calls in it run no Python, so the exception may still be pending
+/// or may have landed where errors are ignored.
+pub(crate) fn check_cancel(py: Python<'_>) -> PyResult<()> {
+    if !crate::runtime::cancelled() {
+        return Ok(());
+    }
+    // The exception must not land in the rollback. A cancel holds the jobs lock
+    // until it has raised it, so once finish() returns it can be dropped, and
+    // no other can follow.
+    if let Some((shared, _)) = crate::runtime::handles() {
+        py.detach(|| shared.finish());
+    }
+    crate::runtime::clear_interrupt(py);
+    Err(PyKeyboardInterrupt::new_err("cancelled"))
+}
+
+/// Hands on the result of one item, but an interrupt ends the call.
+pub(crate) fn pass_interrupt<T>(py: Python<'_>, result: PyResult<T>) -> PyResult<PyResult<T>> {
+    match result {
+        Err(e) if e.is_instance_of::<PyKeyboardInterrupt>(py) => Err(e),
+        result => Ok(result),
+    }
+}
+
 fn file_relink(py: Python<'_>, a: &FileArgs) -> OpResult {
     if a.roots.is_empty() {
         return Err(invalid("relink needs at least one directory in roots"));
@@ -3478,7 +3504,9 @@ fn file_relink(py: Python<'_>, a: &FileArgs) -> OpResult {
             continue;
         }
         let lib = img.g("library").ok();
-        let abs = abspath(py, &raw, lib.as_ref()).unwrap_or_else(|_| raw.clone());
+        let abs =
+            pass_interrupt(py, abspath(py, &raw, lib.as_ref()))?.unwrap_or_else(|_| raw.clone());
+        check_cancel(py)?;
         if Path::new(&abs).is_file() {
             continue;
         }
@@ -3493,9 +3521,9 @@ fn file_relink(py: Python<'_>, a: &FileArgs) -> OpResult {
                 let target = one.to_string_lossy().to_string();
                 if !a.dry_run {
                     img.setattr("filepath", &target)?;
-                    let _ = img.call_method0("reload");
+                    let _ = pass_interrupt(py, img.call_method0("reload"))?;
                     if a.pack {
-                        let _ = img.call_method0("pack");
+                        let _ = pass_interrupt(py, img.call_method0("pack"))?;
                     }
                 }
                 resolved.push(format!("image {name}: {raw} -> {target}"));
@@ -3512,7 +3540,9 @@ fn file_relink(py: Python<'_>, a: &FileArgs) -> OpResult {
             continue;
         }
         let parent = lib.g("library").ok();
-        let abs = abspath(py, &raw, parent.as_ref()).unwrap_or_else(|_| raw.clone());
+        let abs =
+            pass_interrupt(py, abspath(py, &raw, parent.as_ref()))?.unwrap_or_else(|_| raw.clone());
+        check_cancel(py)?;
         if Path::new(&abs).is_file() {
             continue;
         }
@@ -3527,7 +3557,7 @@ fn file_relink(py: Python<'_>, a: &FileArgs) -> OpResult {
                 let target = one.to_string_lossy().to_string();
                 if !a.dry_run {
                     lib.setattr("filepath", &target)?;
-                    let _ = lib.call_method0("reload");
+                    let _ = pass_interrupt(py, lib.call_method0("reload"))?;
                 }
                 resolved.push(format!("library {name}: {raw} -> {target}"));
             }
@@ -3537,6 +3567,7 @@ fn file_relink(py: Python<'_>, a: &FileArgs) -> OpResult {
             _ => unresolved.push(format!("library {name}: {raw}")),
         }
     }
+    check_cancel(py)?;
     let verb = if a.dry_run {
         "Would relink"
     } else {

@@ -3,6 +3,7 @@
 
 use crate::error::{OpResult, invalid};
 use crate::lookup;
+use crate::ops::io::{check_cancel, pass_interrupt};
 use crate::ops::util::{assign_material, rad};
 use crate::ops::{material_inv, nodes};
 use crate::px::{Obj, Px, bpy, num};
@@ -941,18 +942,21 @@ fn textures(py: Python<'_>, a: &MaterialArgs) -> OpResult {
     match mode {
         "pack" => {
             for image in &images {
+                check_cancel(py)?;
                 if image.opt("packed_file")?.is_some() {
                     continue;
                 }
                 let name = image.string("name")?;
-                match image.call_method0("pack") {
+                match pass_interrupt(py, image.call_method0("pack"))? {
                     Ok(_) => changed.push(name),
                     Err(e) => failed.push(format!("{name}: {}", crate::error::describe(py, &e))),
                 }
             }
+            check_cancel(py)?;
         }
         "unpack" => {
             for image in &images {
+                check_cancel(py)?;
                 if image.opt("packed_file")?.is_none() {
                     continue;
                 }
@@ -968,15 +972,15 @@ fn textures(py: Python<'_>, a: &MaterialArgs) -> OpResult {
                     ));
                     continue;
                 }
-                match image.call_method(
-                    "unpack",
-                    (),
-                    Some(&crate::kwargs!(py, "method" => "USE_ORIGINAL")),
-                ) {
+                // Reading and comparing a large file takes a while.
+                check_cancel(py)?;
+                let kw = crate::kwargs!(py, "method" => "USE_ORIGINAL");
+                match pass_interrupt(py, image.call_method("unpack", (), Some(&kw)))? {
                     Ok(_) => changed.push(name),
                     Err(e) => failed.push(format!("{name}: {}", crate::error::describe(py, &e))),
                 }
             }
+            check_cancel(py)?;
         }
         "set_colorspace" => {
             let space = a.colorspace.as_deref().ok_or_else(|| {
@@ -994,6 +998,7 @@ fn textures(py: Python<'_>, a: &MaterialArgs) -> OpResult {
         }
         "reload" => {
             for image in &images {
+                check_cancel(py)?;
                 let name = image.string("name")?;
                 let source = image.string("source")?;
                 let on_disk = matches!(source.as_str(), "FILE" | "TILED" | "SEQUENCE" | "MOVIE")
@@ -1006,11 +1011,12 @@ fn textures(py: Python<'_>, a: &MaterialArgs) -> OpResult {
                     skipped.push(name);
                     continue;
                 }
-                match image.call_method0("reload") {
+                match pass_interrupt(py, image.call_method0("reload"))? {
                     Ok(_) => changed.push(name),
                     Err(e) => failed.push(format!("{name}: {}", crate::error::describe(py, &e))),
                 }
             }
+            check_cancel(py)?;
         }
         _ => {}
     }
