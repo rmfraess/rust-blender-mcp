@@ -804,11 +804,15 @@ fn replacements<'a>(
                         .iter()
                         .any(|(p, k)| *k == old && at(&olds, p) != Some(old));
                     // Others that left their place, or came to a new one.
-                    for (_, k) in olds
-                        .iter()
-                        .filter(|(p, k)| *k != old && gone(k) && at(&news, p).is_none())
-                    {
-                        if changes(k, key).len() <= changes(old, key).len() {
+                    for (p, k) in olds.iter().filter(|(_, k)| *k != old && gone(k)) {
+                        let candidate = match at(&news, p) {
+                            None => changes(k, key).len() <= changes(old, key).len(),
+                            // Taken by one that moved here: the places shifted.
+                            Some(by) => olds
+                                .iter()
+                                .any(|(q, o)| *o == by && q != p && at(&news, q) != Some(by)),
+                        };
+                        if candidate {
                             exact.insert(*k);
                         }
                     }
@@ -2034,6 +2038,24 @@ mod tests {
             told(&[a, b], &[None, None, c, d]),
             ["C maybe A|B", "D maybe A|B"]
         );
+        // The first slot removed, B renamed to D and edited, C moved up; also
+        // when D has come to look just like A.
+        let (b, c) = (Some(("B", 0.2)), Some(("C", 0.7)));
+        assert_eq!(told(&[a, b, c], &[d, c]), ["D maybe A|B"]);
+        let like_a = Some(("D", 1.0));
+        assert_eq!(told(&[a, b, c], &[like_a, c]), ["D maybe A|B"]);
+        // One already there put in B's place as well has not moved: no shift.
+        assert_eq!(told(&[a, b, c], &[d, c, c]), ["D replaces A"]);
+        // Nor has one that only something else used before.
+        let mut before = slots(&[a, b]);
+        before.insert(
+            "materials/Material/C".into(),
+            json!({"data": {"Rough": 0.7}, "by": ["object/Shed"],
+                   "at": [["object/Shed", "material_slots[0]"]]}),
+        );
+        let found = diff_blocks(&before, &slots(&[d, c]));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].replaces.as_deref(), Some("A"));
     }
 
     #[test]

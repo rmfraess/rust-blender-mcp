@@ -25164,4 +25164,18 @@ C.scene.collection.objects.link(D.objects.new('Two', me))
     }
     assert!(got.contains(&edit), "{got:#?}");
     assert!(d.text.contains("not certain"), "{}", d.text);
+
+    // The first of three slots removed, the second renamed and edited: it now
+    // stands where the first was, and the third where it was.
+    s.run(&format!(
+        "me = D.meshes.new('Three')\nfor n, r in (('P', 0.5), ('Q', 0.25), ('R', 0.75)):\n    x = D.materials.new(n); x.{rough} = r; me.materials.append(x)\nC.scene.collection.objects.link(D.objects.new('Three', me))"
+    ));
+    s.checkpoint();
+    s.run(&format!(
+        "D.meshes['Three'].materials.pop(index=0); q = D.materials['Q']; q.name = 'S'; q.{rough} = 0.875"
+    ));
+    let d = s.diff();
+    let m = of(&d, "S");
+    assert_eq!(m["replaces"], Value::Null, "{}", d.text);
+    assert_eq!(m["may_replace"], json!(["P", "Q"]), "{}", d.text);
 }
