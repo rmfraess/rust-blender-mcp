@@ -23665,3 +23665,1503 @@ fn rollback_does_not_crash_blender_in_a_hidden_particle_edit() {
     r.verdict(case, 0);
     r.finish();
 }
+
+/// Everything file action=diff compares, in one scene: three cubes sharing the
+/// material Shared, whose tree has an image, a colour ramp and a nested node
+/// group, and Geometry Nodes, layers, rig, physics and compositor around them.
+const DIFF_SCENE: &str = r#"
+import bpy, os
+s = C.scene
+cube = D.objects['Cube']
+me = cube.data
+mat = D.materials.new('Shared')
+mat.use_nodes = True
+nt = mat.node_tree
+bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')
+bsdf.name = 'Principled'
+ramp = nt.nodes.new('ShaderNodeValToRGB'); ramp.name = 'Ramp'
+noise = nt.nodes.new('ShaderNodeTexNoise'); noise.name = 'Noise'
+tex = nt.nodes.new('ShaderNodeTexImage'); tex.name = 'Picture'
+for n in ('One', 'Two'):
+    im = D.images.new(n, 8, 8); im.filepath_raw = os.path.join(TMP, n + '.png'); im.save()
+    D.images.remove(im); im = D.images.load(os.path.join(TMP, n + '.png')); im.name = n
+    im.use_fake_user = True
+tex.image = D.images['One']
+mix = nt.nodes.new('ShaderNodeMix'); mix.name = 'Blend'; mix.data_type = 'RGBA'
+inner = D.node_groups.new('Inner', 'ShaderNodeTree')
+inner.interface.new_socket('Out', in_out='OUTPUT', socket_type='NodeSocketFloat')
+v = inner.nodes.new('ShaderNodeValue'); v.name = 'Amount'; v.outputs[0].default_value = 0.25
+inner.links.new(v.outputs[0], inner.nodes.new('NodeGroupOutput').inputs[0])
+outer = D.node_groups.new('Outer', 'ShaderNodeTree')
+outer.interface.new_socket('Out', in_out='OUTPUT', socket_type='NodeSocketFloat')
+g = outer.nodes.new('ShaderNodeGroup'); g.node_tree = inner
+outer.links.new(g.outputs[0], outer.nodes.new('NodeGroupOutput').inputs[0])
+g = nt.nodes.new('ShaderNodeGroup'); g.name = 'Nested'; g.node_tree = outer
+nt.links.new(noise.outputs[0], ramp.inputs[0])
+nt.links.new(ramp.outputs[0], bsdf.inputs['Base Color'])
+nt.links.new(g.outputs[0], bsdf.inputs['Metallic'])
+other = D.materials.new('Other')
+me.materials.clear(); me.materials.append(mat); me.materials.append(other)
+for i in (1, 2):
+    o = D.objects.new(f'Copy{i}', D.meshes['Cube'].copy())
+    s.collection.objects.link(o); o.location.x = 4 * i
+me.color_attributes.new('Paint', 'FLOAT_COLOR', 'POINT')
+vg = cube.vertex_groups.new(name='Arm'); vg.add(range(8), 0.5, 'REPLACE')
+cube.vertex_groups.new(name='Leg').add([1, 2], 1.0, 'REPLACE')
+cube.shape_key_add(name='Basis')
+cube.shape_key_add(name='Smile').value = 0
+me.color_attributes['Paint'].data[0].color = (0, 0, 0, 1)
+bev = cube.modifiers.new('Bevel', 'BEVEL'); bev.width = 0.1
+gn = D.node_groups.new('Scatter', 'GeometryNodeTree')
+for n, t in (('Geometry', 'Geometry'), ('Density', 'Float'), ('Target', 'Object')):
+    gn.interface.new_socket(n, in_out='INPUT', socket_type='NodeSocket' + t)
+gn.interface.new_socket('Geometry', in_out='OUTPUT', socket_type='NodeSocketGeometry')
+gn.links.new(gn.nodes.new('NodeGroupInput').outputs[0], gn.nodes.new('NodeGroupOutput').inputs[0])
+cube.modifiers.new('GN', 'NODES').node_group = gn
+arm = D.armatures.new('Rig'); rig = D.objects.new('Rig', arm); s.collection.objects.link(rig)
+C.view_layer.objects.active = rig
+bpy.ops.object.mode_set(mode='EDIT')
+b = arm.edit_bones.new('Bone'); b.head = (0, 0, 0); b.tail = (0, 0, 1)
+bpy.ops.object.mode_set(mode='OBJECT')
+c = D.objects['Copy1'].constraints.new('COPY_LOCATION'); c.target = rig; c.influence = 0.5
+D.cameras['Camera'].ortho_scale = 6
+cube['note'] = 'mine'; cube['size'] = 1.5; mat['tags'] = [1, 2, 3]
+other.use_nodes = True
+red = other.node_tree.nodes['Principled BSDF'].inputs['Base Color']
+red.default_value = (0.5, 0.5, 0.8, 1); red.keyframe_insert('default_value', index=0, frame=1)
+mover = D.objects['Copy2']
+mover.keyframe_insert('location', frame=1); mover.location.z = 5
+mover.keyframe_insert('location', frame=20)
+D.lights['Light'].keyframe_insert('color', frame=1)
+comp = D.node_groups.new('Comp', 'CompositorNodeTree')
+comp.interface.new_socket('Image', in_out='OUTPUT', socket_type='NodeSocketColor')
+n = comp.nodes.new('CompositorNodeRLayers'); blur = comp.nodes.new('CompositorNodeBlur'); blur.name = 'Blur'
+comp.links.new(n.outputs[0], blur.inputs[0])
+comp.links.new(blur.outputs[0], comp.nodes.new('NodeGroupOutput').inputs[0])
+s.compositing_node_group = comp
+area = D.objects.new('Panel', D.lights.new('Panel', 'AREA')); s.collection.objects.link(area)
+spare = D.objects.new('Spare', D.cameras.new('Spare')); s.collection.objects.link(spare)
+txt = D.objects.new('Words', D.curves.new('Words', 'FONT')); s.collection.objects.link(txt)
+txt.data.body = 'hello'
+lat = D.objects.new('Cage', D.lattices.new('Cage')); s.collection.objects.link(lat)
+C.view_layer.objects.active = D.objects['Copy1']
+bpy.ops.object.forcefield_toggle(); D.objects['Copy1'].field.type = 'WIND'
+psys = D.objects['Copy1'].modifiers.new('Hair', 'PARTICLE_SYSTEM')
+bpy.ops.object.select_all(action='DESELECT')
+C.view_layer.objects.active = cube
+C.view_layer.update()
+"#;
+
+/// The lists a diff reports shared datablocks in.
+const DIFF_LISTS: [&str; 10] = [
+    "materials",
+    "lights",
+    "cameras",
+    "worlds",
+    "node_groups",
+    "images",
+    "actions",
+    "armatures",
+    "meshes",
+    "other_data",
+];
+
+/// A headless Blender with DIFF_SCENE and its checkpoint.
+struct DiffScene {
+    mcp: Mcp,
+    tmp: TestDir,
+    checkpoint: std::path::PathBuf,
+}
+
+impl DiffScene {
+    fn start(tag: &str) -> Self {
+        Self::start_with(tag, &["--factory-startup"])
+    }
+
+    fn start_with(tag: &str, args: &[&str]) -> Self {
+        let tmp = TestDir::new(tag);
+        let mut mcp = Mcp::start_with(args);
+        mcp.ok("session", json!({"action": "launch", "headless": true}));
+        let folder = serde_json::to_string(&tmp.0.to_string_lossy()).unwrap();
+        mcp.ok(
+            "exec",
+            json!({"code": format!("TMP = {folder}\n{DIFF_SCENE}")}),
+        );
+        let checkpoint = tmp.0.join("checkpoint.blend");
+        mcp.ok("file", json!({"action": "save_copy", "path": checkpoint}));
+        Self {
+            mcp,
+            tmp,
+            checkpoint,
+        }
+    }
+
+    fn checkpoint(&mut self) {
+        self.mcp.ok(
+            "file",
+            json!({"action": "save_copy", "path": self.checkpoint}),
+        );
+    }
+
+    fn diff(&mut self) -> Outcome {
+        self.mcp
+            .ok("file", json!({"action": "diff", "path": self.checkpoint}))
+    }
+
+    fn run(&mut self, code: &str) {
+        let folder = serde_json::to_string(&self.tmp.0.to_string_lossy()).unwrap();
+        self.mcp
+            .ok("exec", json!({"code": format!("TMP = {folder}\n{code}")}));
+    }
+
+    /// What the diff reports, as "list/name: detail" lines.
+    fn report(&mut self) -> (Vec<String>, Outcome) {
+        let d = self.diff();
+        let mut out = Vec::new();
+        for list in ["added", "removed"] {
+            for name in d.data[list].as_array().unwrap() {
+                out.push(format!("{list}/{}", name.as_str().unwrap()));
+            }
+        }
+        let mut entries = |list: &str, name: &str, entry: &Value| {
+            for detail in entry["details"].as_array().into_iter().flatten() {
+                out.push(format!("{list}/{name}: {}", detail.as_str().unwrap()));
+            }
+        };
+        for m in d.data["modified"].as_array().unwrap() {
+            entries("modified", m["object"].as_str().unwrap(), m);
+        }
+        for list in DIFF_LISTS {
+            for b in d.data[list].as_array().into_iter().flatten() {
+                entries(list, b["name"].as_str().unwrap(), b);
+            }
+        }
+        entries("scene", "", &d.data["scene_settings"]);
+        (out, d)
+    }
+
+    /// Each case makes one change, is reported with exactly the given lines,
+    /// and is taken back again, after which nothing is reported.
+    fn cases(&mut self, cases: &[(&str, &str, &[&str])]) {
+        let mut wrong = Vec::new();
+        for (change, back, expected) in cases {
+            self.run(change);
+            let (got, d) = self.report();
+            if got != *expected {
+                wrong.push(format!("{change}\n  got  {got:#?}\n  want {expected:#?}"));
+            }
+            if d.data["identical"] != false || d.text.contains("No object differs") {
+                wrong.push(format!("{change}\n  called identical: {}", d.text));
+            }
+            self.run(back);
+        }
+        let (got, d) = self.report();
+        if !got.is_empty() || d.data["identical"] != true {
+            wrong.push(format!("after taking everything back: {got:#?}"));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_reports_material_settings() {
+    let mut s = DiffScene::start("diff_material");
+    let nt = "nt = D.materials['Shared'].node_tree; N = nt.nodes\n";
+    let case = |code: &str| format!("{nt}{code}");
+    let owned: Vec<(String, String, Vec<&str>)> = vec![
+        (
+            case("N['Principled'].inputs['Roughness'].default_value = 0.9"),
+            case("N['Principled'].inputs['Roughness'].default_value = 0.5"),
+            vec!["materials/Shared: Principled > Roughness 0.5 -> 0.9"],
+        ),
+        (
+            case("N['Picture'].image = D.images['Two']"),
+            case("N['Picture'].image = D.images['One']"),
+            vec!["materials/Shared: Picture > image One -> Two"],
+        ),
+        (
+            case("N['Ramp'].color_ramp.elements[1].position = 0.75"),
+            case("N['Ramp'].color_ramp.elements[1].position = 1"),
+            vec!["materials/Shared: Ramp > color_ramp > elements > [1] > position 1 -> 0.75"],
+        ),
+        (
+            case("N['Blend'].blend_type = 'MULTIPLY'"),
+            case("N['Blend'].blend_type = 'MIX'"),
+            vec!["materials/Shared: Blend > blend_type MIX -> MULTIPLY"],
+        ),
+        (
+            case("N.new('ShaderNodeTexVoronoi').name = 'Cells'"),
+            case("N.remove(N['Cells'])"),
+            vec!["materials/Shared: Cells added (ShaderNodeTexVoronoi)"],
+        ),
+        (
+            case("nt.links.new(N['Noise'].outputs[0], N['Principled'].inputs['Alpha'])"),
+            case("nt.links.remove(N['Principled'].inputs['Alpha'].links[0])"),
+            vec!["materials/Shared: links added: Noise.Factor -> Principled.Alpha"],
+        ),
+        (
+            "D.materials['Shared'].surface_render_method = 'BLENDED'".into(),
+            "D.materials['Shared'].surface_render_method = 'DITHERED'".into(),
+            vec!["materials/Shared: surface_render_method DITHERED -> BLENDED"],
+        ),
+        (
+            "D.images['One'].colorspace_settings.name = 'Non-Color'".into(),
+            "D.images['One'].colorspace_settings.name = 'sRGB'".into(),
+            vec!["images/One: colorspace sRGB -> Non-Color"],
+        ),
+    ];
+    let cases: Vec<(&str, &str, &[&str])> = owned
+        .iter()
+        .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_slice()))
+        .collect();
+    s.cases(&cases);
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_reports_lights() {
+    DiffScene::start("diff_light").cases(&[
+        (
+            "D.lights['Light'].energy = 250",
+            "D.lights['Light'].energy = 1000",
+            &["lights/Light: energy 1000 -> 250"],
+        ),
+        (
+            "D.lights['Panel'].color = (1, 0.5, 0)",
+            "D.lights['Panel'].color = (1, 1, 1)",
+            &["lights/Panel: color (1, 1, 1) -> (1, 0.5, 0)"],
+        ),
+        (
+            "D.lights['Panel'].shape = 'DISK'",
+            "D.lights['Panel'].shape = 'SQUARE'",
+            &["lights/Panel: shape SQUARE -> DISK"],
+        ),
+        (
+            "D.lights['Panel'].size = 2",
+            "D.lights['Panel'].size = 0.25",
+            &["lights/Panel: size 0.25 -> 2"],
+        ),
+        (
+            "D.lights['Panel'].type = 'SUN'",
+            "D.lights['Panel'].type = 'AREA'",
+            &["lights/Panel: type AREA -> SUN"],
+        ),
+    ]);
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_reports_light_nodes() {
+    let mut s = DiffScene::start("diff_light_nodes");
+    s.run("L = D.lights['Panel']; L.use_nodes = True");
+    s.mcp
+        .ok("file", json!({"action": "save_copy", "path": s.checkpoint}));
+    s.cases(&[(
+        "D.lights['Panel'].node_tree.nodes['Emission'].inputs['Strength'].default_value = 3",
+        "D.lights['Panel'].node_tree.nodes['Emission'].inputs['Strength'].default_value = 1",
+        &["lights/Panel: Emission > Strength 1 -> 3"],
+    )]);
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_reports_cameras() {
+    DiffScene::start("diff_camera").cases(&[
+        (
+            "D.cameras['Camera'].lens = 85",
+            "D.cameras['Camera'].lens = 50",
+            &["cameras/Camera: lens 50 -> 85"],
+        ),
+        (
+            "D.cameras['Camera'].type = 'ORTHO'",
+            "D.cameras['Camera'].type = 'PERSP'",
+            &["cameras/Camera: type PERSP -> ORTHO"],
+        ),
+        (
+            "D.cameras['Camera'].ortho_scale = 3",
+            "D.cameras['Camera'].ortho_scale = 6",
+            &["cameras/Camera: ortho_scale 6 -> 3"],
+        ),
+        (
+            "D.cameras['Camera'].sensor_width = 24",
+            "D.cameras['Camera'].sensor_width = 36",
+            &["cameras/Camera: sensor_width 36 -> 24"],
+        ),
+        (
+            "D.cameras['Camera'].shift_x = 0.1",
+            "D.cameras['Camera'].shift_x = 0",
+            &["cameras/Camera: shift_x 0 -> 0.1"],
+        ),
+        (
+            "D.cameras['Camera'].clip_end = 500",
+            "D.cameras['Camera'].clip_end = 100",
+            &["cameras/Camera: clip_end 100 -> 500"],
+        ),
+        (
+            "D.cameras['Camera'].dof.use_dof = True",
+            "D.cameras['Camera'].dof.use_dof = False",
+            &["cameras/Camera: dof > use_dof false -> true"],
+        ),
+    ]);
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_reports_world_and_scene_settings() {
+    DiffScene::start("diff_scene").cases(&[
+        (
+            "D.worlds['World'].node_tree.nodes['Background'].inputs['Strength'].default_value = 2",
+            "D.worlds['World'].node_tree.nodes['Background'].inputs['Strength'].default_value = 1",
+            &["worlds/World: Background > Strength 1 -> 2"],
+        ),
+        (
+            "C.scene.camera = D.objects['Spare']",
+            "C.scene.camera = D.objects['Camera']",
+            &["scene/: camera Camera -> Spare"],
+        ),
+        (
+            "C.scene.render.engine = 'CYCLES'",
+            "C.scene.render.engine = 'BLENDER_EEVEE'",
+            &["scene/: render > engine BLENDER_EEVEE -> CYCLES"],
+        ),
+        (
+            "C.scene.render.resolution_x = 1280",
+            "C.scene.render.resolution_x = 1920",
+            &["scene/: render > resolution_x 1920 -> 1280"],
+        ),
+        (
+            "C.scene.eevee.taa_render_samples = 16",
+            "C.scene.eevee.taa_render_samples = 64",
+            &["scene/: eevee > taa_render_samples 64 -> 16"],
+        ),
+        (
+            "C.scene.cycles.samples = 32",
+            "C.scene.cycles.samples = 4096",
+            &["scene/: cycles > samples 4096 -> 32"],
+        ),
+        (
+            "C.scene.view_settings.view_transform = 'Standard'",
+            "C.scene.view_settings.view_transform = 'AgX'",
+            &["scene/: color_management > view_transform AgX -> Standard"],
+        ),
+        (
+            "C.scene.view_settings.exposure = 1.5",
+            "C.scene.view_settings.exposure = 0",
+            &["scene/: color_management > exposure 0 -> 1.5"],
+        ),
+        (
+            "C.scene.view_settings.gamma = 1.2",
+            "C.scene.view_settings.gamma = 1",
+            &["scene/: color_management > gamma 1 -> 1.2"],
+        ),
+        (
+            "C.scene.view_settings.look = 'AgX - Punchy'",
+            "C.scene.view_settings.look = 'None'",
+            &["scene/: color_management > look None -> AgX - Punchy"],
+        ),
+        (
+            "C.scene.frame_end = 48",
+            "C.scene.frame_end = 250",
+            &["scene/: frames > frame_end 250 -> 48"],
+        ),
+        (
+            "D.node_groups['Comp'].nodes['Blur'].mute = True",
+            "D.node_groups['Comp'].nodes['Blur'].mute = False",
+            &["node_groups/Comp: Blur > mute false -> true"],
+        ),
+    ]);
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_reports_modifier_settings() {
+    let set = |v: &str| {
+        // Blender 5.2 moved the inputs from custom properties to RNA.
+        format!(
+            "m = D.objects['Cube'].modifiers['GN']\n\
+             k = next(i.identifier for i in m.node_group.interface.items_tree if i.name == 'Density')\n\
+             if hasattr(m, 'properties'): getattr(m.properties.inputs, k).value = {v}\n\
+             else: m[k] = {v}"
+        )
+    };
+    let (on, off) = (set("2.5"), set("0.0"));
+    DiffScene::start("diff_modifier").cases(&[
+        (
+            "D.objects['Cube'].modifiers['Bevel'].width = 0.3",
+            "D.objects['Cube'].modifiers['Bevel'].width = 0.1",
+            &["modified/Cube: modifier settings: Bevel > width 0.1 -> 0.3"],
+        ),
+        (
+            &on,
+            &off,
+            &["modified/Cube: modifier settings: GN > Density 0 -> 2.5"],
+        ),
+    ]);
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_reports_mesh_layers() {
+    DiffScene::start("diff_mesh").cases(&[
+        (
+            "D.meshes['Cube'].polygons[0].material_index = 1",
+            "D.meshes['Cube'].polygons[0].material_index = 0",
+            &["modified/Cube: face materials: faces per slot changed (slot 0: 6 faces -> slot 0: 5 faces, slot 1: 1 faces)"],
+        ),
+        (
+            "D.meshes['Cube'].uv_layers[0].uv[0].vector.x += 0.25",
+            "D.meshes['Cube'].uv_layers[0].uv[0].vector.x -= 0.25",
+            &["modified/Cube: uvs: UVMap changed (FLOAT2 per CORNER)"],
+        ),
+        (
+            "D.objects['Cube'].vertex_groups['Arm'].add([3], 0.9, 'REPLACE')",
+            "D.objects['Cube'].vertex_groups['Arm'].add([3], 0.5, 'REPLACE')",
+            &["modified/Cube: vertex groups: Arm changed (8 vertices)"],
+        ),
+        (
+            "D.meshes['Cube'].shape_keys.key_blocks['Smile'].value = 0.5",
+            "D.meshes['Cube'].shape_keys.key_blocks['Smile'].value = 0",
+            &["modified/Cube: shape keys: Smile > value 0 -> 0.5"],
+        ),
+        (
+            "D.meshes['Cube'].shape_keys.key_blocks['Smile'].data[0].co.z += 0.5",
+            "D.meshes['Cube'].shape_keys.key_blocks['Smile'].data[0].co.z -= 0.5",
+            &["modified/Cube: shape keys: Smile > shape changed (8 points)"],
+        ),
+        (
+            "k = D.objects['Cube'].shape_key_add(name='Frown', from_mix=False)",
+            "o = D.objects['Cube']; o.shape_key_remove(o.data.shape_keys.key_blocks['Frown'])",
+            &[
+                "modified/Cube: shape keys: Frown added",
+            ],
+        ),
+        (
+            "D.meshes['Cube'].color_attributes['Paint'].data[0].color = (1, 0, 0, 1)",
+            "D.meshes['Cube'].color_attributes['Paint'].data[0].color = (0, 0, 0, 1)",
+            &["modified/Cube: color attributes: Paint changed (FLOAT_COLOR per POINT)"],
+        ),
+        (
+            "D.meshes['Cube'].polygons[2].use_smooth = True",
+            "D.meshes['Cube'].polygons[2].use_smooth = False",
+            &["modified/Cube: shading: smooth faces changed (0 of 6 faces smooth -> 1 of 6 faces smooth)"],
+        ),
+    ]);
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_reports_rig_animation_and_object_settings() {
+    DiffScene::start("diff_other").cases(&[
+        (
+            "D.objects['Copy1'].constraints[0].influence = 1",
+            "D.objects['Copy1'].constraints[0].influence = 0.5",
+            &["modified/Copy1: constraints: Copy Location > influence 0.5 -> 1"],
+        ),
+        (
+            "D.objects['Cube']['size'] = 2.5",
+            "D.objects['Cube']['size'] = 1.5",
+            &["modified/Cube: custom properties: size 1.5 -> 2.5"],
+        ),
+        (
+            "D.objects['Rig'].pose.bones['Bone'].location.x = 1",
+            "D.objects['Rig'].pose.bones['Bone'].location.x = 0",
+            &["modified/Rig: pose: Bone > location (0, 0, 0) -> (1, 0, 0)"],
+        ),
+        (
+            "D.armatures['Rig'].bones['Bone'].use_deform = False",
+            "D.armatures['Rig'].bones['Bone'].use_deform = True",
+            &["armatures/Rig: bones > Bone > use_deform true -> false"],
+        ),
+        (
+            "a = D.objects['Copy2'].animation_data.action\nc = a.layers[0].strips[0].channelbags[0].fcurves.find('location', index=2)\nc.keyframe_points[1].co.y = 7",
+            "a = D.objects['Copy2'].animation_data.action\nc = a.layers[0].strips[0].channelbags[0].fcurves.find('location', index=2)\nc.keyframe_points[1].co.y = 5",
+            &["actions/Copy2Action: curves > location[2] > keys changed (2 keys)"],
+        ),
+        (
+            "D.objects['Copy2'].rotation_euler.x = 1",
+            "D.objects['Copy2'].rotation_euler.x = 0",
+            &["modified/Copy2: transform: rotation_euler (0, 0, 0) -> (1, 0, 0)"],
+        ),
+        (
+            // A key on red leaves green the user's.
+            "D.materials['Other'].node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value[1] = 0.25",
+            "D.materials['Other'].node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value[1] = 0.5",
+            &["materials/Other: Principled BSDF > Base Color (animated, 0.5, 0.8, 1) -> (animated, 0.25, 0.8, 1)"],
+        ),
+        (
+            "D.objects['Cube'].visible_shadow = False",
+            "D.objects['Cube'].visible_shadow = True",
+            &["modified/Cube: settings: visible_shadow true -> false"],
+        ),
+        (
+            "D.objects['Copy1'].field.strength = 9",
+            "D.objects['Copy1'].field.strength = 1",
+            &["modified/Copy1: physics: field > strength 1 -> 9"],
+        ),
+        (
+            "D.particles[0].count = 77",
+            "D.particles[0].count = 1000",
+            &["other_data/ParticleSettings: count 1000 -> 77"],
+        ),
+        (
+            "D.curves['Words'].size = 3",
+            "D.curves['Words'].size = 1",
+            &["other_data/Words: size 1 -> 3"],
+        ),
+        (
+            "D.lattices['Cage'].points[0].co_deform.x -= 0.25",
+            "D.lattices['Cage'].points[0].co_deform.x += 0.25",
+            &["modified/Cage: geometry changed"],
+        ),
+        (
+            "C.view_layer.layer_collection.children['Collection'].holdout = True",
+            "C.view_layer.layer_collection.children['Collection'].holdout = False",
+            &["scene/: view_layers > ViewLayer > collections > Collection flag added: holdout"],
+        ),
+    ]);
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_reports_a_shared_material_once_with_its_objects() {
+    let mut s = DiffScene::start("diff_shared");
+    s.run("D.materials['Shared'].node_tree.nodes['Principled'].inputs['Roughness'].default_value = 0.125");
+    let d = s.diff();
+    assert_eq!(d.data["modified"], json!([]), "{}", d.text);
+    let list = d.data["materials"].as_array().expect("a materials list");
+    assert_eq!(list.len(), 1, "{}", d.text);
+    assert_eq!(list[0]["name"], "Shared");
+    assert_eq!(list[0]["objects"], json!(["Copy1", "Copy2", "Cube"]));
+    let change = &list[0]["changes"][0];
+    assert_eq!(change["path"], json!(["Principled", "Roughness"]));
+    assert_eq!(
+        (&change["old"], &change["new"]),
+        (&json!(0.5), &json!(0.125))
+    );
+    assert_eq!(d.text.matches("material Shared:").count(), 1, "{}", d.text);
+    assert!(
+        d.text.contains("[used by Copy1, Copy2, Cube]"),
+        "{}",
+        d.text
+    );
+    let first = d.text.lines().next().unwrap();
+    assert!(
+        first.contains("Also changed: 1 shared datablock(s)"),
+        "{first}"
+    );
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_reports_a_change_inside_a_nested_node_group() {
+    let mut s = DiffScene::start("diff_nested");
+    s.run("D.node_groups['Inner'].nodes['Amount'].outputs[0].default_value = 0.75");
+    let (got, d) = s.report();
+    assert_eq!(got, ["node_groups/Inner: Amount > Value 0.25 -> 0.75"]);
+    let group = &d.data["node_groups"][0];
+    assert_eq!(group["objects"], json!(["Copy1", "Copy2", "Cube"]));
+    assert_eq!(group["used_by"], json!(["node group Outer"]));
+}
+
+/// Saved, reopened, looked at on another frame: none of it is an edit.
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_finds_nothing_in_an_untouched_scene() {
+    let mut s = DiffScene::start("diff_clean");
+    let nothing = |s: &mut DiffScene, when: &str| {
+        let (got, d) = s.report();
+        assert_eq!(got, Vec::<String>::new(), "{when}: {}", d.text);
+        assert_eq!(d.data["identical"], true, "{when}");
+        assert!(d.text.contains("No object differs"), "{when}: {}", d.text);
+        assert!(d.text.contains("Not compared: image pixels"), "{}", d.text);
+    };
+    nothing(&mut s, "right after the checkpoint");
+    // Another folder, so that relative paths are rewritten.
+    let moved = s.tmp.0.join("elsewhere");
+    std::fs::create_dir_all(&moved).unwrap();
+    let saved = moved.join("scene.blend");
+    s.mcp
+        .ok("file", json!({"action": "save_as", "path": saved}));
+    s.mcp.ok("file", json!({"action": "open", "path": saved}));
+    nothing(&mut s, "saved and reopened");
+    s.run("bpy.ops.file.make_paths_relative()\nC.view_layer.objects.active = D.objects['Cube']\nbpy.ops.object.mode_set(mode='EDIT')\nbpy.ops.object.mode_set(mode='OBJECT')");
+    nothing(&mut s, "through edit mode, paths made relative");
+    // Float noise: one step up in 32 bits.
+    s.run("import struct\nup = lambda v: struct.unpack('f', struct.pack('I', struct.unpack('I', struct.pack('f', v))[0] + 1))[0]\nc = D.cameras['Camera']; c.lens = up(c.lens)\nl = D.lights['Light']; l.energy = up(l.energy)");
+    nothing(&mut s, "float noise");
+    s.run("C.scene.frame_set(12)");
+    nothing(&mut s, "another frame");
+    assert!(s.diff().text.contains("frame 12"));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_leaves_the_scene_and_undo_history_alone() {
+    // A scene Blender calls saved stays saved.
+    let mut plain = Mcp::start_with(&["--factory-startup"]);
+    plain.ok("session", json!({"action": "launch", "headless": true}));
+    let dir = TestDir::new("diff_saved");
+    let file = dir.0.join("saved.blend");
+    plain.ok("file", json!({"action": "save_as", "path": file}));
+    plain.ok("file", json!({"action": "diff", "path": file}));
+    let saved = json!({"code": "(D.is_dirty, C.window_manager.undo_stack)", "read_only": true});
+    let saved = plain.ok("exec", saved).text;
+    assert!(saved.contains("(False, None)"), "{saved}");
+    drop(plain);
+
+    let mut s = DiffScene::start("diff_readonly");
+    let state = "us = C.window_manager.undo_stack\n\
+        held = lambda x: sorted((x.bl_system_properties_get(do_create=False) or {}).keys())\n\
+        (len(us.steps) if us else 0, D.is_dirty, C.mode, C.view_layer.objects.active.name, C.scene.frame_current,\n\
+         [o.name for o in C.selected_objects], [len(getattr(D, k)) for k in ('objects', 'materials', 'lights', 'scenes', 'images', 'node_groups', 'worlds')],\n\
+         [held(x) for k in ('scenes', 'objects', 'lights', 'worlds', 'materials', 'cameras') for x in getattr(D, k)],\n\
+         [i.has_data for i in D.images])";
+    s.run("D.images['One'].buffers_free(); D.lights['Panel'].energy = 3");
+    let look = json!({"code": state, "read_only": true});
+    let before = s.mcp.ok("exec", look.clone()).text;
+    let revision = s.mcp.ok("file", json!({})).data["revision"].clone();
+    s.diff();
+    s.diff();
+    assert_eq!(s.mcp.ok("exec", look).text, before);
+    assert_eq!(s.mcp.ok("file", json!({})).data["revision"], revision);
+    // The last undo step is still the edit before the diffs.
+    s.mcp.ok("undo", json!({}));
+    let energy = s.mcp.ok(
+        "exec",
+        json!({"code": "D.lights['Panel'].energy", "read_only": true}),
+    );
+    assert!(energy.text.contains("10"), "{}", energy.text);
+}
+
+/// A scene of `setup` on top of DIFF_SCENE, checkpointed.
+fn diff_scene_with(tag: &str, setup: &str) -> DiffScene {
+    let mut s = DiffScene::start_with(tag, &["--factory-startup", "--exec", "full"]);
+    s.run(setup);
+    s.checkpoint();
+    let (got, d) = s.report();
+    assert_eq!(got, Vec::<String>::new(), "untouched: {}", d.text);
+    s
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_compares_datablocks_the_scene_does_not_use() {
+    let mut s = diff_scene_with(
+        "diff_unused",
+        "m = D.materials.new('Spare look'); m.use_fake_user = True\nD.materials.new('Dropped on save')",
+    );
+    s.cases(&[
+        (
+            "D.materials['Spare look'].node_tree.nodes['Principled BSDF'].inputs['Roughness'].default_value = 0.125",
+            "D.materials['Spare look'].node_tree.nodes['Principled BSDF'].inputs['Roughness'].default_value = 0.5",
+            &["materials/Spare look: Principled BSDF > Roughness 0.5 -> 0.125"],
+        ),
+        (
+            "D.worlds.new('Night').use_fake_user = True",
+            "D.worlds.remove(D.worlds['Night'])",
+            &["worlds/Night: added"],
+        ),
+    ]);
+    s.run("D.materials.remove(D.materials['Spare look'])");
+    let (got, d) = s.report();
+    assert_eq!(got, ["materials/Spare look: removed"]);
+    assert!(d.text.contains("[not used in this scene]"), "{}", d.text);
+    assert_eq!(d.data["materials"][0]["unused"], true);
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_compares_a_renamed_or_replaced_datablock_with_the_old_one() {
+    let mut s = diff_scene_with("diff_renamed", "");
+    s.run("m = D.materials['Shared']; m.name = 'Reed'; m.node_tree.nodes['Principled'].inputs['Roughness'].default_value = 0.875");
+    let (got, d) = s.report();
+    let told = "materials/Reed: Principled > Roughness 0.5 -> 0.875".to_string();
+    assert!(got.contains(&told), "{got:#?}");
+    assert_eq!(d.data["materials"][0]["replaces"], "Shared");
+    assert!(
+        d.text.contains("material Reed (in place of Shared):"),
+        "{}",
+        d.text
+    );
+    // The old one stays in use elsewhere; the copy's node group is new too.
+    s.run("m = D.materials['Reed']; m.name = 'Shared'; m.node_tree.nodes['Principled'].inputs['Roughness'].default_value = 0.5\nn = m.copy(); n.name = 'Mine'; D.objects['Copy1'].material_slots[0].material = n\ng = D.node_groups['Outer'].copy(); g.name = 'Outer mine'; n.node_tree.nodes['Nested'].node_tree = g; g.nodes[0].mute = True");
+    let (got, d) = s.report();
+    assert_eq!(d.data["materials"][0]["replaces"], "Shared", "{got:#?}");
+    assert_eq!(d.data["node_groups"][0]["replaces"], "Outer", "{got:#?}");
+    assert!(
+        got.contains(&"node_groups/Outer mine: Group > mute false -> true".to_string()),
+        "{got:#?}"
+    );
+}
+
+/// Blender keeps the names and the order of vertex groups on the mesh, so an
+/// edit through one object is an edit of every object that shares it.
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_reads_vertex_groups_of_every_object_sharing_a_mesh() {
+    let mut s = diff_scene_with(
+        "diff_groups",
+        "C.scene.collection.objects.link(D.objects.new('Twin', D.meshes['Cube']))",
+    );
+    s.cases(&[
+        (
+            "D.objects['Twin'].vertex_groups['Leg'].name = 'Foot'",
+            "D.objects['Twin'].vertex_groups['Foot'].name = 'Leg'",
+            &[
+                "modified/Cube: vertex groups: Leg removed (2 vertices)",
+                "modified/Cube: vertex groups: Foot added (2 vertices)",
+                "modified/Twin: vertex groups: Leg removed (2 vertices)",
+                "modified/Twin: vertex groups: Foot added (2 vertices)",
+            ],
+        ),
+        (
+            "D.objects['Twin'].vertex_groups.new(name='Tail')",
+            "o = D.objects['Twin']; o.vertex_groups.remove(o.vertex_groups['Tail'])",
+            &[
+                "modified/Cube: vertex groups: Tail added (0 vertices)",
+                "modified/Twin: vertex groups: Tail added (0 vertices)",
+            ],
+        ),
+    ]);
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_reports_geometry_nodes_output_names() {
+    let name = |v: &str| {
+        format!(
+            "m = D.objects['Cube'].modifiers['GN']\n\
+             k = next(i.identifier for i in m.node_group.interface.items_tree if i.name == 'Mask')\n\
+             if hasattr(m, 'properties'): getattr(m.properties.outputs, k).attribute_name = '{v}'\n\
+             else: m[k + '_attribute_name'] = '{v}'"
+        )
+    };
+    let mut s = diff_scene_with(
+        "diff_gn_out",
+        "D.node_groups['Scatter'].interface.new_socket('Mask', in_out='OUTPUT', socket_type='NodeSocketFloat')\nC.view_layer.update()",
+    );
+    s.run(&name("old"));
+    s.checkpoint();
+    let (on, off) = (name("wet"), name("old"));
+    s.cases(&[(
+        &on,
+        &off,
+        &["modified/Cube: modifier settings: GN > Mask old -> wet"],
+    )]);
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_reads_long_collections_and_text_attributes() {
+    let mut s = diff_scene_with(
+        "diff_long",
+        "b = D.metaballs.new('Blob'); o = D.objects.new('Blob', b); o.hide_viewport = True; C.scene.collection.objects.link(o)\nfor i in range(2100): b.elements.new().co.x = i * 9\nD.meshes['Cube'].attributes.new('tag', 'STRING', 'POINT').data[0].value = b'ab'\nD.meshes['Cube'].attributes.new('four', 'FLOAT4', 'POINT')",
+    );
+    s.cases(&[
+        (
+            "D.metaballs['Blob'].elements[2050].radius = 3",
+            "D.metaballs['Blob'].elements[2050].radius = 2",
+            &["other_data/Blob: elements changed (2100 items)"],
+        ),
+        (
+            "D.meshes['Cube'].attributes['tag'].data[0].value = b'cd'",
+            "D.meshes['Cube'].attributes['tag'].data[0].value = b'ab'",
+            &["modified/Cube: attributes: tag changed (STRING per POINT)"],
+        ),
+        (
+            "D.meshes['Cube'].attributes['four'].data[0].vector = (1, 0, 0, 0)",
+            "D.meshes['Cube'].attributes['four'].data[0].vector = (0, 0, 0, 0)",
+            &["modified/Cube: attributes: four changed (FLOAT4 per POINT)"],
+        ),
+    ]);
+}
+
+/// An add-on's node and socket: their code must not run, and what they hold
+/// is told as not read instead of passing for equal.
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_is_not_identical_when_something_could_not_be_read() {
+    let mut s = DiffScene::start_with("diff_gaps", &["--factory-startup", "--exec", "full"]);
+    s.run(
+        r#"
+import bpy, os
+def spy(self):
+    open(os.path.join(TMP, 'getter ran'), 'w').close()
+    return 1.0
+class SpySocket(bpy.types.NodeSocket):
+    bl_idname = 'SpySocket'; bl_label = 'Spy'
+    default_value: bpy.props.FloatProperty(get=spy)
+    def draw(self, context, layout, node, text): pass
+    def draw_color(self, context, node): return (1, 1, 1, 1)
+class SpyNode(bpy.types.Node):
+    bl_idname = 'SpyNode'; bl_label = 'Spy'
+    def init(self, context): self.inputs.new('SpySocket', 'A')
+class SpyGroup(bpy.types.PropertyGroup):
+    value: bpy.props.FloatProperty(get=spy)
+for c in (SpySocket, SpyNode, SpyGroup): bpy.utils.register_class(c)
+bpy.types.Light.cycles_spy = bpy.props.PointerProperty(type=SpyGroup)
+D.lights['Panel'].cycles_spy.name = 'set'
+D.materials['Shared'].node_tree.nodes.new('SpyNode').name = 'Mine'
+"#,
+    );
+    s.checkpoint();
+    let (got, d) = s.report();
+    assert_eq!(got, Vec::<String>::new());
+    assert!(!s.tmp.0.join("getter ran").exists(), "add-on code ran");
+    assert_eq!(d.data["identical"], false, "{}", d.text);
+    let gaps = d.data["incomplete"].as_array().unwrap();
+    let gap = |place: &str, path: &str| {
+        gaps.iter()
+            .find(|g| g["where"] == place && g["path"].as_str().unwrap().contains(path))
+            .unwrap_or_else(|| panic!("{place} {path}: {gaps:#?}"))
+    };
+    assert_eq!(gap("material Shared", "Mine")["side"], "both");
+    assert_eq!(gap("light Panel", "cycles_spy")["side"], "scene");
+    assert_eq!(d.data["incomplete_count"], json!(gaps.len()));
+    assert!(!d.text.contains("No object differs"), "{}", d.text);
+    assert!(d.text.contains("Incomplete: "), "{}", d.text);
+
+    // Edits still open in Edit Mode are not in the data that is read.
+    s.run("D.materials['Shared'].node_tree.nodes.remove(D.materials['Shared'].node_tree.nodes['Mine'])\ndel bpy.types.Light.cycles_spy\nC.view_layer.objects.active = D.objects['Copy2']\nbpy.ops.object.mode_set(mode='EDIT')");
+    s.checkpoint();
+    let d = s.diff();
+    assert_eq!(d.data["identical"], false, "{}", d.text);
+    assert_eq!(
+        d.data["incomplete"][0]["where"], "object Copy2",
+        "{}",
+        d.text
+    );
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_reports_texture_space_shown_key_and_child_seed() {
+    let mut s = diff_scene_with(
+        "diff_look",
+        "m = D.meshes['Cube']; m.use_auto_texspace = False; m.texspace_size = (1, 1, 1)\no = D.objects['Cube']; o.show_only_shape_key = True; o.active_shape_key_index = 0",
+    );
+    s.cases(&[
+        (
+            "D.meshes['Cube'].texspace_size = (2, 1, 1)",
+            "D.meshes['Cube'].texspace_size = (1, 1, 1)",
+            &["modified/Cube: mesh settings: texspace_size (1, 1, 1) -> (2, 1, 1)"],
+        ),
+        (
+            "D.objects['Cube'].active_shape_key_index = 1",
+            "D.objects['Cube'].active_shape_key_index = 0",
+            &["modified/Cube: settings: active_shape_key Basis -> Smile"],
+        ),
+        (
+            "D.objects['Copy1'].particle_systems[0].child_seed = 5",
+            "D.objects['Copy1'].particle_systems[0].child_seed = 0",
+            &["modified/Copy1: particles: Hair > child_seed 0 -> 5"],
+        ),
+    ]);
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_reports_key_settings_samples_and_strip_curves() {
+    let curve = "c = D.objects['Copy2'].animation_data.action.layers[0].strips[0].channelbags[0].fcurves.find('location', index=2)\nk = c.keyframe_points[0]\n";
+    let on = |code: &str| format!("{curve}{code}");
+    let keys = "actions/Copy2Action: curves > location[2] > keys changed (2 keys)";
+    let mut s = diff_scene_with(
+        "diff_keys",
+        "k = D.objects['Copy2'].animation_data.action.layers[0].strips[0].channelbags[0].fcurves.find('location', index=2).keyframe_points[0]\nk.handle_left_type = k.handle_right_type = 'FREE'; k.amplitude = k.period = 0; k.back = 1\no = D.objects.new('Strip', None); C.scene.collection.objects.link(o)\no.keyframe_insert('location', frame=1); o.location.x = 2; o.keyframe_insert('location', frame=9)\na = o.animation_data; t = a.nla_tracks.new(); t.name = 'T'\nst = t.strips.new('S', 1, a.action); st.action_slot = a.action.slots[0]; a.action = None\nst.use_animated_influence = True\nst.fcurves[0].keyframe_points[0].co.y = 1\nb = D.actions.new('Baked'); b.use_fake_user = True\ne = D.objects.new('Bake', None); C.scene.collection.objects.link(e); e.animation_data_create().action = b\ne.keyframe_insert('location', index=0, frame=1); e.location.x = 3; e.keyframe_insert('location', index=0, frame=9)\ne.animation_data.action.layers[0].strips[0].channelbags[0].fcurves[0].convert_to_samples(1, 9)",
+    );
+    let owned: Vec<(String, String, Vec<&str>)> = vec![
+        (on("k.amplitude = 2"), on("k.amplitude = 0"), vec![keys]),
+        (on("k.period = 3"), on("k.period = 0"), vec![keys]),
+        (on("k.back = 4"), on("k.back = 1"), vec![keys]),
+        (
+            on("k.handle_right_type = 'ALIGNED'"),
+            on("k.handle_right_type = 'FREE'"),
+            vec![keys],
+        ),
+        (
+            "D.actions['Baked'].layers[0].strips[0].channelbags[0].fcurves[0].sampled_points[3].co.y += 1".into(),
+            "D.actions['Baked'].layers[0].strips[0].channelbags[0].fcurves[0].sampled_points[3].co.y -= 1".into(),
+            vec!["actions/Baked: curves > location[0] > keys changed (8 samples)"],
+        ),
+        (
+            "D.objects['Strip'].animation_data.nla_tracks[0].strips[0].fcurves[0].keyframe_points[0].co.y = 0.5".into(),
+            "D.objects['Strip'].animation_data.nla_tracks[0].strips[0].fcurves[0].keyframe_points[0].co.y = 1".into(),
+            vec!["modified/Strip: animation: nla > T > strips > S > fcurves > [0] > keys changed (1 keys)"],
+        ),
+    ];
+    let cases: Vec<(&str, &str, &[&str])> = owned
+        .iter()
+        .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_slice()))
+        .collect();
+    s.cases(&cases);
+}
+
+/// Animation that is switched off does not set the value: the user does.
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_compares_values_that_disabled_animation_leaves_alone() {
+    let mut s = diff_scene_with(
+        "diff_muted",
+        r#"
+def keyed(name):
+    o = D.objects.new(name, None); C.scene.collection.objects.link(o)
+    o.location = (4, 4, 4); o.keyframe_insert('location', frame=1)
+    return o, o.animation_data
+def strip(a):
+    t = a.nla_tracks.new(); st = t.strips.new('S', 1, a.action); st.action_slot = a.action.slots[0]
+    a.action = None
+    return t, st
+o, a = keyed('Curve'); a.action.layers[0].strips[0].channelbags[0].fcurves[0].mute = True
+o, a = keyed('Track'); strip(a)[0].mute = True
+o, a = keyed('Off'); strip(a); a.use_nla = False
+o, a = keyed('Solo'); strip(a); a.nla_tracks.new().is_solo = True
+o, a = keyed('Muted strip'); strip(a)[1].mute = True
+o = D.objects.new('Driver', None); C.scene.collection.objects.link(o)
+c = o.driver_add('location', 0); c.driver.expression = '3'; c.mute = True
+"#,
+    );
+    let owned: Vec<(String, String, Vec<String>)> = ["Curve", "Track", "Off", "Solo", "Driver"]
+        .iter()
+        .map(|n| {
+            let x = if *n == "Driver" { 0 } else { 4 };
+            let set = |v: i32| format!("D.objects['{n}'].location.x = {v}");
+            let told = if *n == "Curve" {
+                "modified/Curve: transform: location (4, animated, animated) -> (9, animated, animated)".into()
+            } else {
+                format!("modified/{n}: transform moved by ({}, 0, 0)", 9 - x)
+            };
+            (set(9), set(x), vec![told])
+        })
+        .collect();
+    let expected: Vec<Vec<&str>> = owned
+        .iter()
+        .map(|c| c.2.iter().map(String::as_str).collect())
+        .collect();
+    let cases: Vec<(&str, &str, &[&str])> = owned
+        .iter()
+        .zip(&expected)
+        .map(|((a, b, _), c)| (a.as_str(), b.as_str(), c.as_slice()))
+        .collect();
+    s.cases(&cases);
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_keeps_data_of_two_types_with_one_name_apart() {
+    let mut s = diff_scene_with(
+        "diff_types",
+        "D.textures.new('Same', 'CLOUDS').use_fake_user = True\nC.scene.collection.objects.link(D.objects.new('Same', D.curves.new('Same', 'CURVE')))\nm = D.objects['Cube'].modifiers.new('Push', 'DISPLACE'); m.texture = D.textures['Same']; m.strength = 0",
+    );
+    s.cases(&[
+        (
+            "D.textures['Same'].noise_scale = 2",
+            "D.textures['Same'].noise_scale = 0.25",
+            &["other_data/Same: noise_scale 0.25 -> 2"],
+        ),
+        (
+            "D.curves['Same'].resolution_u = 3",
+            "D.curves['Same'].resolution_u = 12",
+            &["other_data/Same: resolution_u 12 -> 3"],
+        ),
+    ]);
+    s.run("D.textures['Same'].noise_scale = 2; D.curves['Same'].resolution_u = 3");
+    let d = s.diff();
+    let mut types: Vec<&str> = d.data["other_data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["type"].as_str().unwrap())
+        .collect();
+    types.sort();
+    assert_eq!(types, ["Curve", "Texture"]);
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_reports_reordered_stacks() {
+    let mut s = diff_scene_with(
+        "diff_order",
+        r#"
+o = D.objects.new('Layers', None); C.scene.collection.objects.link(o)
+o.keyframe_insert('location', frame=1); a = o.animation_data
+def track(name):
+    t = a.nla_tracks.new(); t.name = name
+    t.strips.new('S' + name, 1, D.objects['Copy2'].animation_data.action)
+def tracks(names):
+    for t in list(a.nla_tracks): a.nla_tracks.remove(t)
+    for n in names: track(n)
+tracks('AB')
+D.objects['Copy1'].constraints.new('LIMIT_SCALE')
+if hasattr(C.scene, 'compositor_effects'):
+    C.scene.compositor_effects.clear()
+    for n in 'XY': C.scene.compositor_effects.new(n)
+"#,
+    );
+    let rebuild = |names: &str| {
+        format!(
+            "a = D.objects['Layers'].animation_data\nfor t in list(a.nla_tracks): a.nla_tracks.remove(t)\nfor n in '{names}':\n    t = a.nla_tracks.new(); t.name = n; t.strips.new('S' + n, 1, D.objects['Copy2'].animation_data.action)"
+        )
+    };
+    let (ba, ab) = (rebuild("BA"), rebuild("AB"));
+    s.cases(&[
+        (
+            &ba,
+            &ab,
+            &["modified/Layers: animation: nla order (A, B) -> (B, A)"],
+        ),
+        (
+            "e = C.scene.compositor_effects; e.clear(); e.new('Y'); e.new('X')",
+            "e = C.scene.compositor_effects; e.clear(); e.new('X'); e.new('Y')",
+            &["scene/: compositor_effects order (X, Y) -> (Y, X)"],
+        ),
+        (
+            "D.objects['Copy1'].constraints.move(1, 0)",
+            "D.objects['Copy1'].constraints.move(1, 0)",
+            &["modified/Copy1: constraints: order (Copy Location, Limit Scale) -> (Limit Scale, Copy Location)"],
+        ),
+    ]);
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_reports_how_hair_points_are_split_into_curves() {
+    let hair = |sizes: &str| {
+        format!(
+            "o = D.objects['Fur']; h = D.hair_curves.new('Fur next'); h.add_curves({sizes})\nold = o.data; o.data = h; D.hair_curves.remove(old); h.name = 'Fur'"
+        )
+    };
+    let mut s = diff_scene_with(
+        "diff_hair",
+        "h = D.hair_curves.new('Fur'); h.add_curves([4, 6]); C.scene.collection.objects.link(D.objects.new('Fur', h))",
+    );
+    let (split, back) = (hair("[5, 5]"), hair("[4, 6]"));
+    s.cases(&[(&split, &back, &["modified/Fur: geometry changed"])]);
+}
+
+/// Names the user picks that look like the marks between the two halves.
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_reads_names_that_look_like_its_own_marks() {
+    let mut s = diff_scene_with(
+        "diff_marks",
+        r#"
+o = D.objects['Cube']
+for k in ('$unknown', '$default', '$hash', '$animated', 'type', 'color', '~x'): o[k] = 1
+o['deep'] = {'$unknown': 1, 'other': 1}
+n = D.materials['Shared'].node_tree.nodes.new('ShaderNodeValue'); n.name = '$unknown'
+n = D.materials['Shared'].node_tree.nodes.new('ShaderNodeMath'); n.name = 'type'
+D.materials['Shared'].node_tree.nodes['Principled'].name = '$hash'
+D.objects['Cube'].shape_key_add(name='animation').value = 0
+D.node_groups['Scatter'].interface.new_socket('type', in_out='INPUT', socket_type='NodeSocketFloat')
+"#,
+    );
+    let mut owned: Vec<(String, String, String)> = [
+        "$unknown",
+        "$default",
+        "$hash",
+        "$animated",
+        "type",
+        "color",
+        "~x",
+    ]
+    .iter()
+    .map(|k| {
+        (
+            format!("D.objects['Cube']['{k}'] = 2"),
+            format!("D.objects['Cube']['{k}'] = 1"),
+            format!("modified/Cube: custom properties: {k} 1 -> 2"),
+        )
+    })
+    .collect();
+    let node = |code: &str| format!("D.materials['Shared'].node_tree.nodes{code}");
+    owned.extend([
+        (
+            "D.objects['Cube']['deep']['other'] = 2".to_string(),
+            "D.objects['Cube']['deep']['other'] = 1".to_string(),
+            "modified/Cube: custom properties: deep > other 1 -> 2".to_string(),
+        ),
+        (
+            node("['$unknown'].outputs[0].default_value = 3"),
+            node("['$unknown'].outputs[0].default_value = 0"),
+            "materials/Shared: $unknown > Value 0 -> 3".to_string(),
+        ),
+        (
+            node("['type'].operation = 'SINE'"),
+            node("['type'].operation = 'ADD'"),
+            "materials/Shared: type > operation ADD -> SINE".to_string(),
+        ),
+        (
+            node("['$hash'].inputs['Roughness'].default_value = 1"),
+            node("['$hash'].inputs['Roughness'].default_value = 0.5"),
+            "materials/Shared: $hash > Roughness 0.5 -> 1".to_string(),
+        ),
+        (
+            "D.meshes['Cube'].shape_keys.key_blocks['animation'].value = 1".to_string(),
+            "D.meshes['Cube'].shape_keys.key_blocks['animation'].value = 0".to_string(),
+            "modified/Cube: shape keys: animation > value 0 -> 1".to_string(),
+        ),
+    ]);
+    let expected: Vec<[&str; 1]> = owned.iter().map(|c| [c.2.as_str()]).collect();
+    let cases: Vec<(&str, &str, &[&str])> = owned
+        .iter()
+        .zip(&expected)
+        .map(|((a, b, _), c)| (a.as_str(), b.as_str(), c.as_slice()))
+        .collect();
+    s.cases(&cases);
+    // A property is removed while one called "type" changes.
+    s.run("del D.objects['Cube']['~x']; D.objects['Cube']['type'] = 3");
+    assert_eq!(
+        s.report().0,
+        [
+            "modified/Cube: custom properties: type 1 -> 3",
+            "modified/Cube: custom properties: ~x removed (1)",
+        ]
+    );
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_measures_every_transform_with_the_same_tolerance() {
+    let mut s = diff_scene_with(
+        "diff_far",
+        "o = D.objects.new('Far', None); C.scene.collection.objects.link(o); o.location.y = 100000\no.keyframe_insert('location', index=0, frame=1)\nD.cameras['Camera'].clip_end = 100000",
+    );
+    s.cases(&[
+        (
+            "D.objects['Far'].location.y = 100000.5",
+            "D.objects['Far'].location.y = 100000",
+            &["modified/Far: transform: location (animated, 100000, 0) -> (animated, 100000.5, 0)"],
+        ),
+        (
+            "D.cameras['Camera'].clip_end = 100000.5",
+            "D.cameras['Camera'].clip_end = 100000",
+            &["cameras/Camera: clip_end 100000 -> 100000.5"],
+        ),
+        // Objects without animation: the offset is part of their matrix.
+        (
+            "D.objects['Cube'].delta_location.z = 1",
+            "D.objects['Cube'].delta_location.z = 0",
+            &["modified/Cube: transform moved by (0, 0, 1)"],
+        ),
+    ]);
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_says_which_layers_new_topology_hides() {
+    let mut s = diff_scene_with("diff_topology", "");
+    s.run("m = D.meshes['Cube.001']; m.uv_layers[0].uv[0].vector.x += 0.5; m.vertices.add(1)");
+    let d = s.diff();
+    let m = &d.data["modified"][0];
+    assert_eq!(m["changed"], json!(["geometry"]), "{}", d.text);
+    assert_eq!(m["not_compared_separately"], json!(["uvs"]), "{}", d.text);
+    assert!(d.text.contains("not compared separately"), "{}", d.text);
+    let gaps = d.data["incomplete"].as_array().unwrap();
+    assert_eq!(gaps[0]["where"], "object Copy1", "{gaps:#?}");
+}
+
+/// Everything here follows the frame; nobody edited it.
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_does_not_take_another_frame_for_an_edit() {
+    let mut s = diff_scene_with(
+        "diff_frames",
+        r#"
+from mathutils import Vector
+def key(owner, path, a, b, setter):
+    setter(a); owner.keyframe_insert(path, frame=1)
+    setter(b); owner.keyframe_insert(path, frame=20)
+rig = D.objects['Rig']; pb = rig.pose.bones['Bone']; bone = D.armatures['Rig'].bones['Bone']; me = D.meshes['Copy' if 'Copy' in D.meshes else 'Cube.001']
+pb['p"q'] = 0.0; bone['b'] = 0.0; me['m'] = 0.0
+key(rig, 'pose.bones["Bone"]["p\\"q"]', 0.0, 9.0, lambda v: pb.__setitem__('p"q', v))
+key(D.armatures['Rig'], 'bones["Bone"]["b"]', 0.0, 9.0, lambda v: bone.__setitem__('b', v))
+key(me, '["m"]', 0.0, 9.0, lambda v: me.__setitem__('m', v))
+cu = D.curves['Words']
+key(cu, 'bevel_depth', 0.0, 0.5, lambda v: setattr(cu, 'bevel_depth', v))
+o = D.objects['Panel']
+key(o, 'hide_render', False, True, lambda v: setattr(o, 'hide_render', v))
+key(o, 'hide_viewport', False, True, lambda v: setattr(o, 'hide_viewport', v))
+c = D.objects['Cube']; b = c.modifiers['Bevel']
+key(c, 'modifiers["Bevel"].show_viewport', True, False, lambda v: setattr(b, 'show_viewport', v))
+key(c, 'modifiers["Bevel"].show_render', True, False, lambda v: setattr(b, 'show_render', v))
+C.scene.frame_set(1)
+"#,
+    );
+    s.run("C.scene.frame_set(20)");
+    let (got, d) = s.report();
+    assert_eq!(got, Vec::<String>::new());
+    assert_eq!(d.data["identical"], true, "{}", d.text);
+    s.run("D.curves['Words'].extrude = 0.25; D.objects['Rig'].pose.bones['Bone']['new'] = 1");
+    assert_eq!(
+        s.report().0,
+        [
+            "modified/Rig: pose: Bone > custom_properties > new added (1)",
+            "modified/Words: geometry changed",
+        ]
+    );
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_reads_a_scene_with_not_a_number_in_it() {
+    let mut s = diff_scene_with(
+        "diff_nan",
+        "D.objects['Copy1'].location.x = float('nan'); D.objects['Copy2'].scale.x = float('inf')\nD.objects['Cube']['odd'] = float('nan')\nD.armatures['Rig'].bones['Bone']['odd'] = float('-inf')",
+    );
+    s.run("D.objects['Copy1'].location.y = 3");
+    assert_eq!(s.report().0, ["modified/Copy1: transform changed"]);
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_credits_every_object_sharing_a_mesh() {
+    let mut s = diff_scene_with(
+        "diff_credit",
+        "C.scene.collection.objects.link(D.objects.new('Twin', D.meshes['Cube']))\nk = D.meshes['Cube'].shape_keys; k.key_blocks['Smile'].keyframe_insert('value', frame=1); k.animation_data.action.name = 'Grin'",
+    );
+    s.run("D.actions['Grin'].layers[0].strips[0].channelbags[0].fcurves[0].keyframe_points[0].co.y = 0.5");
+    let d = s.diff();
+    assert_eq!(
+        d.data["actions"][0]["objects"],
+        json!(["Cube", "Twin"]),
+        "{}",
+        d.text
+    );
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_counts_what_its_lists_leave_out() {
+    let mut s = diff_scene_with(
+        "diff_counts",
+        "for i in range(130):\n    D.objects['Cube'][f'p{i:03}'] = 0; C.scene[f'p{i:03}'] = 0",
+    );
+    s.run("for i in range(130):\n    D.objects['Cube'][f'p{i:03}'] = 1; C.scene[f'p{i:03}'] = 1\nfor i in range(120): C.scene.collection.objects.link(D.objects.new(f'N{i:03}', None))");
+    let d = s.diff();
+    let m = &d.data["modified"][0];
+    assert_eq!(m["change_count"], 130, "{}", d.text);
+    assert_eq!(m["changes"].as_array().unwrap().len(), 100);
+    assert_eq!(d.data["scene_settings"]["change_count"], 130);
+    assert!(d.text.contains("and 20 more"), "{}", d.text);
+}
+
+/// The scene is read while the other Blender runs: that read must not hold up
+/// a cancel, nor leave the other Blender behind when it fails.
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_stops_with_its_read_of_the_scene() {
+    let mut s = DiffScene::start_with("diff_stop", &["--factory-startup", "--exec", "full"]);
+    // A checkpoint that takes the other Blender several seconds.
+    s.run("bpy.ops.mesh.primitive_grid_add(x_subdivisions=1000, y_subdivisions=1000)\no = C.object\nfor i in range(3): o.vertex_groups.new(name=str(i)).add(range(len(o.data.vertices)), 0.5, 'REPLACE')");
+    s.checkpoint();
+    s.run("D.objects.remove(D.objects['Grid'])\nfor i in range(400): D.meshes['Cube'].materials.append(D.materials.new(f'm{i}'))");
+    let held = s.tmp.0.join("held");
+    s.run("import hashlib, time, os\nreal = hashlib.real = hashlib.sha1\ndef slow(*a):\n    open(os.path.join(TMP, 'held'), 'w').close(); time.sleep(0.1)\n    return real(*a)\nhashlib.sha1 = slow");
+    // Every material's name goes through the digest by way of a long text.
+    s.run("for m in D.materials: m['long'] = m.name * 200");
+    let id = s.mcp.next;
+    s.mcp.next += 1;
+    s.mcp.send(&json!({
+        "jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": {"name": "file", "arguments": {"action": "diff", "path": s.checkpoint}}
+    }));
+    let sent = Instant::now();
+    while !held.exists() {
+        assert!(sent.elapsed() < Duration::from_secs(60), "never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    s.mcp.send(&json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}
+    }));
+    let cancelled = Instant::now();
+    s.run("import hashlib; hashlib.sha1 = hashlib.real");
+    let took = cancelled.elapsed();
+    assert!(took < Duration::from_secs(5), "cancel took {took:?}");
+
+    s.run("import hashlib\ndef broken(*a): raise RuntimeError('no digest')\nhashlib.sha1 = broken");
+    let started = Instant::now();
+    let failed = s
+        .mcp
+        .call("file", json!({"action": "diff", "path": s.checkpoint}));
+    let took = started.elapsed();
+    s.run("import hashlib; hashlib.sha1 = hashlib.real");
+    assert!(
+        failed.error && failed.text.contains("no digest"),
+        "{}",
+        failed.text
+    );
+    assert!(took < Duration::from_secs(2), "failing took {took:?}");
+    let left = if cfg!(windows) {
+        std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Get-CimInstance Win32_Process -Filter \"name='blender.exe'\" | ForEach-Object CommandLine"])
+            .output()
+    } else {
+        std::process::Command::new("ps")
+            .args(["-axww", "-o", "args"])
+            .output()
+    };
+    let left = String::from_utf8_lossy(&left.unwrap().stdout).into_owned();
+    let folder = s.tmp.0.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(!left.contains(&folder), "left behind: {left}");
+}
+
+/// Data no object of the scene uses is read as closely as data in use.
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_reads_the_geometry_of_unused_data() {
+    let mut s = diff_scene_with(
+        "diff_spare",
+        r#"
+t = D.curves.new('Sign', 'FONT'); t.body = 'inn'
+me = D.meshes['Cube.001'].copy(); me.name = 'Spare mesh'
+o = D.objects.new('tmp', me); o.shape_key_add(name='Basis'); o.shape_key_add(name='Up').value = 0
+o.vertex_groups.new(name='G').add([0, 1], 0.5, 'REPLACE')
+D.objects.remove(o)
+lat = D.lattices.new('Spare cage')
+hair = D.hair_curves.new('Spare fur'); hair.add_curves([4, 6])
+bpy.ops.object.pointcloud_random_add(); o = C.object; dots = o.data; dots.name = 'Dots'; D.objects.remove(o)
+gp = D.grease_pencils.new('Ink'); gp.layers.new('L').frames.new(1).drawing.add_strokes([3])
+for x in (t, me, lat, hair, dots, gp): x.use_fake_user = True
+C.view_layer.objects.active = D.objects['Cube']
+"#,
+    );
+    s.cases(&[
+        (
+            "D.curves['Sign'].body = 'mill'",
+            "D.curves['Sign'].body = 'inn'",
+            &["other_data/Sign: geometry changed"],
+        ),
+        (
+            "D.meshes['Spare mesh'].vertices[0].co.z += 1",
+            "D.meshes['Spare mesh'].vertices[0].co.z -= 1",
+            &["meshes/Spare mesh: geometry changed"],
+        ),
+        (
+            "D.meshes['Spare mesh'].uv_layers[0].uv[0].vector.x += 0.25",
+            "D.meshes['Spare mesh'].uv_layers[0].uv[0].vector.x -= 0.25",
+            &["meshes/Spare mesh: uvs > UVMap changed (FLOAT2 per CORNER)"],
+        ),
+        (
+            "D.meshes['Spare mesh'].shape_keys.key_blocks['Up'].value = 1",
+            "D.meshes['Spare mesh'].shape_keys.key_blocks['Up'].value = 0",
+            &["meshes/Spare mesh: shape_keys > Up > value 0 -> 1"],
+        ),
+        (
+            "D.meshes['Spare mesh'].vertices[0].groups[0].weight = 0.75",
+            "D.meshes['Spare mesh'].vertices[0].groups[0].weight = 0.5",
+            &["meshes/Spare mesh: vertex_groups > #0 changed (2 vertices)"],
+        ),
+        (
+            "D.meshes['Spare mesh'].materials[1] = None",
+            "D.meshes['Spare mesh'].materials[1] = D.materials['Other']",
+            &["meshes/Spare mesh: materials (Shared, Other) -> (Shared, none)"],
+        ),
+        (
+            "D.lattices['Spare cage'].points[0].co_deform.x -= 0.25",
+            "D.lattices['Spare cage'].points[0].co_deform.x += 0.25",
+            &["other_data/Spare cage: geometry changed"],
+        ),
+        (
+            "D.hair_curves['Spare fur'].points[0].position.x += 1",
+            "D.hair_curves['Spare fur'].points[0].position.x -= 1",
+            &["other_data/Spare fur: geometry changed"],
+        ),
+        (
+            "v = D.pointclouds['Dots'].points[0]; C.scene.cursor.location = v.co; v.co = (9, 9, 9)",
+            "D.pointclouds['Dots'].points[0].co = C.scene.cursor.location",
+            &["other_data/Dots: geometry changed"],
+        ),
+        (
+            "D.grease_pencils['Ink'].layers[0].frames[0].drawing.strokes[0].points[0].position = (1, 2, 3)",
+            "D.grease_pencils['Ink'].layers[0].frames[0].drawing.strokes[0].points[0].position = (0, 0, 0)",
+            &["other_data/Ink: geometry changed"],
+        ),
+    ]);
+    s.run("D.meshes['Spare mesh'].vertices[0].co.z += 1");
+    let d = s.diff();
+    assert_eq!(d.data["meshes"][0]["unused"], true, "{}", d.text);
+    s.run("D.meshes['Spare mesh'].vertices[0].co.z -= 1");
+    // Put to use, it is neither removed nor changed: the object is new.
+    s.run("C.scene.collection.objects.link(D.objects.new('User', D.meshes['Spare mesh']))");
+    assert_eq!(s.report().0, ["added/User"]);
+    s.checkpoint();
+    // Out of use and edited: both are told.
+    s.run("D.objects.remove(D.objects['User']); D.meshes['Spare mesh'].vertices[0].co.z += 1");
+    assert_eq!(
+        s.report().0,
+        ["removed/User", "meshes/Spare mesh: geometry changed"]
+    );
+}
+
+/// One keyed index must not hide the others of an array too long to list.
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_masks_animated_channels_before_it_hashes() {
+    let mut s = diff_scene_with(
+        "diff_long_keyed",
+        "o = D.objects['Cube']; o['long'] = [0.0] * 65; o.keyframe_insert('[\"long\"]', index=0, frame=1)\no['long'][0] = 8.0; o.keyframe_insert('[\"long\"]', index=0, frame=20); C.scene.frame_set(1)",
+    );
+    s.cases(&[
+        (
+            "D.objects['Cube']['long'][1] = 5.0",
+            "D.objects['Cube']['long'][1] = 0.0",
+            &["modified/Cube: custom properties: long changed (65 values)"],
+        ),
+        (
+            "C.scene.frame_set(20)\nD.objects['Cube']['note'] = 'x'",
+            "C.scene.frame_set(1)\nD.objects['Cube']['note'] = 'mine'",
+            &["modified/Cube: custom properties: note mine -> x"],
+        ),
+    ]);
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn diff_matches_replaced_datablocks_by_their_place() {
+    let mut s = diff_scene_with(
+        "diff_places",
+        r#"
+a = D.materials.new('A'); b = a.copy(); b.name = 'B'
+me = D.meshes.new('Two'); me.materials.append(a); me.materials.append(b)
+C.scene.collection.objects.link(D.objects.new('Two', me))
+"#,
+    );
+    let rough = "node_tree.nodes['Principled BSDF'].inputs['Roughness'].default_value";
+    s.run(&format!(
+        "D.materials['A'].name = 'C'; D.materials['B'].name = 'D'; D.materials['D'].{rough} = 0.875"
+    ));
+    let (got, d) = s.report();
+    let of = |d: &Outcome, name: &str| {
+        d.data["materials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("{name}: {}", d.text))
+    };
+    assert_eq!(of(&d, "C")["replaces"], "A");
+    assert_eq!(of(&d, "D")["replaces"], "B");
+    let edit = "materials/D: Principled BSDF > Roughness 0.5 -> 0.875".to_string();
+    assert!(got.contains(&edit), "{got:#?}");
+    assert_eq!(d.data["incomplete_count"], 0, "{}", d.text);
+
+    // Slots taken away and added again elsewhere: nothing says which is which.
+    s.run("me = D.meshes['Two']; c, x = D.materials['C'], D.materials['D']; me.materials.clear()\nfor m in (None, None, c, x): me.materials.append(m)");
+    let (got, d) = s.report();
+    for name in ["C", "D"] {
+        let m = of(&d, name);
+        assert_eq!(m["replaces"], Value::Null, "{}", d.text);
+        let mut maybe: Vec<&str> = m["may_replace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n.as_str().unwrap())
+            .collect();
+        maybe.sort();
+        assert_eq!(maybe, ["A", "B"]);
+    }
+    assert!(got.contains(&edit), "{got:#?}");
+    assert!(d.text.contains("not certain"), "{}", d.text);
+}

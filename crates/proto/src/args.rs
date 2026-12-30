@@ -948,7 +948,11 @@ pub enum FileAction {
     /// SHA-256; with cold_reopen, also open it in a separate background
     /// Blender and report what it contains. Changes nothing.
     Validate,
-    /// Objects added, removed and modified since a checkpoint .blend (path).
+    /// What differs from a checkpoint .blend (path): objects added, removed and
+    /// modified (also mesh layers, modifier settings, pose), and settings of
+    /// materials, lights, cameras, worlds, node groups, images, actions and the
+    /// scene. identical is true only if nothing differs and nothing it met was
+    /// unreadable (incomplete); not_compared names what it never looks at.
     /// Changes nothing.
     Diff,
     /// Merge identical datablocks, remapping users: meshes identical element

@@ -4614,6 +4614,43 @@ pub(crate) fn cold_run(
     probe: &str,
     marker: &str,
 ) -> Result<Value, String> {
+    cold_run_beside(py, path, probe, marker, |_| Ok(()))
+}
+
+/// The other Blender, which must not outlive the wait for it.
+struct Cold(std::process::Child);
+
+impl Drop for Cold {
+    fn drop(&mut self) {
+        // Neither does anything once it has been waited for.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Why a cold run begun at `started` has to stop now, if it has to.
+pub(crate) fn cold_stop(started: std::time::Instant) -> Option<String> {
+    if crate::runtime::cancelled() {
+        return Some("cancelled".into());
+    }
+    (started.elapsed() > COLD_TIMEOUT).then(|| {
+        format!(
+            "Blender did not finish opening the file within {} s",
+            COLD_TIMEOUT.as_secs()
+        )
+    })
+}
+
+/// cold_run that does `work` here while the other Blender runs. `work` gets
+/// the start time and has to ask cold_stop now and then; when it fails, the
+/// other Blender is stopped at once.
+pub(crate) fn cold_run_beside(
+    py: Python<'_>,
+    path: &str,
+    probe: &str,
+    marker: &str,
+    work: impl FnOnce(std::time::Instant) -> Result<(), String>,
+) -> Result<Value, String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     use std::time::Instant;
@@ -4623,7 +4660,7 @@ pub(crate) fn cold_run(
     if binary.is_empty() {
         return Err("this Blender does not report its binary path".into());
     }
-    let mut child = Command::new(&binary)
+    let child = Command::new(&binary)
         .args(["--background", "--factory-startup", "--disable-autoexec"])
         .arg(path)
         .args(["--python-exit-code", "1", "--python-expr", probe])
@@ -4632,6 +4669,7 @@ pub(crate) fn cold_run(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot start {binary}: {e}"))?;
+    let mut child = Cold(child);
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
             let mut out = String::new();
@@ -4645,40 +4683,35 @@ pub(crate) fn cold_run(
     };
     let stdout = drain(
         child
+            .0
             .stdout
             .take()
             .map(|p| Box::new(p) as Box<dyn Read + Send>),
     );
     let stderr = drain(
         child
+            .0
             .stderr
             .take()
             .map(|p| Box::new(p) as Box<dyn Read + Send>),
     );
     let started = Instant::now();
+    work(started)?;
     let status = py.detach(|| {
         loop {
-            match child.try_wait() {
+            match child.0.try_wait() {
                 Ok(Some(status)) => break Ok(status),
                 Ok(None) => {}
                 Err(e) => break Err(format!("waiting for Blender failed: {e}")),
             }
-            if crate::runtime::cancelled() {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err("cancelled".to_string());
-            }
-            if started.elapsed() > COLD_TIMEOUT {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(format!(
-                    "Blender did not finish opening the file within {} s",
-                    COLD_TIMEOUT.as_secs()
-                ));
+            if let Some(why) = cold_stop(started) {
+                break Err(why);
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
     });
+    // Ends it if it still runs, and with it the two pipes.
+    drop(child);
     let stdout = stdout.join().unwrap_or_default();
     let stderr = stderr.join().unwrap_or_default();
     let status = status?;
@@ -5625,5 +5658,47 @@ mod backup_tests {
         );
         assert!(c.values().any(|t| t == "B1"), "{c:?}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod cold_tests {
+    use super::*;
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_panic_does_not_leave_the_other_program_running() {
+        let (name, args): (_, &[&str]) = if cfg!(windows) {
+            ("ping", &["-n", "60", "127.0.0.1"])
+        } else {
+            ("sleep", &["60"])
+        };
+        let mut child = Command::new(name)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdout.take().unwrap();
+        let started = Instant::now();
+        let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _cold = Cold(child);
+            panic!("while it runs");
+        }));
+        assert!(guarded.is_err());
+        // The pipe ends with the program.
+        pipe.read_to_end(&mut Vec::new()).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn a_cold_run_stops_at_its_time_limit() {
+        assert_eq!(cold_stop(Instant::now()), None);
+        // A machine that has just started has no such instant.
+        if let Some(long_ago) = Instant::now().checked_sub(COLD_TIMEOUT + Duration::from_secs(1)) {
+            assert!(cold_stop(long_ago).unwrap().contains("180 s"));
+        }
     }
 }
