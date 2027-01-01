@@ -345,11 +345,13 @@ pub fn save(py: Python<'_>, a: &FileArgs, mut reply: Reply) -> OpResult {
     let Some(path) = &a.save_as else {
         return Ok(reply);
     };
-    let fail = |e: OpErr| {
-        invalid(format!(
-            "the merge is done (one undo step) but saving it to {path} failed: {}",
-            e.message(py)
-        ))
+    let fail = |what: &str, e: OpErr| {
+        let mut failure = e.into_failure(py);
+        failure.message = format!(
+            "the merge is done (one undo step) but {what}: {}",
+            failure.message
+        );
+        OpErr::Fail(failure)
     };
     let saved = super::io::file(
         py,
@@ -362,7 +364,7 @@ pub fn save(py: Python<'_>, a: &FileArgs, mut reply: Reply) -> OpResult {
             ..Default::default()
         },
     )
-    .map_err(fail)?;
+    .map_err(|e| fail(&format!("saving it to {path} did not finish"), e))?;
     reply.text.push('\n');
     reply.text.push_str(&saved.text);
     let mut data = reply.data.take().unwrap_or_else(|| json!({}));
@@ -377,7 +379,12 @@ pub fn save(py: Python<'_>, a: &FileArgs, mut reply: Reply) -> OpResult {
                 ..Default::default()
             },
         )
-        .map_err(fail)?;
+        .map_err(|e| {
+            fail(
+                &format!("the check of {path}, where it is saved, failed"),
+                e,
+            )
+        })?;
         reply.text.push('\n');
         reply.text.push_str(&checked.text);
         data["validated"] = checked.data.unwrap_or(Value::Null);

@@ -347,7 +347,15 @@ pub fn run_job(py: Python<'_>, shared: &Shared, job: Job) {
         clear_interrupt(py);
         match outcome {
             Ok(Ok(reply)) => Ok(reply),
-            Ok(Err(e)) => Err(e.into_failure(py)),
+            Ok(Err(e)) => {
+                let mut failure = e.into_failure(py);
+                // On the way its exception becomes an ordinary error: in an
+                // operator, or in a text that says what failed. A refusal is none.
+                if cancelled() && failure.kind != FailKind::Denied {
+                    failure.kind = FailKind::Cancelled;
+                }
+                Err(failure)
+            }
             Err(panic) => {
                 let msg = panic
                     .downcast_ref::<String>()

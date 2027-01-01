@@ -245,6 +245,8 @@ pub fn run(py: Python<'_>, a: &LookArgs) -> OpResult {
         wires,
         temps,
     } = scratch;
+    // A cancel from here on must not keep anything from being put back.
+    let _shield = crate::runtime::shield(py);
     // Overrides point at the temporary datablocks: unset them first.
     saved.restore();
     for o in wires {
@@ -1675,6 +1677,8 @@ fn shoot<'py>(
             label_targets = targets;
         }
     }
+    // A sheet that a cancel cut short.
+    super::io::check_cancel(py)?;
     if let (Some(path), Some(under)) = (&a.overlay, overlay_view) {
         let frame = [render.i("resolution_x")?, render.i("resolution_y")?];
         let png = std::path::PathBuf::from(format!("{stem_s}_overlay.png"));

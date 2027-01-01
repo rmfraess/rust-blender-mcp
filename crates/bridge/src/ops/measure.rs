@@ -4,6 +4,7 @@
 use crate::error::{OpErr, OpResult, describe, invalid};
 use crate::lookup;
 use crate::ops::budget::{Budget, REPLY_BYTES, more_line};
+use crate::ops::io::unless_cancelled;
 use crate::ops::look::{Bounds, bounds, pick_targets};
 use crate::ops::util::{matrix, translation, update};
 use crate::px::{Obj, Px, bpy, foreach_get_i32, num};
@@ -138,6 +139,12 @@ pub(crate) fn world_tree<'py>(
     })
 }
 
+/// What was read of an object, or None when it has no surface. A cancel is
+/// not taken for that: it ends the call.
+fn surface<T>(py: Python<'_>, read: Result<T, OpErr>) -> Result<Option<T>, OpErr> {
+    Ok(unless_cancelled(py, read)?.ok())
+}
+
 /// World-space points of an object: its evaluated vertices, or the corners
 /// of its bounds when it has no surface. At most MAX_RAYS of them.
 pub(crate) fn world_points(
@@ -148,7 +155,10 @@ pub(crate) fn world_points(
 ) -> Result<Vec<V3>, OpErr> {
     let flat = match from_tree {
         Some(c) => Some(c.to_vec()),
-        None => with_world_bmesh(py, o, dg, |_, locals| Ok(coords(py, locals)?)).ok(),
+        None => surface(
+            py,
+            with_world_bmesh(py, o, dg, |_, locals| Ok(coords(py, locals)?)),
+        )?,
     };
     let mut pts: Vec<V3> = match flat {
         Some(c) => c.as_chunks::<3>().0.to_vec(),
@@ -203,14 +213,14 @@ impl<'py> Surfaces<'py> {
         let mut top = f64::MIN;
         for o in objs {
             let name = o.string("name")?;
-            match world_tree(py, o, dg) {
-                Ok((t, c)) => {
+            match surface(py, world_tree(py, o, dg))? {
+                Some((t, c)) => {
                     for z in c.iter().skip(2).step_by(3) {
                         top = top.max(*z);
                     }
                     trees.push((name, t));
                 }
-                Err(_) => skipped.push(name),
+                None => skipped.push(name),
             }
         }
         Ok(Self {
@@ -459,7 +469,9 @@ fn distance(py: Python<'_>, a: &MeasureArgs) -> OpResult {
             p3(&gap)
         ),
     ];
-    match (world_tree(py, &objs[0], &dg), world_tree(py, &objs[1], &dg)) {
+    let first = unless_cancelled(py, world_tree(py, &objs[0], &dg))?;
+    let second = unless_cancelled(py, world_tree(py, &objs[1], &dg))?;
+    match (first, second) {
         (Ok((ta, ca)), Ok((tb, cb))) => {
             let touching = ta.call_method1("overlap", (&tb,))?.len()?;
             if touching > 0 {
@@ -835,7 +847,7 @@ fn section(py: Python<'_>, a: &MeasureArgs) -> OpResult {
                 continue;
             }
         }
-        let Ok((co, faces)) = world_mesh(py, o, &dg) else {
+        let Some((co, faces)) = surface(py, world_mesh(py, o, &dg))? else {
             skipped.push(name);
             continue;
         };
@@ -1088,7 +1100,7 @@ fn nearest_points(py: Python<'_>, a: &MeasureArgs) -> OpResult {
     let dg = depsgraph(py)?;
     let mut trees = Vec::new();
     for obj in &objs {
-        if let Ok((tree, _)) = world_tree(py, obj, &dg) {
+        if let Some((tree, _)) = surface(py, world_tree(py, obj, &dg))? {
             trees.push((obj.string("name")?, tree));
         }
     }
@@ -1232,7 +1244,7 @@ fn placement(py: Python<'_>, a: &MeasureArgs) -> OpResult {
                 Ok((
                     o.string("name")?,
                     one_bounds(py, o)?,
-                    world_tree(py, o, &dg).ok().map(|(t, _)| t),
+                    surface(py, world_tree(py, o, &dg))?.map(|(t, _)| t),
                 ))
             })
             .collect::<Result<_, _>>()?
@@ -1247,7 +1259,7 @@ fn placement(py: Python<'_>, a: &MeasureArgs) -> OpResult {
         if ground_names.contains(&name.as_str()) {
             continue;
         }
-        let tree = world_tree(py, o, &dg).ok();
+        let tree = surface(py, world_tree(py, o, &dg))?;
         let pts = world_points(py, o, &dg, tree.as_ref().map(|(_, c)| c.as_slice()))?;
         let mut issues = Vec::new();
         let (gap, missing) = clearance(&ground, &pts)?;
@@ -1401,7 +1413,7 @@ fn overlaps(py: Python<'_>, a: &MeasureArgs) -> OpResult {
             }
             for k in [i, j] {
                 if trees[k].is_none() {
-                    let t = world_tree(py, &objs[k], &dg).ok().map(|(t, _)| t);
+                    let t = surface(py, world_tree(py, &objs[k], &dg))?.map(|(t, _)| t);
                     if t.is_none() && !skipped.contains(&names[k]) {
                         skipped.push(names[k].clone());
                     }

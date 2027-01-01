@@ -6,7 +6,9 @@ use crate::error::{OpErr, OpResult, describe, invalid};
 use crate::lookup::glob;
 use crate::px::{Obj, Px, Saved, bpy, json_to_py};
 use crate::{ctx, kwargs, lookup, snapshot};
-use bmcp_proto::{ExportArgs, ExportPreset, FileAction, FileArgs, ImportArgs, Reply, UndoArgs};
+use bmcp_proto::{
+    ExportArgs, ExportPreset, FailKind, FileAction, FileArgs, ImportArgs, Reply, UndoArgs,
+};
 use pyo3::exceptions::PyKeyboardInterrupt;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -216,7 +218,7 @@ pub(crate) fn call_op<'py>(
 /// other spelling as it is, and orders children by object name. So the file
 /// is read back rather than guessed at from the scene.
 mod lods {
-    use super::{ExportArgs, Px, bpy};
+    use super::{ExportArgs, Px, bpy, check_cancel};
     use pyo3::prelude::*;
     use pyo3::types::PySlice;
     use serde_json::{Map, Value, json};
@@ -1042,7 +1044,7 @@ mod lods {
         preset: &Map<String, Value>,
         text: &mut String,
         data: &mut Value,
-    ) {
+    ) -> PyResult<()> {
         let option = |k: &str| a.options.get(k).or_else(|| preset.get(k));
         let batch = option("batch_mode").and_then(Value::as_str);
         let nodes = if batch.is_some_and(|b| b != "OFF") {
@@ -1059,7 +1061,7 @@ mod lods {
                 text.push_str(&format!("\nLOD groups were not checked: {e}"));
                 data["lod_groups"] = Value::Null;
                 data["lod_groups_unchecked"] = json!(e.to_string());
-                return;
+                return Ok(());
             }
         };
         // Without a name that has LOD in it there is nothing to look up.
@@ -1102,6 +1104,8 @@ mod lods {
             }
             found
         });
+        // What is asked of the scene above ignores every error.
+        check_cancel(py)?;
         groups.sort_by_key(|g| g.issues.is_empty());
         let mut warnings: Vec<String> = groups.iter().filter_map(Group::warning).collect();
         if warnings.len() > WARNED {
@@ -1122,6 +1126,7 @@ mod lods {
         let listed: Vec<Value> = listed.map(|g| g.json(&mut rows)).collect();
         data["lod_groups"] = json!(listed);
         data["lod_groups_total"] = json!(groups.len());
+        Ok(())
     }
 
     #[cfg(test)]
@@ -2085,7 +2090,8 @@ def choice(fmt, kw, targets, asked, visibility, layer_only):
 
 /// Imports the written file into a scratch collection, measures it and
 /// removes everything the import created. Returns the measurement and how
-/// many datablocks could not be removed.
+/// many datablocks could not be removed. A cancel stops the import and the
+/// measurement, never the making and removing of what they use.
 fn reimport<'py>(
     py: Python<'py>,
     helpers: &Bound<'py, PyDict>,
@@ -2102,11 +2108,14 @@ fn reimport<'py>(
             .call1(args)
             .map_err(|e| invalid(format!("verify_reimport failed: {}", describe(py, &e))))
     };
+    let shield = crate::runtime::shield(py);
     let state = call(
         "begin",
         (pyo3::types::PyString::new(py, "_bmcp_verify_reimport").into_any(),),
     )?;
+    drop(shield);
     let measured = (|| {
+        check_cancel(py)?;
         let op = bpy(py)?.g("ops")?.path(op_path)?;
         let mut base = Map::new();
         base.insert("filepath".into(), json!(path));
@@ -2121,7 +2130,10 @@ fn reimport<'py>(
         result?;
         call("measure", (state.clone(),))
     })();
+    let shield = crate::runtime::shield(py);
     let left: usize = call("finish", (state,))?.extract()?;
+    drop(shield);
+    check_cancel(py)?;
     Ok((geometry_json(&measured?)?, left))
 }
 
@@ -2352,13 +2364,13 @@ def check(path, kw, targets):
 
 /// The line about shape keys and bones for the reply of a verified FBX
 /// export, and the findings when there was anything to compare. A check that
-/// fails is "not verified", never a pass.
+/// fails is "not verified", never a pass; a cancel stays an error.
 fn check_rig(
     py: Python<'_>,
     path: &str,
     kw: Map<String, Value>,
     targets: &[Obj<'_>],
-) -> (Option<String>, Option<Value>) {
+) -> Result<(Option<String>, Option<Value>), OpErr> {
     let checked = (|| -> PyResult<(Option<String>, Option<Value>)> {
         let helpers = PyDict::new(py);
         py.run(FBX_CHOICE, Some(&helpers), None)?;
@@ -2371,7 +2383,8 @@ fn check_rig(
         serde_json::from_str(&report)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
     })();
-    checked.unwrap_or_else(|e| {
+    let checked = pass_interrupt(py, checked)?;
+    Ok(checked.unwrap_or_else(|e| {
         let why: String = describe(py, &e).chars().take(500).collect();
         (
             Some(format!(
@@ -2380,7 +2393,7 @@ fn check_rig(
             )),
             Some(json!({"status": "not_verified", "reason": why})),
         )
-    })
+    }))
 }
 
 /// Reads the vertex colors back from a USD file Blender just wrote. pxr is
@@ -2562,14 +2575,15 @@ fn usd_colors_comparable(py: Python<'_>, a: &ExportArgs) -> bool {
 }
 
 /// Adds the vertex colors a USD export wrote to its reply. The file is
-/// already there, so a failure to check it does not fail the export.
+/// already there, so a failure to check it does not fail the export. A cancel
+/// stays an error.
 fn report_usd_colors(
     py: Python<'_>,
     a: &ExportArgs,
     comparable: bool,
     text: &mut String,
     data: &mut Value,
-) {
+) -> PyResult<()> {
     let checked = (|| -> PyResult<(Vec<String>, Vec<String>, Value)> {
         let helpers = PyDict::new(py);
         py.run(USD_COLORS, Some(&helpers), None)?;
@@ -2581,6 +2595,8 @@ fn report_usd_colors(
         serde_json::from_str(&report)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
     })();
+    let checked = pass_interrupt(py, checked)?;
+    check_cancel(py)?;
     match checked {
         Ok((notes, warnings, colors)) => {
             for note in notes {
@@ -2602,9 +2618,26 @@ fn report_usd_colors(
             data["usd_colors"] = json!({"source": "unchecked", "reason": why});
         }
     }
+    Ok(())
 }
 
 pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
+    let mut written = false;
+    export_checked(py, a, &mut written).map_err(|e| {
+        let mut failure = e.into_failure(py);
+        if written && (failure.kind == FailKind::Cancelled || crate::runtime::cancelled()) {
+            failure.message.push_str(&format!(
+                "; the file was written and is kept, but its checks did not finish: {}",
+                a.path
+            ));
+        }
+        OpErr::Fail(failure)
+    })
+}
+
+/// Exports and checks the file. written tells whether there is one already
+/// when it fails.
+fn export_checked(py: Python<'_>, a: &ExportArgs, written: &mut bool) -> OpResult {
     let bpy = bpy(py)?;
     let scene = bpy.path("context.scene")?;
     let unit: f64 = scene.path("unit_settings.scale_length")?.extract()?;
@@ -2783,6 +2816,8 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
     };
     // Asked before the export: a frame handler can unregister itself in it.
     let comparable = usd_colors_comparable(py, a);
+    // One that got lost above must not write the file.
+    check_cancel(py)?;
     let ov = ctx::enter(py)?;
     let result = (|| {
         let kw = op_kwargs(py, &op, &base, &a.options)?;
@@ -2805,6 +2840,7 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
             a.path
         ))
     })?;
+    *written = true;
     let locals = PyDict::new(py);
     locals.set_item("p", &a.path)?;
     let sha: String = py
@@ -2850,7 +2886,7 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
         data["not_counted"] = json!(note);
     }
     if ext.starts_with("usd") {
-        report_usd_colors(py, a, comparable, &mut text, &mut data);
+        report_usd_colors(py, a, comparable, &mut text, &mut data)?;
     }
     if let Some((helpers, mut expected, (lost_line, lost), (instances_line, instances))) = verify {
         // STL and PLY files hold one merged mesh, without materials.
@@ -2864,7 +2900,7 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
             let ov = ctx::enter(py)?;
             let found = check_rig(py, &a.path, given(), &targets);
             ov.exit();
-            found
+            found?
         } else {
             (None, None)
         };
@@ -2931,7 +2967,7 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
         }
     }
     if a.preset == Some(ExportPreset::Unreal) {
-        lods::report(py, a, &base, &mut text, &mut data);
+        lods::report(py, a, &base, &mut text, &mut data)?;
     }
     Ok(Reply {
         text,
@@ -3409,7 +3445,8 @@ fn file_deps(py: Python<'_>) -> OpResult {
             continue;
         }
         let lib = img.g("library").ok();
-        let abs = abspath(py, &raw, lib.as_ref()).unwrap_or_else(|_| raw.clone());
+        let abs =
+            pass_interrupt(py, abspath(py, &raw, lib.as_ref()))?.unwrap_or_else(|_| raw.clone());
         if is_packed {
             packed.push(format!("image {name}: {raw} (packed)"));
         } else {
@@ -3420,10 +3457,12 @@ fn file_deps(py: Python<'_>) -> OpResult {
         let name = lib.string("name")?;
         let raw = lib.string("filepath").unwrap_or_default();
         let parent = lib.g("library").ok();
-        let abs = abspath(py, &raw, parent.as_ref()).unwrap_or_else(|_| raw.clone());
+        let abs =
+            pass_interrupt(py, abspath(py, &raw, parent.as_ref()))?.unwrap_or_else(|_| raw.clone());
         external.push((format!("library {name}"), raw, abs));
     }
     let checked = stat::check(py, external.iter().map(|e| e.2.clone()).collect());
+    check_cancel(py)?;
     for (label, raw, abs) in external {
         if checked.is_file(&abs) {
             ok.push(format!("{label}: {abs}"));
@@ -3480,6 +3519,19 @@ pub(crate) fn check_cancel(py: Python<'_>) -> PyResult<()> {
 pub(crate) fn pass_interrupt<T>(py: Python<'_>, result: PyResult<T>) -> PyResult<PyResult<T>> {
     match result {
         Err(e) if e.is_instance_of::<PyKeyboardInterrupt>(py) => Err(e),
+        result => Ok(result),
+    }
+}
+
+/// Hands on the result of a check, whose failure the reply only mentions, but
+/// an interrupt ends the call, also one that got lost in the check.
+pub(crate) fn unless_cancelled<T>(
+    py: Python<'_>,
+    result: Result<T, OpErr>,
+) -> Result<Result<T, OpErr>, OpErr> {
+    check_cancel(py)?;
+    match result {
+        Err(OpErr::Py(e)) => Ok(pass_interrupt(py, Err(e))?.map_err(OpErr::Py)),
         result => Ok(result),
     }
 }
@@ -3810,14 +3862,15 @@ pub fn file(py: Python<'_>, a: &FileArgs) -> OpResult {
                     crate::runtime::set_dirty(false);
                     inspect_blend(py, path)
                 })()
-                // The files are replaced by now: keep what was said about them.
-                .map_err(|e: OpErr| match &note {
-                    Some(note) => {
-                        let mut failure = e.into_failure(py);
-                        failure.message = format!("{}; {note}", failure.message);
-                        OpErr::Fail(failure)
-                    }
-                    None => e,
+                // The files are replaced by now: say so, and keep what was said
+                // about them. Which file is open is not known here.
+                .map_err(|e: OpErr| {
+                    let mut failure = e.into_failure(py);
+                    let note = note.iter().map(|n| format!("; {n}")).collect::<String>();
+                    failure
+                        .message
+                        .push_str(&format!("; the file was written and is kept: {path}{note}"));
+                    OpErr::Fail(failure)
                 })?;
                 let text = format!(
                     "{} {path} atomically ({}, {} header, sha256 {}){}{}.",
@@ -3968,7 +4021,7 @@ fn atomic_save(
     let result = (|| {
         let kw = kwargs!(py, "filepath" => tmp.as_str(), "copy" => true);
         run_save(py, a, "wm.save_as_mainfile", &kw, &tmp)?;
-        let checked = inspect_blend(py, &tmp).map_err(|e| {
+        let checked = unless_cancelled(py, inspect_blend(py, &tmp))?.map_err(|e| {
             invalid(format!(
                 "the temporary save failed its check: {}",
                 e.message(py)
@@ -4187,7 +4240,7 @@ fn validate(py: Python<'_>, a: &FileArgs, current: &str) -> OpResult {
     }
     let mut data = json!({"path": path, "valid": false});
     let mut lines = Vec::new();
-    let checked = match inspect_blend(py, &path) {
+    let checked = match unless_cancelled(py, inspect_blend(py, &path))? {
         Ok(c) => c,
         Err(e) => {
             let msg = e.message(py);
@@ -4211,7 +4264,9 @@ fn validate(py: Python<'_>, a: &FileArgs, current: &str) -> OpResult {
     ));
     let mut valid = true;
     if a.cold_reopen {
-        match cold_reopen(py, &path) {
+        let reopened = cold_reopen(py, &path);
+        check_cancel(py)?;
+        match reopened {
             Ok(report) => {
                 lines.push(format!(
                     "cold reopen ok in {} s: {} objects ({} in scene \"{}\"), camera {}, engine {}, {} missing image(s), saved by {}",

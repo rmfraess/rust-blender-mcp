@@ -4,6 +4,7 @@
 //! code runs inside the editing Blender (action=run) and in background job
 //! workers (action=start, see `worker`).
 
+use super::io::check_cancel;
 use super::look::eevee_id;
 use super::render_passes::{self as passes, Extras};
 use super::render_pose as pose;
@@ -13,7 +14,7 @@ use crate::transport::Job;
 use crate::{ctx, kwargs, lookup, runtime};
 use bmcp_proto::files::{self, Part};
 use bmcp_proto::render::{self as names, FileFormat, PassSpec};
-use bmcp_proto::{Blob, RenderAction, RenderArgs, Reply};
+use bmcp_proto::{Blob, FailKind, RenderAction, RenderArgs, Reply};
 use pyo3::prelude::*;
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
@@ -142,6 +143,8 @@ fn run_with(py: Python<'_>, a: &RenderArgs, sink: &dyn Sink, caller: pose::Calle
         &mut temp.saved,
         &mut temp.groups,
     );
+    // A cancel from here on must not keep a setting from being put back.
+    let _shield = runtime::shield(py);
     drop(temp);
     if scene.i("frame_current").unwrap_or(frame0) != frame0
         || scene.f("frame_subframe").unwrap_or(subframe0) != subframe0
@@ -948,8 +951,12 @@ fn render<'py>(
             Ok(o) => o,
             Err(e) if multi => {
                 // One failed camera does not stop the others.
-                let message = e.message(py);
+                let failure = e.into_failure(py);
                 files::remove_parts(&cell.output);
+                if failure.kind == FailKind::Cancelled {
+                    return Err(OpErr::Fail(failure));
+                }
+                let message = failure.message;
                 record["state"] = json!("failed");
                 record["error"] = json!(message);
                 record["elapsed_s"] = json!(round2(cell_started.elapsed().as_secs_f64()));
@@ -1015,14 +1022,8 @@ fn render<'py>(
         cell_results.push(record);
     }
 
-    // Cells a cancel kept from starting are reported, not left out.
-    for cell in p.cells.iter().skip(cell_results.len()) {
-        cell_results.push(json!({
-            "camera": cell.name,
-            "viewpoint": cell.viewpoint.as_ref().map(|(n, _)| n),
-            "state": "cancelled",
-        }));
-    }
+    // Whatever was rendered stays, but the call did not do what it was asked.
+    check_cancel(py)?;
     let engine = &p.engine;
     if multi {
         let count = |state: &str| cell_results.iter().filter(|c| c["state"] == state).count();
@@ -1040,10 +1041,6 @@ fn render<'py>(
         let failed = count("failed");
         if failed > 0 {
             text.push_str(&format!(" ({failed} failed)"));
-        }
-        let cancelled = count("cancelled");
-        if cancelled > 0 {
-            text.push_str(&format!(" ({cancelled} cancelled)"));
         }
         let [w, h] = canvas(&render)?;
         data = json!({

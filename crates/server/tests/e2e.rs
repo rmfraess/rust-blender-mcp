@@ -1966,6 +1966,858 @@ bmesh.new = new
     mcp.ok("session", json!({"action": "close"}));
 }
 
+/// Holds a call in Python where a test wants it. act(how) does:
+///   raised     waits there for the cancel, and lets its exception through
+///   lost       waits there, but loses the exception: only the flag is left
+///   until_go   waits until the test, which has cancelled by then, says go
+///   interrupt  raises the same exception without a client cancel
+///   error      fails in an ordinary way
+/// patch() does it in the nth call of a function, watch() when an attribute is
+/// read, watch_set() when it gets a value; off() puts all of them back.
+const HOLD: &str = r#"
+import os, sys, time
+held, go, undo = d + '/held', d + '/go', bpy.app.driver_namespace.setdefault('undo', [])
+def wait():
+    os.mkdir(held)
+    end = time.monotonic() + 60
+    while time.monotonic() < end:
+        time.sleep(0.005)
+        if os.path.exists(go):
+            return
+    raise RuntimeError('no cancel within 60 s')
+def act(how):
+    if how == 'error':
+        raise RuntimeError('no luck')
+    if how == 'interrupt':
+        raise KeyboardInterrupt
+    try:
+        wait()
+    except KeyboardInterrupt:
+        if how != 'lost':
+            raise
+def patch(owner, name, how, at=1):
+    real, calls = getattr(owner, name), []
+    def run(*args, **kw):
+        calls.append(1)
+        if len(calls) == at:
+            act(how)
+        return real(*args, **kw)
+    setattr(owner, name, run)
+    undo.append(lambda: setattr(owner, name, real))
+def watch(cls, attr, how, when):
+    get, left = bpy.types.bpy_struct.__getattribute__, [1]
+    def hook(self, a):
+        if a != attr or not left or not when():
+            return get(self, a)
+        left.clear()
+        act(how)
+        return get(self, a)
+    cls.__getattribute__ = hook
+    undo.append(lambda: delattr(cls, '__getattribute__'))
+def watch_set(cls, attr, value, how):
+    put, left = bpy.types.bpy_struct.__setattr__, [1]
+    def hook(self, a, v):
+        if a == attr and v == value and left:
+            left.clear()
+            act(how)
+        put(self, a, v)
+    cls.__setattr__ = hook
+    undo.append(lambda: delattr(cls, '__setattr__'))
+def inside(name):
+    f = sys._getframe(2)
+    while f:
+        if f.f_code.co_name == name:
+            return True
+        f = f.f_back
+    return False
+def off():
+    while undo:
+        undo.pop()()
+"#;
+
+fn hold_exec(mcp: &mut Mcp, dir: &TestDir, code: &str) -> String {
+    let code = format!("d = {}\n{HOLD}\n{code}", json!(dir.0));
+    mcp.ok("exec", json!({"code": code, "read_only": true}))
+        .text
+}
+
+/// Arms a place with HOLD, calls the tool and cancels the call there.
+/// Returns what the history says of it: the client gets no reply.
+fn cancel_held(mcp: &mut Mcp, dir: &TestDir, arm: &str, tool: &str, args: &Value) -> String {
+    cancel_held_from(mcp, None, dir, arm, tool, args)
+}
+
+/// The same for a call of another client of that Blender.
+fn cancel_held_from(
+    mcp: &mut Mcp,
+    other: Option<&mut Mcp>,
+    dir: &TestDir,
+    arm: &str,
+    tool: &str,
+    args: &Value,
+) -> String {
+    let (held, go) = (dir.0.join("held"), dir.0.join("go"));
+    let _ = std::fs::remove_dir(&held);
+    let _ = std::fs::remove_file(&go);
+    hold_exec(mcp, dir, arm);
+    let caller = match other {
+        Some(other) => other,
+        None => &mut *mcp,
+    };
+    let id = caller.next;
+    caller.next += 1;
+    caller.send(&json!({
+        "jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": {"name": tool, "arguments": args}
+    }));
+    let sent = Instant::now();
+    while !held.exists() {
+        let reply = caller.replies.try_recv();
+        assert!(
+            reply.as_ref().map_or(true, |r| r.get("id").is_none())
+                && sent.elapsed() < Duration::from_secs(60),
+            "{arm}: not reached: {reply:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    caller.send(&json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}
+    }));
+    if arm.contains("until_go") {
+        // Nothing tells that the bridge has the cancel.
+        std::thread::sleep(Duration::from_secs(2));
+        std::fs::write(&go, "").unwrap();
+    }
+    let seen = hold_exec(
+        mcp,
+        dir,
+        "off()\nbridge = next(m for n, m in sys.modules.items() if 'bmcp' in n and hasattr(m, 'clear_history'))\n\
+         print('SEEN', *bridge.history()[0][1:5])",
+    );
+    let line = seen.lines().find_map(|l| l.split_once("SEEN "));
+    line.expect("a history").1.to_string()
+}
+
+/// A cancel during any check of an export ends the call as cancelled, whether
+/// its exception arrives in the check or only its flag is left. What was
+/// written stays, the scratch import does not, and the scene is as before. A
+/// check that fails in an ordinary way still says so in a reply.
+#[test]
+#[ignore = "needs Blender installed"]
+fn a_cancel_stops_the_checks_of_an_export() {
+    let (mut mcp, _) = rig_session("export_cancel");
+    let dir = TestDir::new("export_cancel");
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+a = rig()
+body('Body_LOD0', ('Smile',), a)
+inner = D.collections.new('Kit')
+part = body('Part', ())
+C.scene.collection.objects.unlink(part)
+inner.objects.link(part)
+kit = D.objects.new('KitCopy', None)
+kit.instance_type, kit.instance_collection = 'COLLECTION', inner
+C.scene.collection.objects.link(kit)
+C.scene.collection.children.link(D.collections.new('Work'))
+C.view_layer.active_layer_collection = C.view_layer.layer_collection.children['Work']
+C.scene.frame_start, C.scene.frame_end, C.scene.render.fps = 3, 77, 25
+C.scene.frame_set(5)
+for o in C.view_layer.objects:
+    o.select_set(o == kit)
+C.view_layer.objects.active = a
+"#}),
+    );
+    let state = |mcp: &mut Mcp| {
+        let out = hold_exec(
+            mcp,
+            &dir,
+            "r = C.scene.render\n\
+             blocks = sorted((p.identifier, i.name_full, i.users) for p in D.bl_rna.properties if p.type == 'COLLECTION' and p.identifier != 'all_ids' \
+             for i in getattr(D, p.identifier) if isinstance(i, bpy.types.ID))\n\
+             print('STATE', blocks, [o.name for o in C.view_layer.objects if o.select_get()], C.view_layer.objects.active.name, \
+             C.mode, C.view_layer.active_layer_collection.name, C.scene.frame_start, C.scene.frame_end, C.scene.frame_current, r.fps, r.fps_base)",
+        );
+        let line = out.lines().find(|l| l.contains("STATE")).unwrap();
+        line.to_string()
+    };
+    let before = state(&mut mcp);
+    let fbx = "import io_scene_fbx.parse_fbx as parse, io_scene_fbx.import_fbx as load, io_scene_fbx.export_fbx_bin as save\n";
+    let parse = |how: &str, at| format!("{fbx}patch(parse, 'parse', '{how}', {at})");
+    let usd =
+        |how: &str| format!("from pxr import UsdGeom\npatch(UsdGeom, 'PrimvarsAPI', '{how}')");
+    let gltf = |how: &str, within: &str| {
+        format!("watch(bpy.types.Object, 'instance_type', '{how}', lambda: inside('{within}'))")
+    };
+    // Asked by the bridge itself, after the exporter wrote the file.
+    let lods = |how: &str| {
+        format!(
+            "watch(bpy.types.Object, 'library', '{how}', lambda: os.path.exists(d + '/out.fbx') and 'io_scene' not in sys._getframe(2).f_code.co_filename)"
+        )
+    };
+    let bones =
+        |how: &str| format!("{fbx}patch(load.FbxImportHelperNode, 'build_skeleton', '{how}')");
+    let verified = json!({"verify_reimport": true});
+    let plain = json!({});
+    // (what, place, file, more arguments, whether the file was written)
+    let cases = [
+        ("rig", parse("raised", 1), "out.fbx", &verified, true),
+        ("rig, lost", parse("lost", 1), "out.fbx", &verified, true),
+        ("usd colors", usd("raised"), "out.usdc", &plain, true),
+        ("usd colors, lost", usd("lost"), "out.usdc", &plain, true),
+        (
+            "lods",
+            lods("raised"),
+            "out.fbx",
+            &json!({"preset": "unreal"}),
+            true,
+        ),
+        (
+            "lods, lost",
+            lods("lost"),
+            "out.fbx",
+            &json!({"preset": "unreal"}),
+            true,
+        ),
+        (
+            "instances",
+            gltf("raised", "gltf_unverified"),
+            "out.glb",
+            &verified,
+            false,
+        ),
+        (
+            "instances, lost",
+            gltf("lost", "gltf_unverified"),
+            "out.glb",
+            &verified,
+            false,
+        ),
+        ("choice", gltf("raised", "choice"), "out.glb", &plain, false),
+        (
+            "exporter",
+            format!("{fbx}patch(save, 'fbx_data_from_scene', 'raised')"),
+            "out.fbx",
+            &plain,
+            false,
+        ),
+        (
+            "scratch import",
+            parse("raised", 2),
+            "out.fbx",
+            &verified,
+            true,
+        ),
+        (
+            "scratch import, lost",
+            parse("lost", 2),
+            "out.fbx",
+            &verified,
+            true,
+        ),
+        (
+            "scratch import in Edit Mode",
+            bones("raised"),
+            "out.fbx",
+            &verified,
+            true,
+        ),
+        (
+            "scratch collection",
+            "watch(bpy.types.ViewLayer, 'layer_collection', 'until_go', lambda: inside('begin'))"
+                .into(),
+            "out.fbx",
+            &verified,
+            true,
+        ),
+        (
+            "clean-up",
+            "watch(bpy.types.BlendData, 'batch_remove', 'until_go', lambda: inside('finish'))"
+                .into(),
+            "out.fbx",
+            &verified,
+            true,
+        ),
+    ];
+    let mut checks = Checks::default();
+    for (what, arm, file, more, written) in cases {
+        let path = dir.0.join(file);
+        let _ = std::fs::remove_file(&path);
+        let mut args = json!({"action": "export", "path": path});
+        for (k, v) in more.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        let seen = cancel_held(&mut mcp, &dir, &arm, "file", &args);
+        let after = state(&mut mcp);
+        checks.add(
+            what,
+            seen.starts_with("file cancelled ")
+                && after == before
+                && path.exists() == written
+                && seen.contains("was written and is kept") == written,
+            format!(
+                "{seen}\nwritten: {}\n{}",
+                path.exists(),
+                if after == before {
+                    "the scene is as before".into()
+                } else {
+                    format!("before {before}\nafter {after}")
+                }
+            ),
+        );
+    }
+
+    // The same exception without a client cancel, to read the reply, and then
+    // an ordinary failure of the same checks.
+    for (what, file, more, place, told) in [
+        (
+            "rig",
+            "out.fbx",
+            &verified,
+            &(|how: &str| parse(how, 1)) as &dyn Fn(&str) -> String,
+            "NOT VERIFIED, so parity is false. The check failed: RuntimeError: no luck",
+        ),
+        (
+            "usd colors",
+            "out.usdc",
+            &plain,
+            &usd,
+            "Vertex colors were not checked: RuntimeError: no luck",
+        ),
+        (
+            "instances",
+            "out.glb",
+            &verified,
+            &|how: &str| gltf(how, "gltf_unverified"),
+            "Collection instances: NOT VERIFIED, so parity is false. Scene (its collection instances could not be counted: no luck)",
+        ),
+    ] {
+        let path = dir.0.join(file);
+        let mut args = json!({"action": "export", "path": path});
+        for (k, v) in more.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        hold_exec(&mut mcp, &dir, &place("interrupt"));
+        let out = mcp.call("file", args.clone());
+        hold_exec(&mut mcp, &dir, "off()");
+        if what != "instances" {
+            checks.add(
+                &format!("{what}, interrupted"),
+                out.error
+                    && out.text.starts_with("Cancelled: interrupted")
+                    && out.text.contains("was written and is kept")
+                    && !out.text.contains("removed"),
+                out.text,
+            );
+        }
+        hold_exec(&mut mcp, &dir, &place("error"));
+        let out = mcp.call("file", args);
+        hold_exec(&mut mcp, &dir, "off()");
+        checks.add(
+            &format!("{what}, failed"),
+            !out.error && out.text.contains(told),
+            out.text,
+        );
+    }
+    mcp.ok("session", json!({"action": "close"}));
+    checks.finish("EXPORT_CANCEL");
+}
+
+/// A cancel while a .blend is checked is no verdict about the file: validate
+/// does not call it invalid, and an atomic save leaves the old file alone.
+#[test]
+#[ignore = "needs Blender installed"]
+fn a_cancel_stops_the_checks_of_a_blend_file() {
+    let dir = TestDir::new("blend_cancel");
+    let mut mcp = Mcp::start_with(&["--exec", "full"]);
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    let (path, source) = (dir.0.join("a.blend"), dir.0.join("source.blend"));
+    hold_exec(
+        &mut mcp,
+        &dir,
+        "k = D.collections.new('Kit')\nk.objects.link(D.objects.new('E', None))\nD.libraries.write(d + '/source.blend', {k})\nD.batch_remove([k.objects[0], k])",
+    );
+    let save = json!({"action": "save_copy", "path": path, "atomic": true});
+    mcp.ok("file", save.clone());
+    let old = sha256_hex(&path);
+    // The nth hash of a file: act() on its data, or once it is done.
+    let hash = |how: &str, at: u32, method: &str| {
+        format!(
+            r#"
+import hashlib
+real, made = hashlib.sha256, []
+class Hash:
+    def __init__(self):
+        self.real = real()
+    def update(self, data):
+        self.step('update')
+        self.real.update(data)
+    def hexdigest(self):
+        self.step('hexdigest')
+        return self.real.hexdigest()
+    def step(self, name):
+        if name == {method:?} and len(made) == {at}:
+            hashlib.sha256 = real
+            if {how:?} == 'mark':
+                os.mkdir(held)
+            else:
+                act({how:?})
+def sha256(*data):
+    if data:
+        return real(*data)
+    made.append(1)
+    return Hash()
+hashlib.sha256 = sha256
+undo.append(lambda: setattr(hashlib, 'sha256', real))
+"#
+        )
+    };
+    let validate = json!({"action": "validate", "path": path});
+    let cold = json!({"action": "validate", "path": path, "cold_reopen": true});
+    let mut checks = Checks::default();
+    for (what, arm, args) in [
+        ("validate", hash("raised", 1, "update"), &validate),
+        ("validate, lost", hash("lost", 1, "update"), &validate),
+        // The other Blender takes longer to start than the cancel to arrive.
+        ("cold reopen", hash("mark", 1, "hexdigest"), &cold),
+        ("atomic save", hash("raised", 1, "update"), &save),
+        ("atomic save, lost", hash("lost", 1, "update"), &save),
+    ] {
+        // Saving again would give another file.
+        hold_exec(&mut mcp, &dir, "D.objects['Cube'].location.x += 1");
+        let seen = cancel_held(&mut mcp, &dir, &arm, "file", args);
+        let mut left: Vec<String> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".blend"))
+            .collect();
+        left.sort();
+        checks.add(
+            what,
+            seen.starts_with("file cancelled ")
+                && left == ["a.blend", "source.blend"]
+                && sha256_hex(&path) == old,
+            format!("{seen}\n{left:?}"),
+        );
+    }
+
+    // An ordinary failure is still a verdict.
+    hold_exec(&mut mcp, &dir, &hash("error", 1, "update"));
+    let out = mcp.ok("file", validate);
+    checks.add(
+        "validate, failed",
+        out.text.contains("INVALID") && out.text.contains("no luck"),
+        out.text,
+    );
+    hold_exec(&mut mcp, &dir, "off()");
+
+    // A merge saves, and then checks what it saved: the temporary file, the
+    // adopted one and the one to validate are hashed.
+    hold_exec(&mut mcp, &dir, &hash("interrupt", 3, "update"));
+    let merged = dir.0.join("merged.blend");
+    let out = mcp.call(
+        "file",
+        json!({"action": "merge", "sources": [{"path": source, "collections": ["Kit"]}], "save_as": merged, "cold_reopen": true}),
+    );
+    checks.add(
+        "merge",
+        out.error
+            && out.text.starts_with("Cancelled: ")
+            && out.text.contains("where it is saved")
+            && !out.text.contains("saving it")
+            && merged.exists(),
+        out.text,
+    );
+    hold_exec(&mut mcp, &dir, "off()");
+
+    // From the second time the preference is read the file is in place.
+    let adopt = |how: &str| {
+        format!(
+            "reads = []\nwatch(bpy.types.PreferencesFilePaths, 'save_version', {how:?}, lambda: reads.append(1) or len(reads) == 2)"
+        )
+    };
+    let check = |how: &str| hash(how, 2, "update");
+    let as_new = dir.0.join("as.blend");
+    let save_as = json!({"action": "save_as", "path": as_new, "atomic": true});
+    let merge = json!({"action": "merge", "sources": [{"path": source, "collections": ["Kit"]}], "save_as": as_new});
+    let kept = format!("the file was written and is kept: {}", as_new.display());
+    for (what, arm) in [
+        ("adopt", &adopt as &dyn Fn(&str) -> String),
+        ("check", &check),
+    ] {
+        for (call, args) in [("save_as", &save_as), ("merge", &merge)] {
+            for present in [false, true] {
+                for how in ["error", "interrupt"] {
+                    hold_exec(&mut mcp, &dir, "D.objects['Cube'].location.x += 1");
+                    let _ = std::fs::remove_file(&as_new);
+                    if present {
+                        std::fs::write(&as_new, "old").unwrap();
+                    }
+                    hold_exec(&mut mcp, &dir, &arm(how));
+                    let out = mcp.call("file", args.clone());
+                    hold_exec(&mut mcp, &dir, "off()");
+                    let bytes = std::fs::read(&as_new).unwrap_or_default();
+                    checks.add(
+                        &format!("{call}, {how} in {what}, present: {present}"),
+                        out.error
+                            && out.text.contains(&kept)
+                            && !out.text.contains(&format!("{} failed", as_new.display()))
+                            && bytes.len() > 1000,
+                        format!("{} bytes: {}", bytes.len(), out.text),
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&as_new);
+        let seen = cancel_held(&mut mcp, &dir, &arm("raised"), "file", &save_as);
+        checks.add(
+            &format!("save_as, cancelled in {what}"),
+            seen.starts_with("file cancelled ") && as_new.exists(),
+            seen,
+        );
+    }
+    // Nothing is in place when the temporary file fails its check.
+    std::fs::write(&as_new, "old").unwrap();
+    for (call, args) in [("save_as", &save_as), ("merge", &merge)] {
+        hold_exec(&mut mcp, &dir, &hash("error", 1, "update"));
+        let out = mcp.call("file", args.clone());
+        hold_exec(&mut mcp, &dir, "off()");
+        checks.add(
+            &format!("{call}, nothing written"),
+            out.error
+                && out.text.contains("no luck")
+                && !out.text.contains("was written")
+                && std::fs::read(&as_new).unwrap() == b"old",
+            out.text,
+        );
+    }
+    mcp.ok("session", json!({"action": "close"}));
+    checks.finish("BLEND_CANCEL");
+}
+
+/// A cancel while the surface of an object is read ends the measurement: the
+/// object is not taken for one without a surface. Its mesh copy is freed.
+#[test]
+#[ignore = "needs Blender installed"]
+fn a_cancel_stops_the_reading_of_surfaces() {
+    let dir = TestDir::new("surface_cancel");
+    let mut mcp = Mcp::start_with(&["--exec", "full"]);
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+for name, x in (('Near', 1.5), ('Far', 9), ('Ground', 0)):
+    o = D.objects.new(name, D.objects['Cube'].data)
+    o.location.x = x
+    C.scene.collection.objects.link(o)
+"#}),
+    );
+    // The nth mesh copy reads its vertices through act().
+    let copy = |how: &str, at: u32| {
+        format!(
+            r#"
+import bmesh
+real, log = bmesh.new, []
+class Verts:
+    def __init__(self, verts):
+        self.verts = verts
+    def __iter__(self):
+        act({how:?})
+        return iter(self.verts)
+    def index_update(self):
+        self.verts.index_update()
+class Copy:
+    def __init__(self):
+        self.bm = real()
+        self.verts = Verts(self.bm.verts)
+    def __getattr__(self, name):
+        return getattr(self.bm, name)
+    def free(self):
+        self.bm.free()
+        open(d + '/freed', 'w').close()
+def new():
+    log.append(1)
+    return Copy() if len(log) == {at} else real()
+bmesh.new = new
+undo.append(lambda: setattr(bmesh, 'new', real))
+"#
+        )
+    };
+    let freed = dir.0.join("freed");
+    let pair = json!(["Cube", "Near"]);
+    let mut checks = Checks::default();
+    let cases = [
+        (
+            "distance",
+            1,
+            json!({"action": "distance", "objects": pair}),
+        ),
+        (
+            "distance",
+            2,
+            json!({"action": "distance", "objects": pair}),
+        ),
+        (
+            "nearest",
+            1,
+            json!({"action": "nearest", "objects": pair, "points": [[0, 0, 5]]}),
+        ),
+        (
+            "section",
+            1,
+            json!({"action": "section", "objects": pair, "origin": [0, 0, 0], "direction": [0, 0, 1]}),
+        ),
+        (
+            "overlaps",
+            1,
+            json!({"action": "overlaps", "objects": pair}),
+        ),
+        (
+            "raycast",
+            1,
+            json!({"action": "raycast", "objects": pair, "origin": [0, 0, 5]}),
+        ),
+        (
+            "placement, ground",
+            1,
+            json!({"action": "placement", "objects": ["Near"], "ground": ["Ground"], "exclude": ["Far"]}),
+        ),
+        (
+            "placement, exclude",
+            2,
+            json!({"action": "placement", "objects": ["Near"], "ground": ["Ground"], "exclude": ["Far"]}),
+        ),
+        (
+            "placement, object",
+            3,
+            json!({"action": "placement", "objects": ["Near"], "ground": ["Ground"], "exclude": ["Far"]}),
+        ),
+    ];
+    for (what, at, args) in &cases {
+        for how in ["raised", "lost"] {
+            let _ = std::fs::remove_file(&freed);
+            let seen = cancel_held(&mut mcp, &dir, &copy(how, *at), "measure", args);
+            checks.add(
+                &format!("{what} at {at}, {how}"),
+                seen.starts_with("measure cancelled ") && freed.exists(),
+                format!("{seen}, freed: {}", freed.exists()),
+            );
+        }
+    }
+    let distance = &cases[0].2;
+    hold_exec(&mut mcp, &dir, &copy("interrupt", 1));
+    let out = mcp.call("measure", distance.clone());
+    checks.add(
+        "distance, interrupted",
+        out.error && out.text.starts_with("Cancelled: interrupted"),
+        out.text,
+    );
+    hold_exec(&mut mcp, &dir, &format!("off()\n{}", copy("error", 1)));
+    let out = mcp.ok("measure", distance.clone());
+    checks.add(
+        "distance, failed",
+        out.text
+            .contains("surfaces: not measured (RuntimeError: no luck)"),
+        out.text,
+    );
+    hold_exec(&mut mcp, &dir, "off()");
+    mcp.ok("session", json!({"action": "close"}));
+    checks.finish("SURFACE_CANCEL");
+}
+
+/// A cancel during a render of several cameras, or a look at several, ends the
+/// call as cancelled, and is not one camera's failure. Images that were done
+/// stay.
+#[test]
+#[ignore = "needs Blender installed"]
+fn a_cancel_stops_a_render_of_several_cameras() {
+    let dir = TestDir::new("camera_cancel");
+    let mut mcp = Mcp::start_with(&["--exec", "full"]);
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+for name in ('A', 'B', 'C'):
+    o = D.objects['Camera'].copy()
+    o.name = name
+    C.scene.collection.objects.link(o)
+r = C.scene.render
+r.engine, r.resolution_x, r.resolution_y, C.scene.cycles.samples = 'CYCLES', 16, 16, 1
+"#}),
+    );
+    let out_dir = dir.0.join("out");
+    let render = json!({"output": format!("{}/", out_dir.to_string_lossy().replace('\\', "/")), "cameras": ["A", "B", "C"], "preview_size": 0});
+    // Blender drops what a handler raises, so there only the flag is left.
+    let handler = |how: &str, at: u32| {
+        format!(
+            "calls = []\ndef pre(*_):\n    calls.append(1)\n    if len(calls) == {at}:\n        act({how:?})\n\
+             bpy.app.handlers.render_pre.append(pre)\nundo.append(lambda: bpy.app.handlers.render_pre.remove(pre))"
+        )
+    };
+    let hash = |how: &str| format!("import hashlib\npatch(hashlib, 'sha256', {how:?}, 2)");
+    let files = || {
+        let mut names: Vec<String> = std::fs::read_dir(&out_dir)
+            .into_iter()
+            .flatten()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let mut checks = Checks::default();
+    for (what, arm) in [
+        ("rendering", handler("raised", 2)),
+        ("reading the image", hash("raised")),
+        ("reading the image, lost", hash("lost")),
+    ] {
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let seen = cancel_held(&mut mcp, &dir, &arm, "render", &render);
+        let made = files();
+        checks.add(
+            what,
+            seen.starts_with("render cancelled ") && made == ["A.png", "B.png"],
+            format!("{seen}\n{made:?}"),
+        );
+    }
+    hold_exec(&mut mcp, &dir, &hash("interrupt"));
+    let out = mcp.call("render", render.clone());
+    hold_exec(&mut mcp, &dir, "off()");
+    checks.add(
+        "interrupted",
+        out.error && out.text.starts_with("Cancelled: interrupted"),
+        out.text,
+    );
+    hold_exec(&mut mcp, &dir, &hash("error"));
+    let out = mcp.ok("render", render.clone());
+    hold_exec(&mut mcp, &dir, "off()");
+    checks.add(
+        "one failed",
+        out.text.contains("Rendered 2 of 3 cell(s)") && out.text.contains("no luck"),
+        out.text,
+    );
+    let look =
+        json!({"view": "cameras", "targets": ["A", "B", "C"], "shading": "rendered", "size": 64});
+    let seen = cancel_held(&mut mcp, &dir, &handler("raised", 1), "look", &look);
+    checks.add("look", seen.starts_with("look cancelled "), seen);
+
+    // Blender answers the cancel itself: no camera failed.
+    let answered = "class Ops:\n    def render(self, **kw):\n        act('lost')\n        return {'CANCELLED'}\n\
+                    bpy.ops.render = Ops()\nundo.append(lambda: delattr(bpy.ops, 'render'))";
+    let _ = std::fs::remove_dir_all(&out_dir);
+    let seen = cancel_held(&mut mcp, &dir, answered, "render", &render);
+    checks.add(
+        "answered by Blender",
+        seen.starts_with("render cancelled "),
+        seen,
+    );
+
+    // A cancel that comes while the camera of the scene is put back.
+    for (tool, args) in [("render", &render), ("look", &look)] {
+        let arm = "watch_set(bpy.types.Scene, 'camera', D.objects['Camera'], 'until_go')";
+        let seen = cancel_held(&mut mcp, &dir, arm, tool, args);
+        let camera = hold_exec(
+            &mut mcp,
+            &dir,
+            "print('CAMERA', C.scene.camera.name)\nC.scene.camera = D.objects['Camera']",
+        );
+        checks.add(
+            &format!("{tool}, putting back"),
+            seen.starts_with(&format!("{tool} ok ")) && camera.contains("CAMERA Camera\n"),
+            format!("{seen}\n{camera}"),
+        );
+    }
+    mcp.ok("session", json!({"action": "close"}));
+    checks.finish("CAMERA_CANCEL");
+}
+
+/// A cancel while paths are resolved ends file deps. A path that cannot be
+/// resolved is still listed as it is stored.
+#[test]
+#[ignore = "needs Blender installed"]
+fn a_cancel_stops_the_listing_of_dependencies() {
+    let dir = TestDir::new("deps_cancel");
+    let mut mcp = Mcp::start_with(&["--exec", "full"]);
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    hold_exec(
+        &mut mcp,
+        &dir,
+        "i = D.images.new('Gone', 4, 4)\ni.source, i.filepath = 'FILE', '//gone.png'\n\
+         m = D.meshes.new('M')\nD.libraries.write(d + '/lib.blend', {m})\n\
+         with D.libraries.load(d + '/lib.blend', link=True) as (src, dst):\n    dst.meshes = ['M']\n\
+         print(len(D.images), len(D.libraries))",
+    );
+    let deps = json!({"action": "deps"});
+    let mut checks = Checks::default();
+    // The image is the first path, the library the second.
+    for (what, at) in [("image", 1), ("library", 2)] {
+        let arm = |how: &str| format!("patch(bpy.path, 'abspath', {how:?}, {at})");
+        for how in ["raised", "lost"] {
+            let seen = cancel_held(&mut mcp, &dir, &arm(how), "file", &deps);
+            checks.add(
+                &format!("{what}, {how}"),
+                seen.starts_with("file cancelled "),
+                seen,
+            );
+        }
+        hold_exec(&mut mcp, &dir, &arm("interrupt"));
+        let out = mcp.call("file", deps.clone());
+        hold_exec(&mut mcp, &dir, "off()");
+        checks.add(
+            &format!("{what}, interrupted"),
+            out.error && out.text.starts_with("Cancelled: interrupted"),
+            out.text,
+        );
+        hold_exec(&mut mcp, &dir, &arm("error"));
+        let out = mcp.ok("file", deps.clone());
+        hold_exec(&mut mcp, &dir, "off()");
+        checks.add(
+            &format!("{what}, failed"),
+            out.text.contains("image Gone: //gone.png") && out.text.contains("library lib.blend"),
+            out.text,
+        );
+    }
+    mcp.ok("session", json!({"action": "close"}));
+    checks.finish("DEPS_CANCEL");
+}
+
+/// A call that is refused stays refused when it was cancelled as well.
+#[test]
+#[ignore = "needs Blender installed"]
+fn a_cancel_does_not_hide_a_refusal() {
+    let dir = TestDir::new("denied_cancel");
+    let mut mcp = Mcp::start_with(&["--exec", "full"]);
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    let out = mcp.ok(
+        "exec",
+        json!({"code": "import os\nprint('PID', os.getpid())"}),
+    );
+    let pid = out.text.lines().find_map(|l| l.split_once("PID "));
+    let pid = pid.expect("a pid").1.trim().to_string();
+    let mut guarded = Mcp::start_with(&["--exec", "guarded", "--pid", &pid]);
+    guarded.ok("exec", json!({"code": "1"}));
+    let args = json!({"code": "import subprocess"});
+    let arm = "import ast\npatch(ast, 'parse', 'lost')";
+    let seen = cancel_held_from(&mut mcp, Some(&mut guarded), &dir, arm, "exec", &args);
+    drop(guarded);
+    mcp.ok("session", json!({"action": "close"}));
+    assert!(seen.starts_with("exec denied "), "{seen}");
+}
+
 #[test]
 #[ignore = "needs Blender installed"]
 fn check_scene_profile_detects_missing_textures_and_visibility_mismatch() {
