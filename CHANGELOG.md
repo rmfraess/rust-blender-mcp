@@ -20,6 +20,32 @@
 - `render action=buffer` lists the layers and passes of the last foreground render with their size and min/max/mean, and writes them (or `passes`) as EXR or PNG files, depth normalised for PNG.
 - `file action=merge` assembles the open scene from collections of several .blend files (append or link) into a target collection, resolving name clashes with `on_conflict` (rename, replace, skip), then optionally saves atomically (`save_as`) and cold-reopens the result. Replacing a collection preserves child collections and objects still used elsewhere.
 
+## 0.8.0
+
+### New
+
+- The add-on panel has a History section with the latest calls, and its status now redraws when a client connects (#93). Thanks to TZFC.
+- `mesh_edit op=decimate` measures how far the surface moved and warns when shape was lost (#92).
+- `render` warns when keyed animation replaces an unkeyed pose (#91).
+- `session action=list` tells live Blender instances from stale and unreadable records (#90).
+
+### Changed
+
+- Guarded exec refuses the `bpy.ops.wm` operators that reset, open, revert, recover or save the file or the preferences (#100, #101). Thanks to shiwng.
+
+### Faster
+
+- On large meshes the mesh analysis takes about half the time and the UV overlap check about a third less, on several cores. Results are unchanged.
+- The PNG CRC-32 takes about a fifth less time.
+
+### Fixed
+
+- A cancel no longer loses the undo step of an edit (#96), and stops `textures` and relinking loops (#99).
+- `save_as` and `save_copy` with `atomic=true` keep the replaced file as a backup (#97).
+- A cancel during `render action=start` is no longer swallowed.
+
+Thanks to rmfraess for #90 to #92, #96, #97 and #99.
+
 ## 0.7.0
 
 ### New

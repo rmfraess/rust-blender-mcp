@@ -115,7 +115,7 @@ const DENY_NAMES: &[&str] = &[
 
 /// Attribute names refused on any object: module handles that leak out of
 /// allowed modules, code-execution and persistence hooks, and operators that
-/// run files, open URLs, install add-ons or quit Blender.
+/// open, reset, save or run files, open URLs, install add-ons or quit Blender.
 const DENY_ATTRS: &[&str] = &[
     "os",
     "sys",
@@ -165,8 +165,18 @@ const DENY_ATTRS: &[&str] = &[
     "attrgetter",
     "methodcaller",
     "execute_preset",
+    "open_mainfile",
+    "read_factory_settings",
+    "read_homefile",
+    "read_factory_userpref",
+    "read_userpref",
+    "recover_auto_save",
+    "recover_last_session",
+    "revert_mainfile",
     "save_as_mainfile",
+    "save_homefile",
     "save_mainfile",
+    "save_userpref",
     "expandvars",
     "expanduser",
     "savetxt",
@@ -396,4 +406,50 @@ pub fn builtins(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     table.set_item("delattr", wrap_pyfunction!(guarded_delattr, py)?)?;
     table.set_item("hasattr", wrap_pyfunction!(guarded_hasattr, py)?)?;
     Ok(table)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destructive_wm_operators_are_denied() {
+        for name in [
+            "open_mainfile",
+            "read_factory_userpref",
+            "read_userpref",
+            "recover_auto_save",
+            "recover_last_session",
+            "read_factory_settings",
+            "read_homefile",
+            "revert_mainfile",
+            "save_as_mainfile",
+            "save_homefile",
+            "save_mainfile",
+            "save_userpref",
+        ] {
+            assert!(attr_denied(name), "{name} must be denied");
+        }
+    }
+
+    #[test]
+    fn ordinary_operator_names_stay_allowed() {
+        for name in [
+            "wm",
+            "ops",
+            "primitive_cube_add",
+            "select_all",
+            "transform_apply",
+            "redraw_timer",
+        ] {
+            assert!(!attr_denied(name), "{name} must stay allowed");
+        }
+    }
+
+    #[test]
+    fn dunder_attributes_stay_denied() {
+        assert!(attr_denied("__class__"));
+        assert!(attr_denied("__globals__"));
+        assert!(!attr_denied("__len__"));
+    }
 }

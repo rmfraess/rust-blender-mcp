@@ -450,6 +450,10 @@ fn prepare<'py>(
     } else {
         keyed_pose(a, scene, caller)
     };
+    // The comparison turns any error into a warning, a cancel included.
+    if runtime::cancelled() {
+        return Err(pyo3::exceptions::PyKeyboardInterrupt::new_err("cancelled").into());
+    }
     if let Some(engine) = &a.engine {
         let id = match upper(engine).as_str() {
             "EEVEE" | "BLENDER_EEVEE" | "BLENDER_EEVEE_NEXT" => eevee_id(&render).to_string(),

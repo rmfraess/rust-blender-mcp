@@ -62,6 +62,42 @@ impl Drop for Override<'_> {
     }
 }
 
+/// Tags only the 3D Viewport sidebar (`UI`) regions across all open windows
+/// for repaint, avoiding full scene redraws. Best-effort and a no-op in
+/// background mode.
+pub fn redraw_ui_sidebar(py: Python<'_>) {
+    let _ = redraw_ui_sidebar_inner(py);
+}
+
+fn redraw_ui_sidebar_inner(py: Python<'_>) -> PyResult<()> {
+    let bpy = bpy(py)?;
+    if bpy
+        .path("app.background")?
+        .extract::<bool>()
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let Some(wm) = bpy.g("context")?.opt("window_manager")? else {
+        return Ok(());
+    };
+    for window in wm.g("windows")?.each()? {
+        let Some(screen) = window.opt("screen")? else {
+            continue;
+        };
+        for area in screen.g("areas")?.each()? {
+            if area.string("type")? == "VIEW_3D" {
+                for region in area.g("regions")?.each()? {
+                    if region.string("type")? == "UI" {
+                        let _ = region.call_method0("tag_redraw");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 static BASELINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Where the running call started, for its rollback.

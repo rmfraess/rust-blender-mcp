@@ -16,7 +16,7 @@ name = "rust-blender-mcp"
 path = "src/main.rs"
 
 [dependencies]
-bmcp-proto = { package = "rust-blender-mcp-proto", path = "../proto", version = "0.7.0", features = ["schema"] }
+bmcp-proto = { package = "rust-blender-mcp-proto", path = "../proto", version = "0.8.0", features = ["schema"] }
 rmcp = { version = "3.12", default-features = false, features = ["server", "macros", "transport-io", "base64"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "io-std", "fs", "net"] }
 interprocess = { workspace = true, features = ["tokio"] }
@@ -26,8 +26,8 @@ anyhow.workspace = true
 schemars = "1"
 clap = { version = "4", features = ["derive", "env"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-base64 = "0.22"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+base64 = "0.23"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 sha2 = { version = "0.11", default-features = false }
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 

@@ -200,7 +200,10 @@ fn unpack_into(archive: &Path, partial: &Path) -> anyhow::Result<()> {
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;
         let Some(rel) = entry.enclosed_name() else {
-            bail!("the archive has an unsafe path: {}", entry.name());
+            bail!(
+                "the archive has an unsafe path: {}",
+                entry.name().unwrap_or_default()
+            );
         };
         let target = partial.join(rel);
         if entry.is_dir() {

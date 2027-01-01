@@ -641,13 +641,13 @@ const fn crc_table() -> [u32; 256] {
     t
 }
 
-/// Slicing-by-8 tables: table k advances a byte through k more zero bytes,
-/// so eight input bytes fold into the checksum in one step.
-const fn crc_tables() -> [[u32; 256]; 8] {
-    let mut t = [[0u32; 256]; 8];
+/// Slicing-by-16 tables: table k advances a byte through k more zero bytes,
+/// so sixteen input bytes fold into the checksum in one step.
+const fn crc_tables() -> [[u32; 256]; 16] {
+    let mut t = [[0u32; 256]; 16];
     t[0] = crc_table();
     let mut k = 1;
-    while k < 8 {
+    while k < 16 {
         let mut n = 0;
         while n < 256 {
             let prev = t[k - 1][n];
@@ -659,21 +659,20 @@ const fn crc_tables() -> [[u32; 256]; 8] {
     t
 }
 
-static CRC: [[u32; 256]; 8] = crc_tables();
+static CRC: [[u32; 256]; 16] = crc_tables();
 
 pub fn crc32(data: &[u8]) -> u32 {
     let mut c = 0xffff_ffffu32;
-    let (words, tail) = data.as_chunks::<8>();
+    let (words, tail) = data.as_chunks::<16>();
     for w in words {
         let lo = u32::from_le_bytes([w[0], w[1], w[2], w[3]]) ^ c;
-        c = CRC[7][(lo & 0xff) as usize]
-            ^ CRC[6][((lo >> 8) & 0xff) as usize]
-            ^ CRC[5][((lo >> 16) & 0xff) as usize]
-            ^ CRC[4][(lo >> 24) as usize]
-            ^ CRC[3][w[4] as usize]
-            ^ CRC[2][w[5] as usize]
-            ^ CRC[1][w[6] as usize]
-            ^ CRC[0][w[7] as usize];
+        c = CRC[15][(lo & 0xff) as usize]
+            ^ CRC[14][((lo >> 8) & 0xff) as usize]
+            ^ CRC[13][((lo >> 16) & 0xff) as usize]
+            ^ CRC[12][(lo >> 24) as usize];
+        for i in 4..16 {
+            c ^= CRC[15 - i][w[i] as usize];
+        }
     }
     for &b in tail {
         c = CRC[0][((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
@@ -1033,5 +1032,45 @@ mod tests {
         assert_eq!(&png[24..26], &[8, 0], "8-bit grey");
         let bad = encode_png(3, 3, &gray, &mut |d| Ok(zlib_store(d)));
         assert!(bad.is_err());
+    }
+}
+
+#[cfg(test)]
+mod checksum_tests {
+    use super::{adler32, crc32};
+
+    fn crc_reference(data: &[u8]) -> u32 {
+        !data.iter().fold(!0u32, |mut c, &b| {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = (c >> 1) ^ (0xedb8_8320 & (c & 1).wrapping_neg());
+            }
+            c
+        })
+    }
+
+    fn adler_reference(data: &[u8]) -> u32 {
+        let (a, b) = data.iter().fold((1u64, 0u64), |(a, b), &x| {
+            let a = (a + x as u64) % 65521;
+            (a, (b + a) % 65521)
+        });
+        ((b << 16) | a) as u32
+    }
+
+    /// Every length around the block and run sizes, on noise and on the
+    /// all-0xff input that drives the sums highest.
+    #[test]
+    fn checksums_match_the_byte_by_byte_definitions() {
+        let noise: Vec<u8> = (0..20_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let ones = vec![0xffu8; 20_000];
+        for data in [&noise, &ones] {
+            for len in (0..80).chain([5551, 5552, 5553, 11_104, 11_137, 20_000]) {
+                let d = &data[..len];
+                assert_eq!(crc32(d), crc_reference(d), "crc32 of {len} bytes");
+                assert_eq!(adler32(d), adler_reference(d), "adler32 of {len} bytes");
+            }
+        }
     }
 }

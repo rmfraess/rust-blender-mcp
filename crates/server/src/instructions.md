@@ -17,7 +17,7 @@ exec
 - End the script with an expression to get its value back.
 - If unsure about an operator, type or property, ask inspect action=docs first. It reads the API of the Blender that is actually running; do not rely on memory of older versions.
 - bpy.data and bmesh are more reliable than bpy.ops. Operators do work (the context is the 3D viewport) but depend on mode, selection and active object.
-- Under the default guarded policy a script cannot import sys or subprocess (os is a stub with only path helpers), open files, or call operators that run scripts, open URLs or quit Blender. Use the file, bake and render tools for anything that touches the disk.
+- Under the default guarded policy a script cannot import sys or subprocess (os is a stub with only path helpers), open files, reset or revert the scene, save files, or call operators that run scripts, open URLs or quit Blender. Use the file, bake and render tools for anything that touches the disk.
 
 Conventions
 - Units are metres unless scene says otherwise. Z is up, -Y is front.

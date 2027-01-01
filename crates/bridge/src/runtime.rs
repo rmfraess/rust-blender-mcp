@@ -6,10 +6,11 @@ use crate::transport::{Job, JobKey, Shared};
 use bmcp_proto::{BridgeMsg, FailKind, Failure, Op};
 use crossbeam_channel::Receiver;
 use pyo3::prelude::*;
+use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub struct Runtime {
     pub shared: Arc<Shared>,
@@ -21,6 +22,119 @@ pub struct Runtime {
 pub static RUNTIME: Mutex<Option<Runtime>> = Mutex::new(None);
 static MAIN_THREAD: AtomicU64 = AtomicU64::new(0);
 static LAST_ACTIVITY: Mutex<Option<Instant>> = Mutex::new(None);
+
+const HISTORY_LIMIT: usize = 50;
+const ERROR_PREVIEW_CHARS: usize = 80;
+
+struct HistoryEntry {
+    started_unix: u64,
+    op: &'static str,
+    status: &'static str,
+    duration_ms: u64,
+    error: String,
+}
+
+static HISTORY: Mutex<VecDeque<HistoryEntry>> = Mutex::new(VecDeque::new());
+static HISTORY_DIRTY: AtomicBool = AtomicBool::new(false);
+static LAST_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn reset_ui_state() {
+    LAST_CONNECTIONS.store(0, Ordering::Relaxed);
+    HISTORY_DIRTY.store(false, Ordering::Relaxed);
+}
+
+fn preview_error(msg: &str) -> String {
+    // A failed script reports what it printed after the traceback.
+    let report = msg
+        .split_once("\noutput before the error:")
+        .map_or(msg, |(before, _)| before);
+    let lines: Vec<&str> = report
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let line = if lines.first().is_some_and(|l| l.starts_with("Traceback (")) {
+        lines
+            .iter()
+            .rev()
+            .copied()
+            .find(|l| {
+                !l.starts_with("The scene was rolled back")
+                    && !l.starts_with("Rollback was not possible")
+            })
+            .unwrap_or_else(|| lines.last().copied().unwrap_or(msg.trim()))
+    } else {
+        lines.first().copied().unwrap_or("")
+    };
+    if line.chars().count() > ERROR_PREVIEW_CHARS {
+        let mut out: String = line.chars().take(ERROR_PREVIEW_CHARS - 1).collect();
+        out.push('…');
+        out
+    } else {
+        line.to_string()
+    }
+}
+
+fn push_history(
+    hist: &mut VecDeque<HistoryEntry>,
+    started_unix: u64,
+    op: &'static str,
+    result: &Result<bmcp_proto::Reply, Failure>,
+    elapsed: Duration,
+) {
+    let (status, error) = match result {
+        Ok(_) => ("ok", String::new()),
+        Err(f) => {
+            let status = match f.kind {
+                FailKind::Cancelled => "cancelled",
+                FailKind::Denied => "denied",
+                FailKind::Python | FailKind::Invalid | FailKind::Internal => "error",
+            };
+            (status, preview_error(&f.message))
+        }
+    };
+    if hist.len() >= HISTORY_LIMIT {
+        hist.pop_front();
+    }
+    hist.push_back(HistoryEntry {
+        started_unix,
+        op,
+        status,
+        duration_ms: elapsed.as_millis() as u64,
+        error,
+    });
+}
+
+fn record_history(
+    started_unix: u64,
+    op: &'static str,
+    result: &Result<bmcp_proto::Reply, Failure>,
+    elapsed: Duration,
+) {
+    push_history(&mut lock(&HISTORY), started_unix, op, result, elapsed);
+    HISTORY_DIRTY.store(true, Ordering::Relaxed);
+}
+
+pub fn history() -> Vec<(u64, &'static str, &'static str, u64, String)> {
+    lock(&HISTORY)
+        .iter()
+        .rev()
+        .map(|e| {
+            (
+                e.started_unix,
+                e.op,
+                e.status,
+                e.duration_ms,
+                e.error.clone(),
+            )
+        })
+        .collect()
+}
+
+pub fn clear_history() {
+    lock(&HISTORY).clear();
+    HISTORY_DIRTY.store(false, Ordering::Relaxed);
+}
 
 pub fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -179,6 +293,13 @@ pub fn cancelled() -> bool {
 }
 
 pub fn run_job(py: Python<'_>, shared: &Shared, job: Job) {
+    let started_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let started = Instant::now();
+    let op_name = job.op.name();
+    let is_ping = matches!(job.op, Op::Ping);
     let key = JobKey {
         conn: job.conn.id,
         id: job.id,
@@ -243,6 +364,9 @@ pub fn run_job(py: Python<'_>, shared: &Shared, job: Job) {
     if result.is_ok() && matches!(job.op, Op::Shutdown) {
         shared.shutdown.store(true, Ordering::SeqCst);
     }
+    if !is_ping {
+        record_history(started_unix, op_name, &result, started.elapsed());
+    }
     let conn = job.conn.clone();
     let id = job.id;
     // Large replies can block on the pipe: do not hold the GIL meanwhile.
@@ -273,6 +397,15 @@ pub fn tick(py: Python<'_>) -> Option<f64> {
             break;
         }
         next = py.detach(|| rx.recv_timeout(LINGER)).ok();
+    }
+    let connections = shared.connections.load(Ordering::Relaxed);
+    let connections_changed = LAST_CONNECTIONS.load(Ordering::Relaxed) != connections;
+    if connections_changed {
+        LAST_CONNECTIONS.store(connections, Ordering::Relaxed);
+    }
+    let history_changed = HISTORY_DIRTY.swap(false, Ordering::Relaxed);
+    if connections_changed || history_changed {
+        crate::ctx::redraw_ui_sidebar(py);
     }
     let mut last = lock(&LAST_ACTIVITY);
     if ran {
@@ -318,4 +451,75 @@ pub fn serve_forever(py: Python<'_>, exit_when_orphaned: bool) -> PyResult<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_records_newest_first_evicts_at_limit_and_maps_statuses() {
+        let mut hist = VecDeque::new();
+        let ok = Ok(bmcp_proto::Reply::text("ok"));
+        let err = Err(Failure::new(FailKind::Invalid, "bad arg"));
+        let cancelled = Err(Failure::new(FailKind::Cancelled, "stopped"));
+        let denied = Err(Failure::new(FailKind::Denied, "blocked"));
+
+        push_history(&mut hist, 100, "scene", &ok, Duration::from_millis(1));
+        for i in 0..HISTORY_LIMIT {
+            push_history(
+                &mut hist,
+                200 + i as u64,
+                "object",
+                &err,
+                Duration::from_millis(2),
+            );
+        }
+        push_history(&mut hist, 300, "exec", &cancelled, Duration::from_millis(3));
+        push_history(&mut hist, 400, "exec", &denied, Duration::from_millis(4));
+
+        assert_eq!(hist.len(), HISTORY_LIMIT);
+        let newest: Vec<_> = hist
+            .iter()
+            .rev()
+            .take(3)
+            .map(|e| (e.started_unix, e.op, e.status, e.error.as_str()))
+            .collect();
+        assert_eq!(
+            newest,
+            [
+                (400, "exec", "denied", "blocked"),
+                (300, "exec", "cancelled", "stopped"),
+                (
+                    200 + (HISTORY_LIMIT - 1) as u64,
+                    "object",
+                    "error",
+                    "bad arg"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn error_preview_extracts_traceback_exception_line() {
+        let tb = "Traceback (most recent call last):\n  File \"<mcp:1>\", line 1, in <module>\n    raise RuntimeError('boom')\nRuntimeError: boom\nThe scene was rolled back.";
+        assert_eq!(preview_error(tb), "RuntimeError: boom");
+        let printed = tb.replace(
+            "boom\nThe scene",
+            "boom\noutput before the error:\nstep 1\nThe scene",
+        );
+        assert_eq!(preview_error(&printed), "RuntimeError: boom");
+        assert_eq!(
+            preview_error("Invalid arguments: missing name\nMore detail"),
+            "Invalid arguments: missing name"
+        );
+    }
+
+    #[test]
+    fn error_preview_clips_long_utf8_safely() {
+        let msg = "α".repeat(ERROR_PREVIEW_CHARS + 10);
+        let clipped = preview_error(&msg);
+        assert_eq!(clipped.chars().count(), ERROR_PREVIEW_CHARS);
+        assert!(clipped.ends_with('…'));
+    }
 }

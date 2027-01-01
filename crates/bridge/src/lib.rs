@@ -88,6 +88,7 @@ fn start_inner(py: Python<'_>, headless: bool) -> PyResult<String> {
 
     let pipe = started.shared.pipe.clone();
     sys.setattr(ACTIVE_MARK, &pipe)?;
+    runtime::reset_ui_state();
     *lock(&RUNTIME) = Some(Runtime {
         shared: started.shared,
         rx: started.rx,
@@ -112,6 +113,7 @@ fn stop(py: Python<'_>) -> PyResult<()> {
         return Ok(());
     };
     rt.shared.shutdown.store(true, Ordering::SeqCst);
+    runtime::reset_ui_state();
     let _ = py.import("sys")?.delattr(ACTIVE_MARK);
     transport::poke(&rt.shared);
     let _ = std::fs::remove_file(&rt.info_path);
@@ -121,6 +123,9 @@ fn stop(py: Python<'_>) -> PyResult<()> {
         if timers.call_method1("is_registered", (f,))?.is_truthy()? {
             timers.call_method1("unregister", (f,))?;
         }
+    }
+    if !rt.shared.headless {
+        ctx::redraw_ui_sidebar(py);
     }
     Ok(())
 }
@@ -175,6 +180,19 @@ fn connection_count() -> Option<usize> {
         .map(|rt| rt.shared.connections.load(Ordering::SeqCst))
 }
 
+/// Recent MCP calls, newest first: (started_unix, tool_name, status, duration_ms, error_preview).
+#[pyfunction]
+fn history() -> Vec<(u64, &'static str, &'static str, u64, String)> {
+    runtime::history()
+}
+
+/// Clears the recent MCP call history and refreshes the MCP sidebar.
+#[pyfunction]
+fn clear_history(py: Python<'_>) {
+    runtime::clear_history();
+    ctx::redraw_ui_sidebar(py);
+}
+
 #[pymodule]
 fn bmcp_bridge(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(start, m)?)?;
@@ -183,6 +201,8 @@ fn bmcp_bridge(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(serve_forever, m)?)?;
     m.add_function(wrap_pyfunction!(status, m)?)?;
     m.add_function(wrap_pyfunction!(connection_count, m)?)?;
+    m.add_function(wrap_pyfunction!(history, m)?)?;
+    m.add_function(wrap_pyfunction!(clear_history, m)?)?;
     m.add_function(wrap_pyfunction!(render_job, m)?)?;
     m.add_function(wrap_pyfunction!(saved_keys, m)?)?;
     m.add_function(wrap_pyfunction!(save_key, m)?)?;

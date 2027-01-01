@@ -85,6 +85,132 @@ const CANCEL_EVERY: usize = 1 << 16;
 
 type P = [f64; 2];
 
+/// Candidate pairs below which threads cost more than they save.
+const PARALLEL_PAIRS: usize = 200_000;
+/// Overlap hits held before they are summed; past this the serial scan, which
+/// sums as it goes, takes over.
+const PARALLEL_HITS: usize = 1 << 20;
+
+type Hit = ((u32, u32), f64);
+
+enum Scan {
+    Done(HashMap<(u32, u32), f64>),
+    /// What was found, and the candidate pairs tested.
+    Cancelled(HashMap<(u32, u32), f64>, usize),
+    OverBudget,
+}
+
+/// Threads for a grid whose cell `k` holds `start[k]..start[k + 1]`. One when
+/// it is small, or when the candidate limit would stop it part way.
+fn scan_workers(start: &[u32], split: usize, limit: usize) -> usize {
+    let total = start.windows(2).fold(0usize, |sum, w| {
+        let k = (w[1] - w[0]) as usize;
+        sum.saturating_add(k.saturating_mul(k.saturating_sub(1)) / 2)
+    });
+    if total < split || total > limit {
+        return 1;
+    }
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+}
+
+/// The grid scan on `workers` threads. Hits are summed in cell order, so the
+/// areas are bit for bit those of the serial scan. `cancel` runs on the
+/// calling thread only.
+fn scan_parallel<'g>(
+    workers: usize,
+    cells: usize,
+    cell: &(impl Fn(usize) -> (&'g [u32], (usize, usize)) + Sync),
+    meets: &(impl Fn(u32, u32, (usize, usize)) -> bool + Sync),
+    clip: &(impl Fn(u32, u32) -> Option<Hit> + Sync),
+    budget: &OverlapBudget,
+    cancel: &mut dyn FnMut() -> bool,
+) -> Scan {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    // Many small chunks: triangles crowd some parts of the layout.
+    let chunk = cells.div_ceil(workers * 64).max(1);
+    let (next, clips, hits, tested) = (
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    );
+    let (halt, over) = (AtomicBool::new(false), AtomicBool::new(false));
+    let work = || {
+        let mut found: Vec<(usize, Vec<Hit>)> = Vec::new();
+        while !halt.load(Relaxed) {
+            let n = next.fetch_add(1, Relaxed);
+            if n * chunk >= cells {
+                break;
+            }
+            let mut list = Vec::new();
+            let mut pairs = 0usize;
+            'chunk: for k in n * chunk..cells.min((n + 1) * chunk) {
+                let (here, at) = cell(k);
+                for (x, &i) in here.iter().enumerate() {
+                    for &j in &here[x + 1..] {
+                        pairs += 1;
+                        if pairs.is_multiple_of(CANCEL_EVERY) && halt.load(Relaxed) {
+                            break 'chunk;
+                        }
+                        if !meets(i, j, at) {
+                            continue;
+                        }
+                        if clips.fetch_add(1, Relaxed) >= budget.clips {
+                            over.store(true, Relaxed);
+                            halt.store(true, Relaxed);
+                            break 'chunk;
+                        }
+                        if let Some(hit) = clip(i, j) {
+                            if hits.fetch_add(1, Relaxed) >= PARALLEL_HITS {
+                                over.store(true, Relaxed);
+                                halt.store(true, Relaxed);
+                                break 'chunk;
+                            }
+                            list.push(hit);
+                        }
+                    }
+                }
+            }
+            tested.fetch_add(pairs, Relaxed);
+            if !list.is_empty() {
+                found.push((n, list));
+            }
+        }
+        found
+    };
+    let mut cancelled = false;
+    let mut found = std::thread::scope(|s| {
+        let threads: Vec<_> = (0..workers).map(|_| s.spawn(work)).collect();
+        while !threads.iter().all(|t| t.is_finished()) {
+            if !cancelled && cancel() {
+                cancelled = true;
+                halt.store(true, Relaxed);
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(1));
+        }
+        threads
+            .into_iter()
+            .flat_map(|t| t.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+            .collect::<Vec<_>>()
+    });
+    if over.load(Relaxed) && !cancelled {
+        return Scan::OverBudget;
+    }
+    found.sort_unstable_by_key(|(n, _)| *n);
+    let mut areas: HashMap<(u32, u32), f64> = HashMap::new();
+    for (key, area) in found.into_iter().flat_map(|(_, list)| list) {
+        if !areas.contains_key(&key) && areas.len() >= budget.pairs {
+            return Scan::OverBudget;
+        }
+        *areas.entry(key).or_default() += area;
+    }
+    if cancelled {
+        Scan::Cancelled(areas, tested.load(Relaxed))
+    } else {
+        Scan::Done(areas)
+    }
+}
+
 /// Overlaps of the UV layer of `m` over Blender's triangles of its faces
 /// (`tris`: three face corners per triangle, as `loop_triangles.loops`).
 /// None without a UV layer.
@@ -104,6 +230,18 @@ pub fn uv_overlaps_checked(
     tris: &[i32],
     budget: Option<OverlapBudget>,
     cancel: &mut dyn FnMut() -> bool,
+) -> Option<UvOverlap> {
+    overlaps_split(m, tris, budget, cancel, PARALLEL_PAIRS)
+}
+
+/// `uv_overlaps_checked`, scanning on several threads when the grid holds at
+/// least `split` candidate pairs.
+fn overlaps_split(
+    m: &MeshData,
+    tris: &[i32],
+    budget: Option<OverlapBudget>,
+    cancel: &mut dyn FnMut() -> bool,
+    split: usize,
 ) -> Option<UvOverlap> {
     let uvs = m.uv.as_ref()?;
     let island = uv_islands(m)?;
@@ -250,8 +388,52 @@ pub fn uv_overlaps_checked(
                 }
             }
         }
+        // Whether a pair is this cell's to clip.
+        let meets = |i: u32, j: u32, at: (usize, usize)| {
+            let (a, b) = (&bbox[i as usize], &bbox[j as usize]);
+            // Boxes that do not overlap cannot share area. Test a pair once:
+            // in the cell holding the low corner of the boxes' common part.
+            !(a[0] >= b[2] || b[0] >= a[2] || a[1] >= b[3] || b[1] >= a[3])
+                && cell(a[0].max(b[0]), a[1].max(b[1])) == at
+        };
+        // The area a pair covers in common, under its two islands.
+        let clip = |i: u32, j: u32| {
+            let area = common_area(&wide(&tri[i as usize]), &wide(&tri[j as usize]));
+            (area > 0.0).then(|| {
+                let (fi, fj) = (tri_face[i as usize], tri_face[j as usize]);
+                let (p, q) = (island[fi as usize], island[fj as usize]);
+                ((p.min(q), p.max(q)), area)
+            })
+        };
+        let workers = if stopped.is_none() {
+            scan_workers(&start, split, budget.candidates)
+        } else {
+            1
+        };
+        let mut scanned = false;
+        if workers > 1 {
+            let cells = |k: usize| {
+                let here = &grid[start[k] as usize..start[k + 1] as usize];
+                (here, (k % gx, k / gx))
+            };
+            match scan_parallel(workers, gx * gy, &cells, &meets, &clip, &budget, cancel) {
+                Scan::Done(areas) => {
+                    pair_area = areas;
+                    scanned = true;
+                }
+                Scan::Cancelled(areas, candidates) => {
+                    pair_area = areas;
+                    out.cancelled = true;
+                    stopped = Some(format!(
+                        "cancelled after testing {candidates} candidate triangle pairs"
+                    ));
+                }
+                // The serial scan finds where to stop.
+                Scan::OverBudget => {}
+            }
+        }
         let (mut candidates, mut clips) = (0usize, 0usize);
-        if stopped.is_none() {
+        if stopped.is_none() && !scanned {
             'scan: for cy in 0..gy {
                 for cx in 0..gx {
                     let k = cy * gx + cx;
@@ -274,14 +456,7 @@ pub fn uv_overlaps_checked(
                                 ));
                                 break 'scan;
                             }
-                            let (a, b) = (&bbox[i as usize], &bbox[j as usize]);
-                            // Boxes that do not overlap cannot share area.
-                            if a[0] >= b[2] || b[0] >= a[2] || a[1] >= b[3] || b[1] >= a[3] {
-                                continue;
-                            }
-                            // Test a pair once: in the cell holding the low
-                            // corner of the boxes' common part.
-                            if cell(a[0].max(b[0]), a[1].max(b[1])) != (cx, cy) {
+                            if !meets(i, j, (cx, cy)) {
                                 continue;
                             }
                             clips += 1;
@@ -293,14 +468,9 @@ pub fn uv_overlaps_checked(
                                 ));
                                 break 'scan;
                             }
-                            let area =
-                                common_area(&wide(&tri[i as usize]), &wide(&tri[j as usize]));
-                            if area <= 0.0 {
+                            let Some((key, area)) = clip(i, j) else {
                                 continue;
-                            }
-                            let (fi, fj) = (tri_face[i as usize], tri_face[j as usize]);
-                            let (p, q) = (island[fi as usize], island[fj as usize]);
-                            let key = (p.min(q), p.max(q));
+                            };
                             if !pair_area.contains_key(&key) && pair_area.len() >= budget.pairs {
                                 stopped = Some(format!(
                                     "stopped at {} overlapping island pairs (limit {})",
@@ -482,6 +652,54 @@ fn common_area(a: &[P; 3], b: &[P; 3]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stacked, shifted and separate quads: many overlapping island pairs.
+    fn crowd() -> (MeshData, Vec<i32>) {
+        let mut m = MeshData::default();
+        let mut uv = Vec::new();
+        let mut tris = Vec::new();
+        for f in 0..600i32 {
+            let c = f * 4;
+            m.loop_start.push(c);
+            m.loop_verts.extend([c, c + 1, c + 2, c + 3]);
+            m.loop_edges.extend([c, c + 1, c + 2, c + 3]);
+            for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 0)] {
+                m.edges.extend([c + a, c + b]);
+            }
+            m.co.extend([0.0; 12]);
+            let (u, v) = ((f % 23) as f32 * 0.037, (f % 31) as f32 * 0.029);
+            uv.extend([u, v, u + 0.11, v, u + 0.11, v + 0.07, u, v + 0.07]);
+            tris.extend([c, c + 1, c + 2, c, c + 2, c + 3]);
+        }
+        m.uv = Some(uv);
+        (m, tris)
+    }
+
+    #[test]
+    fn threads_report_bit_for_bit_what_one_thread_does() {
+        let (m, tris) = crowd();
+        let run = |budget, split| overlaps_split(&m, &tris, budget, &mut || false, split).unwrap();
+        let one = run(None, usize::MAX);
+        assert!(!one.overlaps.is_empty() && one.complete());
+        assert_eq!(one, run(None, 0));
+        // Limits that stop the scan stop it at the same pair.
+        for budget in [
+            OverlapBudget {
+                candidates: 20_000_000,
+                clips: 50,
+                pairs: 200_000,
+            },
+            OverlapBudget {
+                candidates: 20_000_000,
+                clips: 2_000_000,
+                pairs: 3,
+            },
+        ] {
+            let one = run(Some(budget), usize::MAX);
+            assert!(!one.complete());
+            assert_eq!(one, run(Some(budget), 0));
+        }
+    }
 
     /// Quads, each with its own four vertices (its own island) unless
     /// `strip`, which joins neighbours along their shared edge. Each square

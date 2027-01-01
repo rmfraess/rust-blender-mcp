@@ -1,5 +1,6 @@
 pub mod animate;
 pub mod asset;
+pub mod backup;
 pub mod bake;
 pub mod batch;
 pub mod budget;

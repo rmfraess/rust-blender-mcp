@@ -203,6 +203,35 @@ fn find(parent: &mut [u32], mut x: u32) -> u32 {
 }
 
 pub fn analyze(m: &MeshData) -> Analysis {
+    analyze_split(m, PARALLEL_VERTS)
+}
+
+/// Meshes with at least this many vertices are worth a second thread.
+const PARALLEL_VERTS: usize = 50_000;
+
+/// Vertices sharing a position: snaps them to a fine grid and counts the
+/// shared cells.
+fn duplicate_verts(m: &MeshData, diag: f64) -> usize {
+    let cell = diag * 1e-6;
+    let mut cells: FastMap<(i64, i64, i64), u32> = fast_map(m.verts());
+    for i in 0..m.verts() {
+        let p = m.point(i);
+        *cells
+            .entry((
+                (p[0] / cell).round() as i64,
+                (p[1] / cell).round() as i64,
+                (p[2] / cell).round() as i64,
+            ))
+            .or_insert(0) += 1;
+    }
+    cells
+        .values()
+        .filter(|c| **c > 1)
+        .map(|c| *c as usize)
+        .sum()
+}
+
+fn analyze_split(m: &MeshData, parallel_from: usize) -> Analysis {
     let (nv, ne, nf) = (m.verts(), m.edge_count(), m.faces());
     let mut a = Analysis {
         verts: nv,
@@ -224,6 +253,25 @@ pub fn analyze(m: &MeshData) -> Analysis {
     }
     a.size = sub(max, min);
     let diag = len(a.size).max(1e-12);
+    if nv < parallel_from {
+        topology(m, diag, &mut a);
+        a.duplicate_verts = duplicate_verts(m, diag);
+    } else {
+        // Neither part reads what the other writes.
+        a.duplicate_verts = std::thread::scope(|s| {
+            let duplicates = s.spawn(|| duplicate_verts(m, diag));
+            topology(m, diag, &mut a);
+            duplicates
+                .join()
+                .unwrap_or_else(|p| std::panic::resume_unwind(p))
+        });
+    }
+    a
+}
+
+/// Everything about faces, edges and shells.
+fn topology(m: &MeshData, diag: f64, a: &mut Analysis) {
+    let (nv, ne, nf) = (m.verts(), m.edge_count(), m.faces());
 
     // Per edge: how many faces use it, and the direction the first one took.
     let mut edge_faces = vec![0u32; ne];
@@ -332,27 +380,7 @@ pub fn analyze(m: &MeshData) -> Analysis {
         .filter(|v| used[*v] && find(&mut parent, *v as u32) == *v as u32)
         .count();
 
-    // Duplicates: snap positions to a fine grid and count shared cells.
-    let cell = diag * 1e-6;
-    let mut cells: FastMap<(i64, i64, i64), u32> = fast_map(nv);
-    for i in 0..nv {
-        let p = m.point(i);
-        *cells
-            .entry((
-                (p[0] / cell).round() as i64,
-                (p[1] / cell).round() as i64,
-                (p[2] / cell).round() as i64,
-            ))
-            .or_insert(0) += 1;
-    }
-    a.duplicate_verts = cells
-        .values()
-        .filter(|c| **c > 1)
-        .map(|c| *c as usize)
-        .sum();
-
     a.closed = nf > 0 && a.boundary_edges == 0 && a.nonmanifold_edges == 0 && a.wire_edges == 0;
-    a
 }
 
 /// UV health of one layer, as reported by the uv audit.
@@ -1011,5 +1039,29 @@ mod tests {
         }
         let (u, v) = plane_basis([0.0, 0.0, 1.0]);
         assert!((u[0] - 1.0).abs() < 1e-9 && (v[1] - 1.0).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    /// The two-thread path reports exactly what the one-thread path does.
+    #[test]
+    fn analysis_is_the_same_on_one_thread_and_two() {
+        let mut m = MeshData::default();
+        for i in 0..3000u32 {
+            // Every third vertex repeats a position.
+            m.co.extend([(i / 3) as f32, (i % 7) as f32, 0.0]);
+        }
+        for f in 0..999i32 {
+            m.loop_start.push(f * 3);
+            m.loop_verts.extend([f * 3, f * 3 + 1, f * 3 + 2]);
+            m.loop_edges.extend([f * 3, f * 3 + 1, f * 3 + 2]);
+            for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                m.edges.extend([f * 3 + a, f * 3 + b]);
+            }
+        }
+        assert_eq!(analyze_split(&m, usize::MAX), analyze_split(&m, 0));
     }
 }
