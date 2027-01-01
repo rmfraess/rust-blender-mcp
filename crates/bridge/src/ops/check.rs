@@ -281,6 +281,9 @@ pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
     if a.profile == CheckProfile::Heavy {
         return crate::ops::heavy::run(py, a);
     }
+    if a.profile == CheckProfile::Rig {
+        return crate::ops::rig_check::run(py, a);
+    }
     let objects = targets(py, &a.objects)?;
     if objects.is_empty() {
         return Ok(Reply::text("No mesh objects to check."));

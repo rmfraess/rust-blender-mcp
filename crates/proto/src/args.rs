@@ -721,28 +721,35 @@ pub enum CheckProfile {
     /// instances (proxies counted unproxied), textures, duplicate meshes and
     /// images, coincident objects, subdivision, hidden heavy objects, memory.
     Heavy,
+    /// Skinned characters: constraints without their target or bone, vertices
+    /// without deform weight or with more than max_influences.
+    Rig,
 }
 
 /// What the bridge handler takes; the tool argument is the action in the merged struct.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CheckArgs {
-    /// Mesh objects to check. Default: all visible meshes.
+    /// Mesh objects to check. Default: all visible meshes (rig: all objects).
     #[serde(default)]
     pub objects: Vec<String>,
     #[serde(default)]
     pub profile: CheckProfile,
-    /// Check the mesh as exported, with modifiers applied (default true).
+    /// Check the mesh as exported, with modifiers applied (default true;
+    /// rig: false).
     #[serde(default)]
     pub evaluated: Option<bool>,
     /// Triangle budget per object, overriding the profile's (heavy: 100000).
     #[serde(default)]
     pub max_tris: Option<usize>,
-    /// For heavy: list length (default 20).
+    /// For heavy and rig: list length (default 20).
     #[serde(default)]
     pub top: Option<usize>,
     /// For heavy: report render subdivision above this (default 2).
     #[serde(default)]
     pub max_subdiv: Option<u32>,
+    /// For rig: most bones that may move one vertex (default 4).
+    #[serde(default)]
+    pub max_influences: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2214,7 +2221,7 @@ pub struct MeasureArgs {
     #[serde(default)]
     pub action: MeasureAction,
     /// Names or globs. Default for bounds and overlaps: all visible objects;
-    /// for check: all visible meshes.
+    /// for check: all visible meshes (rig: every object in the scene).
     #[serde(default)]
     pub objects: Vec<String>,
     /// For raycast, world space.
@@ -2260,21 +2267,26 @@ pub struct MeasureArgs {
     /// For placement: largest ground gap or sink in metres (default 0.01).
     #[serde(default)]
     pub tolerance: Option<f64>,
-    /// For check: what the result is for (general, game, print, scene, heavy).
+    /// For check: what the result is for (general, game, print, scene, heavy, rig).
     #[serde(default)]
     pub profile: CheckProfile,
-    /// For check: check the mesh as exported, with modifiers applied (default true).
+    /// For check: check the mesh as exported, with modifiers applied
+    /// (default true; rig: false).
     #[serde(default)]
     pub evaluated: Option<bool>,
     /// For check: triangle budget per object, overriding the profile's (heavy: 100000).
     #[serde(default)]
     pub max_tris: Option<usize>,
-    /// For check heavy: list length (default 20).
+    /// For check heavy and rig: list length (default 20).
     #[serde(default)]
     pub top: Option<usize>,
     /// For check heavy: report render subdivision above this (default 2).
     #[serde(default)]
     pub max_subdiv: Option<u32>,
+    /// For check rig: most bones that may move one vertex (default 4;
+    /// Unreal's default limit is 8).
+    #[serde(default)]
+    pub max_influences: Option<usize>,
     /// For bounds: most objects listed (default 200; a long reply also
     /// stops near 100 KB).
     #[serde(default)]
@@ -2293,6 +2305,7 @@ impl MeasureArgs {
             max_tris: self.max_tris,
             top: self.top,
             max_subdiv: self.max_subdiv,
+            max_influences: self.max_influences,
         }
     }
 }
@@ -2753,6 +2766,14 @@ mod tests {
         };
         assert_eq!(m.action, MeasureAction::Check);
         assert_eq!(m.to_check().profile, CheckProfile::Print);
+        assert!(!Op::Measure(m).mutates());
+        let Op::Measure(m) = op("check", json!({"profile": "rig", "max_influences": 8})) else {
+            panic!("check is a measure action now");
+        };
+        let c = m.to_check();
+        assert_eq!((c.profile, c.max_influences), (CheckProfile::Rig, Some(8)));
+        // Left out, the profile picks the mesh it reads.
+        assert_eq!(c.evaluated, None);
         assert!(!Op::Measure(m).mutates());
 
         let Op::MeshEdit(e) = op("mesh_set", json!({"object": "Quad", "verts": [[0, 0, 0]]}))

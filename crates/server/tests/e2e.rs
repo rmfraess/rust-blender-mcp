@@ -1474,6 +1474,498 @@ fn check_objects_accept_names_and_globs() {
     mcp.ok("session", json!({"action": "close"}));
 }
 
+/// Helpers for the rig check fixtures: rig() makes an armature (bones ending
+/// in ! do not deform), skin() a mesh of loose vertices with the given
+/// {group: weight} each, con() a constraint.
+const RIG_FIXTURE: &str = r#"
+import bmesh, bpy
+def add(name, data):
+    o = D.objects.new(name, data)
+    C.scene.collection.objects.link(o)
+    return o
+def mode(o, m):
+    C.view_layer.objects.active = o
+    bpy.ops.object.mode_set(mode=m)
+def rig(name, *bones):
+    o = add(name, D.armatures.new(name))
+    mode(o, 'EDIT')
+    for b in bones:
+        e = o.data.edit_bones.new(b.rstrip('!'))
+        e.tail, e.use_deform = (0, 0, 1), not b.endswith('!')
+    mode(o, 'OBJECT')
+    return o
+def skin(name, verts, *rigs):
+    me = D.meshes.new(name)
+    me.from_pydata([(i, 0, 0) for i in range(len(verts))], [], [])
+    o = add(name, me)
+    for i, weights in enumerate(verts):
+        for g, w in weights.items():
+            (o.vertex_groups.get(g) or o.vertex_groups.new(name=g)).add([i], w, 'REPLACE')
+    for r in rigs:
+        o.modifiers.new('Armature', 'ARMATURE').object = r
+    return o
+def con(owner, kind, name, **values):
+    c = owner.constraints.new(kind)
+    c.name = name
+    for k, v in values.items():
+        setattr(c, k, v)
+    return c
+"#;
+
+/// A headless Blender with an empty scene, and the script run in it.
+fn rig_scene(code: &str) -> Mcp {
+    let mut mcp = Mcp::start_with(&["--exec", "full"]);
+    mcp.ok(
+        "session",
+        json!({"action": "launch", "headless": true, "factory_startup": true}),
+    );
+    mcp.ok("file", json!({"action": "new", "empty": true}));
+    rig_exec(&mut mcp, code, false);
+    mcp
+}
+
+fn rig_exec(mcp: &mut Mcp, code: &str, read_only: bool) -> String {
+    let code = format!("{RIG_FIXTURE}\n{code}");
+    mcp.ok("exec", json!({"code": code, "read_only": read_only}))
+        .text
+}
+
+/// The data of a rig check, and the lines between its first and its last.
+fn rig_check(mcp: &mut Mcp, mut args: Value) -> (Value, Vec<String>) {
+    args["action"] = json!("check");
+    args["profile"] = json!("rig");
+    let out = mcp.ok("measure", args);
+    let lines = out.text.lines().filter_map(|l| l.strip_prefix("  "));
+    (out.data, lines.map(str::to_owned).collect())
+}
+
+/// The rig profile names every constraint that lacks its target, bone or
+/// vertex group, and leaves the healthy twins (ok_) alone.
+#[test]
+#[ignore = "needs Blender installed"]
+fn check_rig_finds_broken_constraints() {
+    let mut mcp = rig_scene("");
+    let nothing = ["Nothing was checked: no constraints and no skinned meshes here."];
+    for (code, objects) in [("", 0), ("add('Lone', None)", 1)] {
+        rig_exec(&mut mcp, code, false);
+        let (data, lines) = rig_check(&mut mcp, json!({}));
+        assert_eq!(lines, nothing);
+        assert_eq!(data["checked"], false);
+        assert_eq!(data["totals"]["objects"], objects);
+    }
+
+    rig_exec(
+        &mut mcp,
+        r#"
+r = rig('Rig', 'A', 'B')
+m = skin('Cloth', [{'Pin': 1}])
+e = add('Empty', None)
+cage = add('Cage', D.lattices.new('Cage'))
+cage.vertex_groups.new(name='Pin')
+b = r.pose.bones['B']
+def slots(name, *targets):
+    c = con(b, 'ARMATURE', name)
+    for target, bone in targets:
+        s = c.targets.new()
+        s.target, s.subtarget = target, bone
+con(b, 'COPY_LOCATION', 'target')
+con(b, 'SPLINE_IK', 'curve')
+for target, good in ((r, 'A'), (m, 'Pin'), (cage, 'Pin')):
+    con(b, 'COPY_LOCATION', 'ok_name', target=target, subtarget=good)
+    con(b, 'COPY_LOCATION', 'name', target=target, subtarget='Ghost')
+con(b, 'COPY_LOCATION', 'ok_armature_itself', target=r)
+# Blender ignores the name on a target without bones or groups.
+con(b, 'COPY_LOCATION', 'ok_ignored', target=e, subtarget='Ghost')
+con(b, 'IK', 'ok_no_pole', target=e)
+con(b, 'IK', 'ok_pole', target=e, pole_target=r, pole_subtarget='A')
+con(b, 'IK', 'pole', target=e, pole_target=r, pole_subtarget='Ghost')
+space = dict(target=e, space_object=r, space_subtarget='Ghost')
+con(b, 'COPY_ROTATION', 'ok_unused_space', **space)
+con(b, 'COPY_ROTATION', 'space', target_space='CUSTOM', **space)
+con(b, 'COPY_ROTATION', 'ok_space', target_space='CUSTOM', **{**space, 'space_subtarget': 'A'})
+con(b, 'LIMIT_LOCATION', 'space_object', owner_space='CUSTOM')
+slots('ok_slots', (r, 'A'))
+slots('no_slots')
+slots('slots', (r, 'A'), (None, 'A'), (r, 'Ghost'), (r, ''))
+for kind in ('PIVOT', 'LIMIT_ROTATION', 'MAINTAIN_VOLUME', 'FOLLOW_TRACK', 'CAMERA_SOLVER', 'OBJECT_SOLVER', 'TRANSFORM_CACHE'):
+    con(b, kind, 'ok_' + kind)
+con(b, 'PIVOT', 'pivot', target=r, subtarget='Ghost')
+# With an evaluation time of its own, an action needs and reads no target.
+con(b, 'ACTION', 'ok_timed', use_eval_time=True)
+con(b, 'ACTION', 'ok_timed_bone', use_eval_time=True, target=r, subtarget='Ghost')
+con(b, 'ACTION', 'untimed')
+con(e, 'TRACK_TO', 'muted', mute=True)
+con(e, 'TRACK_TO', 'idle', influence=0)
+con(e, 'TRACK_TO', 'ok_muted', target=r, mute=True)
+con(e, 'TRACK_TO', 'object')
+"#,
+        false,
+    );
+    let expected = [
+        "ERROR Rig, bone 'B', constraint 'target' (COPY_LOCATION): no target",
+        "ERROR Rig, bone 'B', constraint 'curve' (SPLINE_IK): no target",
+        "ERROR Rig, bone 'B', constraint 'name' (COPY_LOCATION): no bone 'Ghost' in 'Rig'",
+        "ERROR Rig, bone 'B', constraint 'name.001' (COPY_LOCATION): no vertex group 'Ghost' in 'Cloth'",
+        "ERROR Rig, bone 'B', constraint 'name.002' (COPY_LOCATION): no vertex group 'Ghost' in 'Cage'",
+        "ERROR Rig, bone 'B', constraint 'pole' (IK): pole target: no bone 'Ghost' in 'Rig'",
+        "ERROR Rig, bone 'B', constraint 'space' (COPY_ROTATION): custom space: no bone 'Ghost' in 'Rig'",
+        "ERROR Rig, bone 'B', constraint 'space_object' (LIMIT_LOCATION): custom space: no object",
+        "ERROR Rig, bone 'B', constraint 'no_slots' (ARMATURE): no targets",
+        "ERROR Rig, bone 'B', constraint 'slots' (ARMATURE): target 2: no armature; target 3: no bone 'Ghost' in 'Rig'; target 4: no bone set",
+        "ERROR Rig, bone 'B', constraint 'pivot' (PIVOT): no bone 'Ghost' in 'Rig'",
+        "ERROR Rig, bone 'B', constraint 'untimed' (ACTION): no target",
+        "ERROR Empty, constraint 'object' (TRACK_TO): no target",
+        "WARN  Empty, constraint 'muted' (TRACK_TO, muted): no target",
+        "WARN  Empty, constraint 'idle' (TRACK_TO, influence 0): no target",
+        "info  Cloth: weights not checked, no Armature modifier",
+    ];
+    let (data, lines) = rig_check(&mut mcp, json!({}));
+    assert_eq!(lines, expected);
+    assert_eq!(
+        data["constraints"][13],
+        json!({"object": "Empty", "bone": null, "constraint": "muted", "type": "TRACK_TO",
+               "state": "muted", "severity": "warning", "problems": ["no target"]})
+    );
+    let totals = &data["totals"];
+    assert_eq!(
+        (&totals["constraints"], &totals["broken_constraints"]),
+        (&json!(35), &json!(15))
+    );
+    assert_eq!(
+        (&totals["errors"], &totals["warnings"]),
+        (&json!(13), &json!(2))
+    );
+
+    // A short list keeps the errors and the totals, and says that it is short.
+    let (short, lines) = rig_check(&mut mcp, json!({"top": 13}));
+    assert_eq!(lines[..13], expected[..13]);
+    assert_eq!(
+        lines[14],
+        "list shortened: shows 13 of 15 constraints; the totals count all"
+    );
+    assert_eq!(&short["totals"], totals);
+    assert_eq!(short["shortened"], json!(["constraints"]));
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+/// The rig profile counts vertices without deform weights and with too many,
+/// by the deform bones of the armatures that move the mesh.
+#[test]
+#[ignore = "needs Blender installed"]
+fn check_rig_counts_weights() {
+    let mut mcp = rig_scene(
+        r#"
+r = rig('Rig', 'A', 'B', 'C', 'D', 'E', 'Helper!')
+con(r.pose.bones['A'], 'COPY_LOCATION', 'fine', target=r, subtarget='B')
+skin('Clean', [{'A': .25, 'B': .25, 'C': .25, 'D': .25}, {'A': 1}], r)
+"#,
+    );
+    let (clean, lines) = rig_check(&mut mcp, json!({}));
+    assert_eq!(lines, ["ok"]);
+    assert_eq!(clean["checked"], true);
+    assert_eq!(
+        clean["totals"],
+        json!({"objects": 2, "constraints": 1, "broken_constraints": 0, "meshes": 1,
+               "vertices": 2, "unweighted": 0, "over_limit": 0, "skipped_meshes": 0,
+               "errors": 0, "warnings": 0})
+    );
+
+    rig_exec(
+        &mut mcp,
+        r#"
+r, r2 = D.objects['Rig'], rig('Rig2', 'X')
+four = {'A': .25, 'B': .25, 'C': .25, 'D': .25}
+skin('Limit', [four, {**four, 'E': .1}, {**four, 'E': 0}, {**four, 'Helper': 1, 'Typo': 1}], r)
+skin('Bare', [{'A': 1}, {}, {'A': 0}, {'Helper': 1}, {'Typo': 1}], r)
+skin('NoGroups', [{}] * 30, r)
+skin('Two', [{'A': 1}, {'X': 1}, {'A': .5, 'X': .5}], r, r2)
+# One of the two switches is enough to count.
+skin('RenderOnly', [{}], r).modifiers[0].show_viewport = False
+for name, armature in (('Off', r), ('OffNoRig', None)):
+    off = skin(name, [{}], armature).modifiers[0]
+    off.show_viewport = off.show_render = False
+skin('Envelope', [{}], r).modifiers[0].use_vertex_groups = False
+skin('NoRig', [{}], None)
+skin('NoVerts', [], r)
+sword = skin('Sword', [{}])
+sword.parent, sword.parent_type, sword.parent_bone = r, 'BONE', 'A'
+skin('Hidden', [{}], r).hide_viewport = True
+"#,
+        false,
+    );
+    let (data, lines) = rig_check(&mut mcp, json!({}));
+    assert_eq!(
+        lines,
+        [
+            "WARN  NoRig: modifier 'Armature' has no armature",
+            "ERROR Bare: 4 of 5 vertices without deform weight (2 only in groups of no deform bone); vertices 1, 2, 3, 4",
+            "ERROR NoGroups: 30 of 30 vertices without deform weight; first 20: 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19",
+            "ERROR RenderOnly: 1 of 1 vertices without deform weight; vertices 0",
+            "ERROR Hidden: 1 of 1 vertices without deform weight; vertices 0",
+            "WARN  Limit: 1 of 4 vertices over 4 influences (up to 5); vertices 1",
+            "info  Off: weights not checked, its Armature modifier is off",
+            "info  OffNoRig: weights not checked, its Armature modifier is off",
+            "info  Envelope: weights not checked, its Armature modifier uses no vertex groups",
+            "info  NoRig: weights not checked, its Armature modifier has no armature",
+            "info  NoVerts: weights not checked, no vertices",
+            "info  Sword: weights not checked, parented to bone 'A' of 'Rig'",
+        ]
+    );
+    assert_eq!(
+        data["meshes"][0],
+        json!({"object": "Bare", "armatures": ["Rig"], "vertices": 5, "unweighted": 4,
+               "unweighted_in_other_groups": 2, "unweighted_sample": [1, 2, 3, 4],
+               "over_limit": 0, "over_limit_sample": [], "most_influences": 1})
+    );
+    assert_eq!(
+        data["totals"],
+        json!({"objects": 15, "constraints": 1, "broken_constraints": 0, "meshes": 7,
+               "vertices": 46, "unweighted": 36, "over_limit": 1, "skipped_meshes": 6,
+               "errors": 4, "warnings": 2})
+    );
+    let (short, _) = rig_check(&mut mcp, json!({"top": 2}));
+    assert_eq!(short["totals"], data["totals"]);
+    assert_eq!(short["shortened"], json!(["meshes", "skipped_meshes"]));
+    assert_eq!(short["meshes"][1]["unweighted_sample"], json!([0, 1]));
+
+    for (limit, expected) in [
+        (5, "ok"),
+        (
+            3,
+            "WARN  Limit: 4 of 4 vertices over 3 influences (up to 5); first 1: 0",
+        ),
+    ] {
+        let args = json!({"objects": ["lim*"], "max_influences": limit, "top": 1});
+        assert_eq!(rig_check(&mut mcp, args).1, [expected]);
+    }
+    let zero = mcp.call(
+        "measure",
+        json!({"action": "check", "profile": "rig", "max_influences": 0}),
+    );
+    assert!(
+        zero.error && zero.text.contains("max_influences must be at least 1"),
+        "{}",
+        zero.text
+    );
+
+    // Evaluated, a mesh has the vertices its modifiers add; Blender does not
+    // evaluate an object that is off in the viewport.
+    rig_exec(
+        &mut mcp,
+        "D.objects['Bare'].modifiers.new('Mirror', 'MIRROR').use_mirror_merge = False",
+        false,
+    );
+    for (evaluated, vertices, as_base) in [(false, 6, json!([])), (true, 11, json!(["Hidden"]))] {
+        let (data, lines) = rig_check(
+            &mut mcp,
+            json!({"objects": ["Bare", "Hidden"], "evaluated": evaluated}),
+        );
+        let note = "info  Hidden: not evaluated in this view layer, so its base mesh was read";
+        assert_eq!(lines.iter().any(|l| l == note), evaluated, "{lines:?}");
+        assert_eq!(data["totals"]["vertices"], vertices);
+        assert_eq!(data["read_as_base"], as_base);
+    }
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+/// A linked armature that is gone from its library leaves an empty placeholder:
+/// the mesh that needs it is skipped with a warning, the others are checked.
+#[test]
+#[ignore = "needs Blender installed"]
+fn check_rig_survives_a_missing_library() {
+    let dir = TestDir::new("rig_library");
+    let (lib, main) = (dir.0.join("lib.blend"), dir.0.join("main.blend"));
+    let mut mcp = rig_scene(&format!(
+        "lib = {}\n{}",
+        json!(lib),
+        r#"
+r = rig('Linked', 'A')
+D.libraries.write(lib, {r})
+D.batch_remove([r, r.data])
+with D.libraries.load(lib, link=True) as (src, dst):
+    dst.objects = src.objects
+C.scene.collection.objects.link(dst.objects[0])
+skin('Lost', [{'A': 1}], dst.objects[0])
+skin('Fine', [{'A': 1}, {}], rig('Rig', 'A'))
+"#
+    ));
+    mcp.ok("file", json!({"action": "save_as", "path": main}));
+    std::fs::remove_file(&lib).unwrap();
+    mcp.ok("file", json!({"action": "open", "path": main}));
+    let (data, lines) = rig_check(&mut mcp, json!({}));
+    assert_eq!(
+        lines,
+        [
+            "WARN  Lost: modifier 'Armature' has a missing armature, 'Linked'",
+            "ERROR Fine: 1 of 2 vertices without deform weight; vertices 1",
+            "info  Lost: weights not checked, its Armature modifier has a missing armature, 'Linked'",
+        ]
+    );
+    assert_eq!(data["totals"]["meshes"], 1);
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+/// In Edit Mode the rig profile reads the live weights and bones, and leaves
+/// mesh, mode, selection and revision as they are, on a read-only server and
+/// as a batch step too.
+#[test]
+#[ignore = "needs Blender installed"]
+fn check_rig_reads_edit_mode_without_a_trace() {
+    let mut mcp = rig_scene(
+        r#"
+r = rig('Rig', 'A')
+o = skin('Body', [{'A': 1}, {}, {}], r)
+add('Twin', o.data).modifiers.new('Armature', 'ARMATURE').object = r
+con(add('Empty', None), 'COPY_LOCATION', 'new', target=r, subtarget='New')
+mode(o, 'EDIT')
+bm = bpy.app.driver_namespace['bm'] = bmesh.from_edit_mesh(o.data)
+bm.verts.ensure_lookup_table()
+bm.verts[1][bm.verts.layers.deform.verify()][0] = 1
+"#,
+    );
+    let state = r#"
+import os
+o = D.objects['Body']
+print('STATE', [len(v.groups) for v in o.data.vertices], o.mode, C.view_layer.objects.active.name,
+      [x.name for x in C.selected_objects], len(D.meshes), bpy.app.driver_namespace['bm'].is_valid, 'PID', os.getpid(), '.')"#;
+    let trace = |mcp: &mut Mcp| {
+        let info = mcp.ok("file", json!({})).data;
+        let text = rig_exec(mcp, state, true);
+        format!("{text} {} {}", info["revision"], info["unsaved_changes"])
+    };
+    let before = trace(&mut mcp);
+    assert!(before.contains("STATE [1, 0, 0] EDIT Body"), "{before}");
+    let pid = before.split_once("PID ").unwrap().1;
+    let mut ro = Mcp::start_with(&["--read-only", "--pid", pid.split_once(' ').unwrap().0]);
+    for evaluated in [false, true] {
+        let (data, lines) = rig_check(&mut ro, json!({"evaluated": evaluated}));
+        assert!(lines[0].ends_with("no bone 'New' in 'Rig'"), "{lines:?}");
+        for mesh in [0, 1] {
+            assert_eq!(data["meshes"][mesh]["unweighted_sample"], json!([2]));
+        }
+        let step = json!({"op": "measure", "args": {"action": "check", "profile": "rig", "evaluated": evaluated}});
+        let batch = ro.ok("batch", json!({"steps": [step]}));
+        assert!(batch.text.contains("only read"), "{}", batch.text);
+        assert!(batch.text.contains(&lines[0]), "{}", batch.text);
+        assert_eq!(trace(&mut mcp), before);
+    }
+
+    // Blender renames vertex groups along with a bone, but the armature keeps
+    // its old bones until Edit Mode ends.
+    rig_exec(
+        &mut mcp,
+        r#"
+mode(D.objects['Body'], 'OBJECT')
+r = D.objects['Rig']
+mode(r, 'EDIT')
+r.data.edit_bones['A'].name = 'Renamed'
+r.data.edit_bones.new('New').tail = (0, 0, 1)
+"#,
+        false,
+    );
+    let (data, _) = rig_check(&mut mcp, json!({}));
+    assert_eq!(data["totals"]["unweighted"], 2);
+    assert_eq!(data["totals"]["broken_constraints"], 0);
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+/// A cancel during the rig check ends the call as cancelled and frees the
+/// mesh copy, whether its exception arrives in the scan or only its flag is
+/// left.
+#[test]
+#[ignore = "needs Blender installed"]
+fn a_cancel_stops_the_rig_check() {
+    let dir = TestDir::new("rig_cancel");
+    let held = dir.0.join("held");
+    let mut mcp =
+        rig_scene("r = rig('Rig', 'A')\nskin('One', [{'A': 1}], r)\nskin('Two', [{'A': 1}], r)");
+    // A mesh copy whose vertices never end, or end once the exception is lost.
+    let arm = format!(
+        "held = {}\n{}",
+        json!(held),
+        r#"
+import os, time
+real, log = bmesh.new, []
+bpy.app.driver_namespace['rig'] = real, log
+class Verts:
+    def __init__(self, bm):
+        self.verts, self.layers = bm.verts, bm.verts.layers
+    def __len__(self):
+        return len(self.verts)
+    def __iter__(self):
+        if how == 'unasked':
+            raise KeyboardInterrupt
+        os.mkdir(held)
+        v = next(iter(self.verts))
+        try:
+            while True:
+                time.sleep(0.001)
+                yield v
+        except KeyboardInterrupt:
+            if how == 'raised':
+                raise
+class Copy:
+    def __init__(self):
+        self.bm = real()
+        self.from_mesh, self.verts = self.bm.from_mesh, Verts(self.bm)
+    def free(self):
+        self.bm.free()
+        log.append('freed')
+def new():
+    log.append('new')
+    if log.count('new') == at:
+        return Copy()
+    return real()
+bmesh.new = new
+"#
+    );
+    for (how, at) in [("raised", 1), ("lost", 1), ("lost", 2)] {
+        let _ = std::fs::remove_dir(&held);
+        rig_exec(&mut mcp, &format!("how, at = '{how}', {at}\n{arm}"), true);
+        let id = mcp.next;
+        mcp.next += 1;
+        mcp.send(&json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "measure", "arguments": {"action": "check", "profile": "rig"}}
+        }));
+        let sent = Instant::now();
+        while !held.exists() {
+            let reply = mcp.replies.try_recv();
+            assert!(
+                reply.is_err() && sent.elapsed() < Duration::from_secs(60),
+                "{how} at {at}: not reached: {reply:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        mcp.send(&json!({
+            "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}
+        }));
+        // The client gets no reply to a call it cancelled: the history has it.
+        let seen = rig_exec(
+            &mut mcp,
+            "import sys\nbmesh.new, log = bpy.app.driver_namespace['rig']\n\
+             bridge = next(m for n, m in sys.modules.items() if 'bmcp' in n and hasattr(m, 'clear_history'))\n\
+             print('SEEN', bridge.history()[0][1:3], log)",
+            true,
+        );
+        let news = vec!["'new'"; at].join(", ");
+        assert!(
+            seen.contains(&format!("SEEN ('measure', 'cancelled') [{news}, 'freed']")),
+            "{how} at {at}: {seen}"
+        );
+    }
+    // The same exception without a client cancel, to read the reply.
+    rig_exec(&mut mcp, &format!("how, at = 'unasked', 2\n{arm}"), true);
+    let out = mcp.call("measure", json!({"action": "check", "profile": "rig"}));
+    assert!(out.error, "{}", out.text);
+    assert!(
+        out.text.starts_with("Cancelled: interrupted"),
+        "{}",
+        out.text
+    );
+    mcp.ok("session", json!({"action": "close"}));
+}
+
 #[test]
 #[ignore = "needs Blender installed"]
 fn check_scene_profile_detects_missing_textures_and_visibility_mismatch() {

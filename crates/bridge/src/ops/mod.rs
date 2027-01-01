@@ -35,6 +35,7 @@ pub mod render;
 pub mod render_cfg;
 pub mod render_passes;
 pub mod render_pose;
+pub mod rig_check;
 pub mod scatter;
 pub mod scene;
 pub mod scene_inventory;
