@@ -1474,6 +1474,448 @@ fn check_objects_accept_names_and_globs() {
     mcp.ok("session", json!({"action": "close"}));
 }
 
+/// Helpers for the weight transfer: rig() makes an armature, tube() a mesh
+/// around the X axis from 0 to 1 in world space, whatever its `matrix`, with
+/// the weights {group: weight} that `weights` gives for an x. W() reads the
+/// weights of deform bones, digest() all that a call could change.
+const CLOTH_FIXTURE: &str = r#"
+import bpy, hashlib, math
+from mathutils import Matrix, Vector
+BONES = 'ABCDEF'
+def add(name, data):
+    o = D.objects.new(name, data)
+    C.scene.collection.objects.link(o)
+    return o
+def mode(o, m):
+    C.view_layer.objects.active = o
+    bpy.ops.object.mode_set(mode=m)
+def rig(name):
+    o = add(name, D.armatures.new(name))
+    mode(o, 'EDIT')
+    for b in BONES + '!':
+        e = o.data.edit_bones.new(b)
+        e.tail, e.use_deform = (0, 0, 1), b != '!'
+    mode(o, 'OBJECT')
+    return o
+def tube(name, radius, weights=None, rig=None, matrix=Matrix(), rings=21, seams=()):
+    at, faces = [], []
+    for ring in range(rings):
+        # A ring at a seam is there twice: nothing joins its two sides.
+        for copy in range(2 if ring in seams else 1):
+            if ring and not copy:
+                k = len(at)
+                faces += [(k - 16 + j, k - 16 + (j + 1) % 16, k + (j + 1) % 16, k + j) for j in range(16)]
+            at += [(ring / (rings - 1), radius * math.cos(j * math.pi / 8), radius * math.sin(j * math.pi / 8)) for j in range(16)]
+    me = D.meshes.new(name)
+    me.from_pydata([matrix.inverted() @ Vector(p) for p in at], [], faces)
+    o = add(name, me)
+    o.matrix_world = matrix
+    C.view_layer.update()
+    for i, p in enumerate(at if weights else []):
+        for g, w in weights(p[0]).items():
+            (o.vertex_groups.get(g) or o.vertex_groups.new(name=g)).add([i], w, 'REPLACE')
+    if rig:
+        o.modifiers.new('Armature', 'ARMATURE').object = rig
+    return o
+ramp = lambda x: {'A': 1 - x, 'B': x}
+step = lambda x: {'A': 1} if x < 0.49 else {'B': 1}
+def W(name):
+    o = D.objects[name]
+    return [{o.vertex_groups[g.group].name: g.weight for g in v.groups if o.vertex_groups[g.group].name in BONES} for v in o.data.vertices]
+X = lambda name: [(D.objects[name].matrix_world @ v.co).x for v in D.objects[name].data.vertices]
+def valid(name, limit):
+    return all(all(math.isfinite(w) and w >= 0 for w in v.values()) and abs(sum(v.values()) - 1) <= 1e-5
+               and 1 <= sum(w > 0 for w in v.values()) <= limit for v in W(name))
+apart = lambda v, w: max(abs(a.get(b, 0) - c.get(b, 0)) for a, c in zip(v, w, strict=True) for b in BONES)
+steepest = lambda name, w: max(apart([w[a]], [w[b]]) for a, b in (e.vertices for e in D.objects[name].data.edges))
+def digest(*names):
+    what = [C.mode, str(C.view_layer.objects.active), sorted(o.name for o in C.selected_objects)]
+    for o in sorted((o for o in D.objects if not names or o.name in names), key=lambda o: o.name):
+        what += [o.name, [list(r) for r in o.matrix_world], [(m.name, m.type, str(getattr(m, 'object', None))) for m in o.modifiers]]
+        if o.type == 'MESH':
+            what += [o.data.name, [(g.name, g.lock_weight) for g in o.vertex_groups],
+                     [(*v.co, *((g.group, g.weight) for g in v.groups)) for v in o.data.vertices]]
+    return hashlib.sha256(repr(what).encode()).hexdigest()
+"#;
+
+/// A headless Blender with a rig, a body with `weights` and the script run.
+fn cloth_scene(weights: &str, code: &str) -> Mcp {
+    let mut mcp = Mcp::start_with(&["--exec", "full"]);
+    let launch = json!({"action": "launch", "headless": true, "factory_startup": true});
+    mcp.ok("session", launch);
+    mcp.ok("file", json!({"action": "new", "empty": true}));
+    let code = format!("r = rig('Rig')\ntube('Body', .1, {weights}, r)\n{code}");
+    cloth(&mut mcp, &code);
+    mcp
+}
+
+/// What the script printed after "SEE", with the helpers in reach.
+fn cloth(mcp: &mut Mcp, code: &str) -> String {
+    let code = format!("{CLOTH_FIXTURE}\n{code}");
+    let text = mcp.ok("exec", json!({"code": code})).text;
+    let seen = text.lines().find_map(|l| l.strip_prefix("SEE "));
+    seen.unwrap_or_default().to_string()
+}
+
+/// The arguments of a transfer from Body.
+fn fit(objects: &[&str], options: Value) -> Value {
+    json!({"action": "transfer_weights", "objects": objects, "surface": ["Body"], "options": options})
+}
+
+/// Garments get the weights of the nearest body surface, whatever the
+/// transforms, at most max_influences deform bones per vertex. Other groups,
+/// the body, the mode and the selection stay.
+#[test]
+#[ignore = "needs Blender installed"]
+fn transfer_weights_copies_the_nearest_body_weights() {
+    let mut mcp = cloth_scene(
+        "ramp",
+        r#"
+turned = Matrix.LocRotScale(Vector((3, -2, 1)), Matrix.Rotation(1, 3, (1, 2, 3)), Vector((-2, .5, 7)))
+D.objects['Body'].name = 'Plain'
+tube('Body', .1, ramp, r, Matrix.Scale(.01, 4))
+tube('Near', .12, rings=34)
+tube('Turned', .12, matrix=turned, rings=34)
+pinned = tube('Pinned', .12, lambda x: {'Pin': x, '!': 1, 'Mask': .5}, r, rings=34)
+pinned.select_set(True)
+mode(pinned, 'OBJECT')
+"#,
+    );
+    let see = "print('SEE', digest('Body', 'Plain', 'Rig'))";
+    let before = cloth(&mut mcp, see);
+    let raw = json!({"smooth_steps": 0, "max_influences": 2});
+    let out = mcp.ok("object", fit(&["Near", "Turned", "Pinned"], raw));
+    assert_eq!(cloth(&mut mcp, see), before);
+    // The ramp is known at every x, so the copy is too.
+    let seen = cloth(
+        &mut mcp,
+        r#"
+o = D.objects['Pinned']
+others = [{o.vertex_groups[g.group].name: round(g.weight, 4) for g in v.groups if o.vertex_groups[g.group].name not in BONES} for v in o.data.vertices]
+kept = others == [{'Pin': round(x, 4), '!': 1, 'Mask': .5} for x in X('Pinned')]
+print('SEE', [(valid(n, 2), apart(W(n), [ramp(x) for x in X(n)]) < 1e-3, [(m.type, m.object.name) for m in D.objects[n].modifiers]) for n in ('Near', 'Turned', 'Pinned')], kept)"#,
+    );
+    let one = "(True, True, [('ARMATURE', 'Rig')])";
+    assert_eq!(seen, format!("[{one}, {one}, {one}] True"));
+    let near = "\n  Near: 544 vertices, 2 bones of 'Rig', 0.02 to 0.02 m from 'Body', added an Armature modifier\n";
+    assert!(out.text.contains(near), "{}", out.text);
+    assert!(out.text.contains("skirts, wide sleeves, cloaks"));
+    let rows = &out.data["garments"];
+    assert_eq!(rows[0]["most_influences"], 2, "{rows}");
+    assert_eq!(rows[2]["modifier_added"], false, "{rows}");
+
+    // A body of one very thin triangle: the copy is still the ramp.
+    let sliver = r#"
+D.objects['Body'].name = 'Tube'
+me = D.meshes.new('Thin')
+me.from_pydata([(.5, 1e-7, .3), (0, 0, .1), (1, 0, .5)], [], [(0, 1, 2)])
+o = add('Body', me)
+for i, v in enumerate(me.vertices):
+    for b, w in ramp(v.co.x).items():
+        (o.vertex_groups.get(b) or o.vertex_groups.new(name=b)).add([i], w, 'REPLACE')
+o.modifiers.new('Armature', 'ARMATURE').object = D.objects['Rig']
+me = D.meshes.new('Line')
+me.from_pydata([(k / 50, 0, .1 + k * .008) for k in range(51)], [], [])
+add('Line', me)"#;
+    cloth(&mut mcp, sliver);
+    mcp.ok("object", fit(&["Line"], json!({"smooth_steps": 0})));
+    let code = "print('SEE', apart(W('Line'), [ramp(x) for x in X('Line')]) < 2e-3)";
+    assert_eq!(cloth(&mut mcp, code), "True");
+
+    // Six bones on every vertex: the limit keeps the strongest.
+    cloth(
+        &mut mcp,
+        "D.objects['Body'].name = 'Ramp'\ntube('Body', .1, lambda x: {b: (k + 1) / 21 for k, b in enumerate(BONES)}, D.objects['Rig'])",
+    );
+    for (limit, kept) in [(1, "F"), (4, "CDEF"), (8, "ABCDEF")] {
+        let mut args = fit(&["Near", "Pinned"], json!({"overwrite": true}));
+        // Four is the default.
+        if limit != 4 {
+            args["options"]["max_influences"] = json!(limit);
+        }
+        mcp.ok("object", args);
+        let code = format!(
+            "print('SEE', [(valid(n, {limit}), {{''.join(sorted(v)) for v in W(n)}}, len(D.objects[n].modifiers)) for n in ('Near', 'Pinned')])"
+        );
+        let one = format!("(True, {{'{kept}'}}, 1)");
+        assert_eq!(cloth(&mut mcp, &code), format!("[{one}, {one}]"));
+    }
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+/// Smoothing spreads a hard change of the body's weights like Blender's own
+/// operator does, and over seams: vertices at one place stay together.
+#[test]
+#[ignore = "needs Blender installed"]
+fn transfer_weights_smooths_across_seams() {
+    let mut mcp = cloth_scene(
+        "step",
+        "for n in ('Raw', 'Whole', 'Blender'): tube(n, .12)\ntube('Split', .12, seams=(8, 10, 11))",
+    );
+    let raw = json!({"smooth_steps": 0});
+    mcp.ok("object", fit(&["Raw", "Blender"], raw));
+    // Modifiers that are not read are named, those that are off are not.
+    cloth(
+        &mut mcp,
+        "for n in ('Body', 'Split'):\n    o = D.objects[n]\n    o.modifiers.new('Geo', 'NODES')\n    m = o.modifiers.new('Off', 'SMOOTH')\n    m.show_viewport = m.show_render = False",
+    );
+    let out = mcp.ok("object", fit(&["Whole", "Split"], json!({})));
+    assert_eq!(out.data["smooth_steps"], 10, "{}", out.data);
+    assert_eq!(out.data["body_modifiers_not_read"], json!(["Geo"]));
+    assert_eq!(
+        out.data["garments"][1]["modifiers_not_read"],
+        json!(["Geo"])
+    );
+    assert_eq!(
+        out.text.matches("read without modifiers Geo\n").count(),
+        2,
+        "{}",
+        out.text
+    );
+    let seen = cloth(
+        &mut mcp,
+        r#"
+b = D.objects['Blender']
+mode(b, 'WEIGHT_PAINT')
+bpy.ops.object.vertex_group_smooth(group_select_mode='ALL', factor=.5, repeat=10)
+mode(b, 'OBJECT')
+place = lambda n: [tuple(round(c, 4) for c in v.co) for v in D.objects[n].data.vertices]
+whole = dict(zip(place('Whole'), W('Whole')))
+print('SEE', steepest('Raw', W('Raw')) > .99, steepest('Whole', W('Whole')) < .3, valid('Whole', 4), valid('Split', 4),
+      apart(W('Whole'), W('Blender')) < 1e-3, apart(W('Split'), [whole[p] for p in place('Split')]) < 1e-5)"#,
+    );
+    assert_eq!(seen, "True True True True True True");
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+/// Each refusal says what is wrong and changes nothing; the same scene
+/// without the fault passes.
+#[test]
+#[ignore = "needs Blender installed"]
+fn transfer_weights_refuses_what_it_cannot_do_right() {
+    let dir = TestDir::new("cloth_library");
+    let lib = json!(dir.0.join("lib.blend"));
+    let setup = "rig('Rig2')\ntube('Coat', .12)\nadd('Empty', None)";
+    let mut mcp = cloth_scene("ramp", setup);
+    let base = fit(&["Coat"], json!({}));
+    let with = |objects: &[&str], key: &str, value: Value| {
+        let mut args = fit(objects, json!({}));
+        args[key] = value;
+        args
+    };
+    let linked = format!(
+        "D.libraries.write({lib}, {{coat}})\nD.objects.remove(coat)\nwith D.libraries.load({lib}, link=True) as (src, dst):\n    dst.objects = ['Coat']\nC.scene.collection.objects.link(dst.objects[0])"
+    );
+    // The fault, what takes it back, the call and its refusal.
+    #[rustfmt::skip]
+    let cases = [
+        ("", "", with(&["Coat"], "surface", json!([])), "the one body"),
+        ("", "", with(&["Coat"], "surface", json!(["Body", "Coat"])), "the one body"),
+        ("", "", with(&["Coat"], "surface", json!(["Coat"])), "'Coat' is the body"),
+        ("", "", fit(&["Coat", "Empty"], json!({})), "'Empty' is not a mesh"),
+        ("", "", fit(&["Coat"], json!({"distance": 1})), "unknown option 'distance' (max_influences, smooth_steps, overwrite)"),
+        ("", "", fit(&["Coat"], json!({"max_influences": 0})), "max_influences"),
+        ("", "", fit(&["Coat"], json!({"smooth_steps": 101})), "smooth_steps"),
+        ("", "", fit(&["Coat"], json!({"overwrite": 1})), "overwrite"),
+        ("mode(coat, 'EDIT')", "mode(coat, 'OBJECT')", base.clone(), "Object Mode"),
+        ("body.modifiers[0].object = None", "body.modifiers[0].object = r", base.clone(), "'Body' needs one armature, it has none"),
+        ("body.modifiers.new('B', 'ARMATURE').object = r2", "body.modifiers.remove(body.modifiers['B'])", base.clone(), "it has Rig, Rig2"),
+        ("coat.modifiers.new('B', 'ARMATURE').object = r2", "coat.modifiers.clear()", base.clone(), "'Coat' follows Rig2"),
+        ("coat.modifiers.new('Arm', 'ARMATURE').object = r\ncoat.modifiers['Arm'].show_viewport = coat.modifiers['Arm'].show_render = False", "coat.modifiers['Arm'].show_render = True", base.clone(), "Armature modifier 'Arm' of 'Coat' is off"),
+        ("coat.modifiers['Arm'].use_vertex_groups = False", "coat.modifiers['Arm'].use_vertex_groups = True", base.clone(), "Armature modifier 'Arm' of 'Coat' is off"),
+        ("coat.vertex_groups.new(name='M')\ncoat.modifiers['Arm'].vertex_group = 'M'", "coat.modifiers['Arm'].vertex_group = ''", base.clone(), "Armature modifier 'Arm' of 'Coat' is off"),
+        ("coat.modifiers.new('B', 'ARMATURE').object = r", "coat.modifiers.clear()", base.clone(), "'Coat' follows Rig, Rig"),
+        ("body.modifiers[0].show_viewport = body.modifiers[0].show_render = False", "body.modifiers[0].show_viewport = True", base.clone(), "Armature modifier 'Armature' of 'Body' is off"),
+        ("body.modifiers[0].use_vertex_groups = False", "body.modifiers[0].use_vertex_groups = True", base.clone(), "Armature modifier 'Armature' of 'Body' is off"),
+        ("body.modifiers[0].vertex_group = 'A'", "body.modifiers[0].vertex_group = ''", base.clone(), "Armature modifier 'Armature' of 'Body' is off"),
+        ("coat.parent, coat.parent_type, coat.parent_bone = r, 'BONE', 'A'\ncoat.matrix_parent_inverse = (r.pose.bones['A'].matrix @ Matrix.Translation((0, 1, 0))).inverted()", "coat.parent = None", base.clone(), "'Coat' is parented to a bone"),
+        ("mode(r, 'EDIT')\nr.data.edit_bones['C'].tail.z = 1000\nmode(r, 'OBJECT')\nr.pose.bones['C'].rotation_quaternion = (1, .04, 0, 0)", "r.pose.bones['C'].rotation_quaternion = (1, 0, 0, 0)", base.clone(), "'Rig' is posed (bone 'C')"),
+        ("r.data.bones['D'].bbone_segments = 4\nr.pose.bones['D'].bbone_curveoutx = .5", "r.pose.bones['D'].bbone_curveoutx = 0", base.clone(), "'Rig' is posed (bone 'D')"),
+        ("r.pose.bones['D'].bbone_rollout = .5", "r.pose.bones['D'].bbone_rollout = 0", base.clone(), "'Rig' is posed (bone 'D')"),
+        ("r.pose.bones['D'].bbone_scaleout = (2, 1, 1)", "r.pose.bones['D'].bbone_scaleout = (1, 1, 1)", base.clone(), "'Rig' is posed (bone 'D')"),
+        ("r.pose.bones['B'].location.x = .1", "r.data.pose_position = 'REST'", base.clone(), "'Rig' is posed (bone 'B')"),
+        ("for b in BONES: r.data.bones[b].use_deform = False", "for b in BONES: r.data.bones[b].use_deform = True", base.clone(), "no face of 'Body' has weights"),
+        ("add('Twin', coat.data)", "D.objects.remove(D.objects['Twin'])", base.clone(), "shares mesh"),
+        ("add('Twin', coat.data)", "D.objects['Twin'].data = coat.data.copy()", fit(&["Coat", "Twin"], json!({})), "shares mesh"),
+        ("D.objects['Twin'].data = coat.data", "D.objects['Twin'].data = coat.data.copy()", with(&["Coat", "Twin"], "shared_policy", json!("edit_shared")), "give each its own mesh"),
+        ("D.objects['Twin'].data = body.data", "D.objects['Twin'].data = coat.data.copy()", fit(&["Twin"], json!({})), "shares mesh"),
+        ("D.objects['Twin'].data = body.data", "D.objects['Twin'].data = coat.data.copy()", with(&["Twin"], "shared_policy", json!("edit_shared")), "give each its own mesh"),
+        ("coat.shape_key_add(name='Basis')\ncoat.shape_key_add(name='Fat').value = 1", "coat.data.shape_keys.key_blocks['Fat'].value = 0", base.clone(), "'Coat' shows shape key 'Fat'"),
+        ("body.shape_key_add(name='Basis')\nbody.shape_key_add(name='Fat').value = 1", "body.data.shape_keys.key_blocks['Fat'].mute = True", base.clone(), "'Body' shows shape key 'Fat'"),
+        ("coat.active_shape_key_index = 1\ncoat.show_only_shape_key = True", "coat.active_shape_key_index = 0", base.clone(), "'Coat' shows shape key 'Fat'"),
+        ("coat.modifiers.new('Half', 'MIRROR')", "coat.modifiers.clear()", base.clone(), "modifier 'Half' of 'Coat'"),
+        ("coat.location.y = 2", "coat.location.y = 0", base.clone(), "'Coat' is not on 'Body'"),
+        ("coat.scale.z = 0", "coat.scale.z = -1", base.clone(), "scale of 'Coat'"),
+        ("coat.data.vertices[3].co.x = math.nan", "coat.data.vertices[3].co.x = 0", base.clone(), "'Coat' has coordinates that are no numbers"),
+        ("coat.vertex_groups.new(name='C').add([1, 2], .5, 'REPLACE')", "coat.vertex_groups['C'].remove([1, 2])", base.clone(), "'Coat' already has bone weights on 2 vertices"),
+        ("coat.vertex_groups.new(name='A').lock_weight = True", "coat.vertex_groups['A'].name = 'F'", base.clone(), "locked vertex group 'A'"),
+        ("coat.vertex_groups['C'].add([1], .5, 'REPLACE')\ncoat.vertex_groups['C'].lock_weight = True", "coat.vertex_groups['C'].lock_weight = False", fit(&["Coat"], json!({"overwrite": true})), "locked vertex group 'C'"),
+        (linked.as_str(), "coat.make_local()\ncoat.data.make_local()", fit(&["Coat"], json!({"overwrite": true})), "'Coat' is linked"),
+    ];
+    let mut checks = Checks::default();
+    let names = "body, coat, r, r2 = (D.objects[n] for n in ('Body', 'Coat', 'Rig', 'Rig2'))";
+    let see = "C.view_layer.update()\nprint('SEE', digest())";
+    for (fault, cure, args, needle) in cases {
+        let before = cloth(&mut mcp, &format!("{names}\n{fault}\n{see}"));
+        let bad = mcp.call("object", args.clone());
+        let after = cloth(&mut mcp, see);
+        // The twin keeps the arguments, unless they are the fault.
+        cloth(&mut mcp, &format!("{names}\n{cure}\n{see}"));
+        let mut twin = if fault.is_empty() { base.clone() } else { args };
+        twin["dry_run"] = json!(true);
+        let good = mcp.call("object", twin);
+        checks.add(
+            needle,
+            bad.error && bad.text.contains(needle) && after == before && !good.error,
+            format!("{}\n{before} {after}\ntwin: {}", bad.text, good.text),
+        );
+    }
+
+    // A result that is not valid is never written.
+    let broken = "import numpy\nreal = numpy.bincount\nnumpy.bincount = lambda *a, **k: real(*a, **k) * math.nan";
+    let before = cloth(&mut mcp, &format!("{broken}\n{see}"));
+    let bad = mcp.call("object", fit(&["Coat"], json!({"overwrite": true})));
+    let refused = bad.error && bad.text.contains("not valid") && cloth(&mut mcp, see) == before;
+    checks.add("invalid result", refused, bad.text);
+    checks.finish("TRANSFER_REFUSALS");
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+/// A dry run writes nothing, a call is one undo step, and an atomic batch
+/// that fails later takes the transfer back.
+#[test]
+#[ignore = "needs Blender installed"]
+fn transfer_weights_is_one_undo_step_and_has_a_dry_run() {
+    let mut mcp = cloth_scene("ramp", "add('Twin', tube('Coat', .12).data)");
+    let see = "print('SEE', digest())";
+    let before = cloth(&mut mcp, see);
+    let revision = |m: &mut Mcp| m.ok("file", json!({})).data["revision"].clone();
+    let mut args = fit(&["Coat"], json!({}));
+    args["shared_policy"] = json!("make_single_user");
+    args["dry_run"] = json!(true);
+    let first = revision(&mut mcp);
+    let planned = mcp.ok("object", args.clone());
+    assert!(planned.text.starts_with("Dry run"), "{}", planned.text);
+    assert_eq!(revision(&mut mcp), first);
+    assert_eq!(cloth(&mut mcp, see), before);
+
+    args["dry_run"] = json!(false);
+    let step = json!({"op": "object", "args": args});
+    let bad = json!({"op": "object", "args": {"action": "delete", "objects": ["Nobody"]}});
+    let failed = mcp.call("batch", json!({"atomic": true, "steps": [step, bad]}));
+    assert!(failed.error, "{}", failed.text);
+    assert_eq!(cloth(&mut mcp, see), before);
+
+    let done = mcp.ok("batch", json!({"atomic": true, "steps": [step]}));
+    assert!(done.text.contains("its own mesh"), "{}", done.text);
+    let seen = "print('SEE', valid('Coat', 4), W('Twin')[0], len(D.objects['Twin'].modifiers))";
+    assert_eq!(cloth(&mut mcp, seen), "True {} 0");
+    // The script that looked made an undo step of its own.
+    mcp.ok("undo", json!({"steps": 2}));
+    assert_eq!(cloth(&mut mcp, see), before);
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+/// A cancel ends the call as cancelled and leaves every garment as it was,
+/// whether its exception arrives or only its flag, also at the very end.
+#[test]
+#[ignore = "needs Blender installed"]
+fn a_cancel_stops_transfer_weights() {
+    let dir = TestDir::new("cloth_cancel");
+    let held = dir.0.join("held");
+    let mut mcp = cloth_scene("ramp", "tube('One', .12)\ntube('Two', .12)");
+    // A search that waits for the cancel at the second garment, and a garment
+    // that does so when all weights are written.
+    let arm = format!(
+        "held = {}\n{}",
+        json!(held),
+        r#"
+import mathutils.bvhtree as bvh, os, time
+real = bvh.BVHTree
+def hold():
+    if how in ('unasked', 'writing'):
+        raise KeyboardInterrupt
+    os.mkdir(held)
+    try:
+        while True:
+            time.sleep(0.001)
+    except KeyboardInterrupt:
+        if how == 'raised':
+            raise
+class Slow:
+    def FromPolygons(*args, **kw):
+        bvh.BVHTree = real
+        tree, calls = real.FromPolygons(*args, **kw), [0]
+        def find_nearest(p):
+            calls[0] += 1
+            if calls[0] == 400:
+                hold()
+            return tree.find_nearest(p)
+        Slow.find_nearest = staticmethod(find_nearest)
+        return Slow
+get = bpy.types.bpy_struct.__getattribute__
+def hook(self, a):
+    if a == 'modifiers' and get(self, 'name') == 'Two' and len(D.objects['One'].vertex_groups):
+        del bpy.types.Object.__getattribute__
+        hold()
+    return get(self, a)
+if how in ('writing', 'written'):
+    bpy.types.Object.__getattribute__ = hook
+else:
+    bvh.BVHTree = Slow
+"#
+    );
+    let see = "print('SEE', digest())";
+    let before = cloth(&mut mcp, see);
+    for (how, dry_run) in [
+        ("raised", false),
+        ("lost", false),
+        ("lost", true),
+        ("unasked", false),
+        ("unasked", true),
+        ("writing", false),
+        ("written", false),
+    ] {
+        let case = format!("{how}, dry run {dry_run}");
+        let _ = std::fs::remove_dir(&held);
+        cloth(&mut mcp, &format!("how = '{how}'\n{arm}"));
+        let mut args = fit(&["One", "Two"], json!({}));
+        args["dry_run"] = json!(dry_run);
+        if matches!(how, "unasked" | "writing") {
+            let text = mcp.call("object", args).text;
+            assert!(text.starts_with("Cancelled: interrupted"), "{case}: {text}");
+        } else {
+            let id = mcp.next;
+            mcp.next += 1;
+            mcp.send(&json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "object", "arguments": args}
+            }));
+            let sent = Instant::now();
+            while !held.exists() {
+                let reply = mcp.replies.try_recv();
+                assert!(
+                    reply.is_err() && sent.elapsed() < Duration::from_secs(60),
+                    "{case}: not reached: {reply:?}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            mcp.send(&json!({
+                "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}
+            }));
+            // The client gets no reply to a call it cancelled: the history has it.
+            let seen = cloth(
+                &mut mcp,
+                "import sys\nbridge = next(m for n, m in sys.modules.items() if 'bmcp' in n and hasattr(m, 'clear_history'))\nprint('SEE', bridge.history()[0][1:3])",
+            );
+            assert_eq!(seen, "('object', 'cancelled')", "{case}");
+        }
+        assert_eq!(cloth(&mut mcp, see), before, "{case}");
+    }
+    mcp.ok("object", fit(&["One", "Two"], json!({})));
+    mcp.ok("session", json!({"action": "close"}));
+}
+
 /// Helpers for the rig check fixtures: rig() makes an armature (bones ending
 /// in ! do not deform), skin() a mesh of loose vertices with the given
 /// {group: weight} each, mask() limits its modifiers to a group each, con()
@@ -14007,7 +14449,7 @@ fn cloth_drape(mcp: &mut Mcp) {
         no_dry.error
             && no_dry
                 .text
-                .contains("dry_run is only for delete and swap_prototype"),
+                .contains("dry_run is only for delete, swap_prototype and transfer_weights"),
         "{}",
         no_dry.text
     );

@@ -849,18 +849,23 @@ fn origin(py: Python<'_>, a: &ObjectArgs, objs: &[Obj<'_>]) -> OpResult {
 
 /// What to do when an action would edit data other objects also use.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Shared {
+pub(super) enum Shared {
     Edit,
     Copy,
     Reject,
 }
 
 fn shared_policy(a: &ObjectArgs) -> Result<Shared, OpErr> {
-    let Some(p) = a.shared_policy.as_deref() else {
-        return Ok(Shared::Edit);
+    let given = a.shared_policy.as_deref().filter(|p| !p.trim().is_empty());
+    let Some(p) = given else {
+        // Weights for one garment should not move the others by surprise.
+        return Ok(match a.action {
+            ObjectAction::TransferWeights => Shared::Reject,
+            _ => Shared::Edit,
+        });
     };
     match p.trim().to_lowercase().replace([' ', '-'], "_").as_str() {
-        "" | "edit_shared" => Ok(Shared::Edit),
+        "edit_shared" => Ok(Shared::Edit),
         "make_single_user" => Ok(Shared::Copy),
         "reject" => Ok(Shared::Reject),
         other => Err(invalid(format!(
@@ -871,7 +876,7 @@ fn shared_policy(a: &ObjectArgs) -> Result<Shared, OpErr> {
 
 /// Applies the shared-data policy to objects whose data an action is about
 /// to edit. Returns a note per object that received its own copy.
-fn guard_shared(
+pub(super) fn guard_shared(
     py: Python<'_>,
     objs: &[Obj<'_>],
     policy: Shared,
@@ -929,7 +934,7 @@ fn guard_shared(
 }
 
 /// Prefixes the notes of guard_shared to a reply.
-fn with_notes(notes: Vec<String>, reply: OpResult) -> OpResult {
+pub(super) fn with_notes(notes: Vec<String>, reply: OpResult) -> OpResult {
     let mut reply = reply?;
     if !notes.is_empty() {
         reply.text = format!("{}\n{}", notes.join("\n"), reply.text);
@@ -1291,9 +1296,9 @@ fn drape(py: Python<'_>, a: &ObjectArgs, objs: &[Obj<'_>]) -> OpResult {
 pub fn run(py: Python<'_>, a: &ObjectArgs) -> OpResult {
     // Before anything runs: an action without a dry run must not run when one
     // was asked for.
-    if a.dry_run && !matches!(a.action, ObjectAction::Delete | ObjectAction::SwapPrototype) {
+    if a.dry_run && !a.action.has_dry_run() {
         return Err(invalid(format!(
-            "dry_run is only for delete and swap_prototype; {:?} has no dry run (use batch dry_run to check arguments)",
+            "dry_run is only for delete, swap_prototype and transfer_weights; {:?} has no dry run (use batch dry_run to check arguments)",
             a.action
         )));
     }
@@ -1627,5 +1632,6 @@ pub fn run(py: Python<'_>, a: &ObjectArgs) -> OpResult {
         ObjectAction::Proxy => crate::ops::object_admin::proxy(a, &objs),
         ObjectAction::SwapPrototype => crate::ops::swap::run(py, a, &objs),
         ObjectAction::Cloth => crate::ops::cloth::run(py, a, &objs),
+        ObjectAction::TransferWeights => crate::ops::weight_transfer::run(py, a, &objs, policy),
     }
 }
