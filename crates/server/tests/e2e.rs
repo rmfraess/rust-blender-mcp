@@ -1476,7 +1476,8 @@ fn check_objects_accept_names_and_globs() {
 
 /// Helpers for the rig check fixtures: rig() makes an armature (bones ending
 /// in ! do not deform), skin() a mesh of loose vertices with the given
-/// {group: weight} each, con() a constraint.
+/// {group: weight} each, mask() limits its modifiers to a group each, con()
+/// makes a constraint.
 const RIG_FIXTURE: &str = r#"
 import bmesh, bpy
 def add(name, data):
@@ -1503,6 +1504,11 @@ def skin(name, verts, *rigs):
             (o.vertex_groups.get(g) or o.vertex_groups.new(name=g)).add([i], w, 'REPLACE')
     for r in rigs:
         o.modifiers.new('Armature', 'ARMATURE').object = r
+    return o
+def mask(o, *names, invert=False):
+    for m, name in zip(o.modifiers, names):
+        o.vertex_groups.get(name) or o.vertex_groups.new(name=name)
+        m.vertex_group, m.invert_vertex_group = name, invert
     return o
 def con(owner, kind, name, **values):
     c = owner.constraints.new(kind)
@@ -1577,6 +1583,11 @@ con(b, 'COPY_LOCATION', 'ok_armature_itself', target=r)
 # Blender ignores the name on a target without bones or groups.
 con(b, 'COPY_LOCATION', 'ok_ignored', target=e, subtarget='Ghost')
 con(b, 'IK', 'ok_no_pole', target=e)
+# Blender makes targetless IK on purpose: moving the bone by hand solves it.
+con(b, 'IK', 'by_hand')
+con(b, 'IK', 'by_hand_pole', pole_target=r, pole_subtarget='A')
+con(b, 'IK', 'by_hand_bad_pole', pole_target=r, pole_subtarget='Ghost')
+con(b, 'IK', 'ik_bone', target=r, subtarget='Ghost')
 con(b, 'IK', 'ok_pole', target=e, pole_target=r, pole_subtarget='A')
 con(b, 'IK', 'pole', target=e, pole_target=r, pole_subtarget='Ghost')
 space = dict(target=e, space_object=r, space_subtarget='Ghost')
@@ -1607,6 +1618,8 @@ con(e, 'TRACK_TO', 'object')
         "ERROR Rig, bone 'B', constraint 'name' (COPY_LOCATION): no bone 'Ghost' in 'Rig'",
         "ERROR Rig, bone 'B', constraint 'name.001' (COPY_LOCATION): no vertex group 'Ghost' in 'Cloth'",
         "ERROR Rig, bone 'B', constraint 'name.002' (COPY_LOCATION): no vertex group 'Ghost' in 'Cage'",
+        "ERROR Rig, bone 'B', constraint 'by_hand_bad_pole' (IK): no target, which is only right if the chain is meant to be posed by hand; pole target: no bone 'Ghost' in 'Rig'",
+        "ERROR Rig, bone 'B', constraint 'ik_bone' (IK): no bone 'Ghost' in 'Rig'",
         "ERROR Rig, bone 'B', constraint 'pole' (IK): pole target: no bone 'Ghost' in 'Rig'",
         "ERROR Rig, bone 'B', constraint 'space' (COPY_ROTATION): custom space: no bone 'Ghost' in 'Rig'",
         "ERROR Rig, bone 'B', constraint 'space_object' (LIMIT_LOCATION): custom space: no object",
@@ -1615,6 +1628,8 @@ con(e, 'TRACK_TO', 'object')
         "ERROR Rig, bone 'B', constraint 'pivot' (PIVOT): no bone 'Ghost' in 'Rig'",
         "ERROR Rig, bone 'B', constraint 'untimed' (ACTION): no target",
         "ERROR Empty, constraint 'object' (TRACK_TO): no target",
+        "WARN  Rig, bone 'B', constraint 'by_hand' (IK): no target, which is only right if the chain is meant to be posed by hand",
+        "WARN  Rig, bone 'B', constraint 'by_hand_pole' (IK): no target, which is only right if the chain is meant to be posed by hand",
         "WARN  Empty, constraint 'muted' (TRACK_TO, muted): no target",
         "WARN  Empty, constraint 'idle' (TRACK_TO, influence 0): no target",
         "info  Cloth: weights not checked, no Armature modifier",
@@ -1622,26 +1637,32 @@ con(e, 'TRACK_TO', 'object')
     let (data, lines) = rig_check(&mut mcp, json!({}));
     assert_eq!(lines, expected);
     assert_eq!(
-        data["constraints"][13],
+        data["constraints"][15],
+        json!({"object": "Rig", "bone": "B", "constraint": "by_hand", "type": "IK",
+               "state": null, "severity": "warning",
+               "problems": ["no target, which is only right if the chain is meant to be posed by hand"]})
+    );
+    assert_eq!(
+        data["constraints"][17],
         json!({"object": "Empty", "bone": null, "constraint": "muted", "type": "TRACK_TO",
                "state": "muted", "severity": "warning", "problems": ["no target"]})
     );
     let totals = &data["totals"];
     assert_eq!(
         (&totals["constraints"], &totals["broken_constraints"]),
-        (&json!(35), &json!(15))
+        (&json!(39), &json!(19))
     );
     assert_eq!(
         (&totals["errors"], &totals["warnings"]),
-        (&json!(13), &json!(2))
+        (&json!(15), &json!(4))
     );
 
     // A short list keeps the errors and the totals, and says that it is short.
-    let (short, lines) = rig_check(&mut mcp, json!({"top": 13}));
-    assert_eq!(lines[..13], expected[..13]);
+    let (short, lines) = rig_check(&mut mcp, json!({"top": 15}));
+    assert_eq!(lines[..15], expected[..15]);
     assert_eq!(
-        lines[14],
-        "list shortened: shows 13 of 15 constraints; the totals count all"
+        lines[16],
+        "list shortened: shows 15 of 19 constraints; the totals count all"
     );
     assert_eq!(&short["totals"], totals);
     assert_eq!(short["shortened"], json!(["constraints"]));
@@ -1765,6 +1786,114 @@ skin('Hidden', [{}], r).hide_viewport = True
         assert_eq!(data["totals"]["vertices"], vertices);
         assert_eq!(data["read_as_base"], as_base);
     }
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+/// A vertex counts for the weight checks when a modifier's mask lets it act
+/// there, and only with the bones of the modifiers that do. The others are
+/// counted as left out.
+#[test]
+#[ignore = "needs Blender installed"]
+fn check_rig_reads_modifier_masks() {
+    let mut mcp = rig_scene(
+        r#"
+r, r2 = rig('Rig', 'A', 'B', 'C', 'D', 'E'), rig('Rig2', 'X')
+five = dict.fromkeys('ABCDE', .2)
+# Left out: no weight in the mask, 0 in it, or 1 when inverted.
+mask(skin('Clean', [{'A': 1, 'M': 1}, {}, {**five, 'M': 0}, {'A': 1, 'M': .001}], r), 'M')
+mask(skin('CleanInvert', [{'M': 1}, {'A': 1}, {'A': 1, 'M': .999}], r), 'M', invert=True)
+"#,
+    );
+    let out = mcp.ok("measure", json!({"action": "check", "profile": "rig"}));
+    assert!(
+        out.text.contains(
+            "2 skinned mesh(es) with 7 vertices, 3 of them left out by modifier masks\n  ok\n"
+        ),
+        "{}",
+        out.text
+    );
+    assert_eq!(
+        out.data["totals"],
+        json!({"objects": 4, "constraints": 0, "broken_constraints": 0, "meshes": 2,
+               "vertices": 7, "masked_out": 3, "unweighted": 0, "over_limit": 0,
+               "skipped_meshes": 0, "errors": 0, "warnings": 0})
+    );
+
+    // The same masks with faults in them, and masks that do not limit.
+    rig_exec(
+        &mut mcp,
+        r#"
+r, r2 = D.objects['Rig'], D.objects['Rig2']
+four = dict.fromkeys('ABCD', .2)
+five = {**four, 'E': .2}
+mask(skin('In', [{'M': 1}, {}, {'M': .001}, {**five, 'M': 1}, five], r), 'M')
+mask(skin('Invert', [{'M': 1}, {}, {'M': .999}, {'M': 0}], r), 'M', invert=True)
+# Blender ignores a mask that the mesh does not have, and one on a mesh without weights.
+for invert in (False, True):
+    gone = mask(skin('Gone', [{}, {'A': 1}], r), 'Ghost', invert=invert)
+    gone.vertex_groups.remove(gone.vertex_groups['Ghost'])
+    assert gone.modifiers[0].vertex_group == 'Ghost'
+mask(skin('NoWeights', [{}], r), 'M')
+# Rig acts inside M, Rig2 outside of it, both at .5.
+two = mask(skin('Two', [{'A': 1, 'M': 1}, {'X': 1}, {'X': 1, 'M': 1}, {'A': 1},
+                        {**four, 'X': 1, 'M': 1}, {**four, 'X': 1, 'M': .5}], r, r2), 'M', 'M')
+two.modifiers[1].invert_vertex_group = True
+# A modifier without a mask reaches every vertex, one that is off none.
+mask(skin('Half', [{}, {'X': 1}, {'A': 1}], r, r2), 'M')
+off = mask(skin('OffToo', [{'M': 1}, {'X': 1}], r, r2), 'M').modifiers[1]
+off.show_viewport = off.show_render = False
+mask(skin('AllOut', [{'A': 1}, {}], r), 'M')
+"#,
+        false,
+    );
+    let (data, lines) = rig_check(&mut mcp, json!({}));
+    assert_eq!(
+        lines,
+        [
+            "ERROR In: 2 of 5 vertices without deform weight (2 only in groups of no deform bone); vertices 0, 2",
+            "WARN  In: 1 of 5 vertices over 4 influences (up to 5); vertices 3",
+            "ERROR Invert: 3 of 4 vertices without deform weight (1 only in groups of no deform bone); vertices 1, 2, 3",
+            "ERROR Gone: 1 of 2 vertices without deform weight; vertices 0",
+            "ERROR Gone.001: 1 of 2 vertices without deform weight; vertices 0",
+            "ERROR NoWeights: 1 of 1 vertices without deform weight; vertices 0",
+            "ERROR Two: 2 of 6 vertices without deform weight (1 only in groups of no deform bone); vertices 2, 3",
+            "WARN  Two: 1 of 6 vertices over 4 influences (up to 5); vertices 5",
+            "ERROR Half: 2 of 3 vertices without deform weight; vertices 0, 2",
+            "ERROR OffToo: 1 of 2 vertices without deform weight (1 only in groups of no deform bone); vertices 0",
+            "info  AllOut: weights not checked, its Armature modifier mask leaves out every vertex",
+        ]
+    );
+    let left_out = data["meshes"].as_array().unwrap().iter();
+    assert_eq!(
+        left_out
+            .map(|m| m["masked_out"].as_u64())
+            .collect::<Vec<_>>(),
+        [Some(2), Some(1), None, None, None, None, None, Some(1)]
+    );
+    assert_eq!(data["totals"]["masked_out"], 7);
+
+    // The evaluated mesh, and the live weights of Edit Mode.
+    rig_exec(
+        &mut mcp,
+        r#"
+D.objects['In'].modifiers.new('Mirror', 'MIRROR').use_mirror_merge = False
+o = D.objects['Clean']
+mode(o, 'EDIT')
+bm = bpy.app.driver_namespace['bm'] = bmesh.from_edit_mesh(o.data)
+bm.verts.ensure_lookup_table()
+bm.verts[1][bm.verts.layers.deform.verify()][o.vertex_groups['M'].index] = 1
+"#,
+        false,
+    );
+    for (evaluated, sample) in [(false, json!([0, 2])), (true, json!([0, 2, 5, 7]))] {
+        let args = json!({"objects": ["In"], "evaluated": evaluated});
+        let mesh = &rig_check(&mut mcp, args).0["meshes"][0];
+        assert_eq!(mesh["unweighted_sample"], sample);
+        assert_eq!(mesh["masked_out"], if evaluated { 4 } else { 2 });
+    }
+    let (data, _) = rig_check(&mut mcp, json!({"objects": ["Clean"]}));
+    assert_eq!(data["meshes"][0]["unweighted_sample"], json!([1]));
+    assert_eq!(data["meshes"][0]["masked_out"], 1);
     mcp.ok("session", json!({"action": "close"}));
 }
 

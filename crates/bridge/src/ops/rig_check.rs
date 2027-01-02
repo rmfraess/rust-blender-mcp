@@ -9,27 +9,43 @@ use crate::ops::inventory::{check_cancel, depsgraph};
 use crate::px::{Obj, Px, bpy};
 use bmcp_proto::{CheckArgs, Reply};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PySet};
+use pyo3::types::{PyDict, PyList, PySet};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::ffi::CStr;
 
 /// The loop over every vertex. Weights are only reachable one by one, and
-/// bmesh in Python is the fastest way to them.
+/// bmesh in Python is the fastest way to them. Each modifier is its deform
+/// groups, its mask group and whether that is inverted. Like Blender, one acts
+/// unless the mask weight is 0, or 1 when inverted, and ignores its mask on a
+/// mesh without weights. Mask -1, inverted, acts everywhere.
 const SCAN: &CStr = cr#"
-def scan(bm, deform, limit, top):
+def scan(bm, modifiers, limit, top):
     layer = bm.verts.layers.deform.active
-    bare = other_only = over = most = 0
+    masked = layer is not None and any(mask >= 0 for _, mask, _ in modifiers)
+    known = deform = set().union(*(groups for groups, _, _ in modifiers))
+    by_acting = {}
+    out = bare = other_only = over = most = 0
     bare_at, over_at = [], []
     for i, v in enumerate(bm.verts):
         n = 0
         other = False
+        if masked:
+            weights = v[layer]
+            acting = tuple([weights.get(mask, 0) != invert for _, mask, invert in modifiers])
+            if True not in acting:
+                out += 1
+                continue
+            deform = by_acting.get(acting)
+            if deform is None:
+                deform = set().union(*(m[0] for m, on in zip(modifiers, acting) if on))
+                by_acting[acting] = deform
         if layer is not None:
             for group, weight in v[layer].items():
                 if weight > 0:
                     if group in deform:
                         n += 1
-                    else:
+                    elif group not in known:
                         other = True
         if n == 0:
             bare += 1
@@ -42,11 +58,30 @@ def scan(bm, deform, limit, top):
                 over_at.append(i)
         if n > most:
             most = n
-    return len(bm.verts), bare, other_only, bare_at, over, over_at, most
+    return len(bm.verts), out, bare, other_only, bare_at, over, over_at, most
 "#;
 
 /// What scan returns.
-type Weights = (usize, usize, usize, Vec<usize>, usize, Vec<usize>, usize);
+type Weights = (
+    usize,
+    usize,
+    usize,
+    usize,
+    Vec<usize>,
+    usize,
+    Vec<usize>,
+    usize,
+);
+
+/// Of an Armature modifier: its deform bones, its mask group ("" for none) and
+/// whether that is inverted.
+type Skin = (HashSet<String>, String, bool);
+
+/// Blender makes an IK constraint without a target on purpose
+/// (`pose.ik_add(with_targets=False)`), and one whose target was deleted looks
+/// the same.
+const NO_IK_TARGET: &str =
+    "no target, which is only right if the chain is meant to be posed by hand";
 
 /// The bones of an armature object. In Edit Mode `bones` still has those from
 /// before it.
@@ -94,7 +129,14 @@ fn problems(c: &Obj<'_>, kind: &str) -> PyResult<Vec<String>> {
     let timed = kind == "ACTION" && c.b("use_eval_time")?;
     // A pivot without a target turns around its own offset.
     if c.hasattr("target")? && kind != "PIVOT" && !timed && c.opt("target")?.is_none() {
-        out.push("no target".into());
+        out.push(
+            if kind == "IK" {
+                NO_IK_TARGET
+            } else {
+                "no target"
+            }
+            .into(),
+        );
     }
     let custom = c.string("owner_space")? == "CUSTOM" || c.string("target_space")? == "CUSTOM";
     if custom && c.opt("space_object")?.is_none() {
@@ -125,7 +167,7 @@ fn weights(
     py: Python<'_>,
     scan: &Obj<'_>,
     o: &Obj<'_>,
-    deform: &HashSet<String>,
+    skins: &[Skin],
     evaluated: bool,
     (limit, top): (usize, usize),
 ) -> PyResult<(Weights, bool)> {
@@ -135,11 +177,22 @@ fn weights(
         source = o.call_method1("evaluated_get", (depsgraph(py)?,))?;
     }
     let evaluated = source.b("is_evaluated")?;
-    let groups = PySet::empty(py)?;
-    for g in source.g("vertex_groups")?.each()? {
-        if deform.contains(&g.string("name")?) {
-            groups.add(g.i("index")?)?;
+    let modifiers = PyList::empty(py);
+    let all = source.g("vertex_groups")?.each()?;
+    for (bones, mask, invert) in skins {
+        let groups = PySet::empty(py)?;
+        // A mask that the mesh does not have limits nothing.
+        let mut mask_at = -1;
+        for g in &all {
+            let (name, index) = (g.string("name")?, g.i("index")?);
+            if bones.contains(&name) {
+                groups.add(index)?;
+            }
+            if name == *mask {
+                mask_at = index;
+            }
         }
+        modifiers.append((groups, mask_at, *invert || mask_at < 0))?;
     }
     // In Edit Mode the live weights are in Blender's own bmesh: never freed here.
     let data = o.g("data")?;
@@ -159,7 +212,7 @@ fn weights(
             let plain = kwargs!(py, "face_normals" => false, "vertex_normals" => false);
             bm.call_method("from_mesh", (mesh,), Some(&plain))?;
         }
-        scan.call1((&bm, groups, limit, top))?.extract()
+        scan.call1((&bm, modifiers, limit, top))?.extract()
     })();
     // Both run whatever failed before them.
     let freed = (!editing).then(|| bm.call_method0("free")).transpose();
@@ -209,8 +262,8 @@ pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
     // Each row with its line of text.
     let (mut broken, mut modifiers) = (Vec::new(), Vec::new());
     let (mut meshes, mut skipped, mut as_base) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut constraints, mut parked, mut checked) = (0, 0, 0);
-    let (mut vertices, mut unweighted, mut over_limit) = (0, 0, 0);
+    let (mut constraints, mut mild, mut checked) = (0, 0, 0);
+    let (mut vertices, mut masked_out, mut unweighted, mut over_limit) = (0, 0, 0, 0);
     let (mut bare_meshes, mut over_meshes) = (0, 0);
     for o in &objects {
         let name = o.string("name")?;
@@ -234,18 +287,19 @@ pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
                 } else {
                     (c.f("influence")? == 0.0).then_some("influence 0")
                 };
-                parked += usize::from(state.is_some());
+                let warning = state.is_some() || problems == [NO_IK_TARGET];
+                mild += usize::from(warning);
                 let constraint = c.string("name")?;
                 let line = format!(
                     "{} {name}, {}constraint '{constraint}' ({kind}{}): {}",
-                    if state.is_some() { "WARN " } else { "ERROR" },
+                    if warning { "WARN " } else { "ERROR" },
                     bone.as_ref()
                         .map(|b| format!("bone '{b}', "))
                         .unwrap_or_default(),
                     state.map(|s| format!(", {s}")).unwrap_or_default(),
                     problems.join("; ")
                 );
-                let severity = if state.is_some() { "warning" } else { "error" };
+                let severity = if warning { "warning" } else { "error" };
                 broken.push((
                     line,
                     json!({"object": name, "bone": bone, "constraint": constraint, "type": kind,
@@ -257,7 +311,7 @@ pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
         if o.string("type")? != "MESH" {
             continue;
         }
-        let (mut rigs, mut deform) = (Vec::new(), HashSet::new());
+        let (mut rigs, mut skins) = (Vec::new(), Vec::new());
         let mut reason = match o.opt("parent")? {
             Some(p) if o.string("parent_type")? == "BONE" => format!(
                 "parented to bone '{}' of '{}'",
@@ -279,11 +333,14 @@ pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
                         continue;
                     }
                     rigs.push(rig.string("name")?);
+                    let mut deform = HashSet::new();
                     for b in bones(&rig)?.each()? {
                         if b.b("use_deform")? {
                             deform.insert(b.string("name")?);
                         }
                     }
+                    let invert = m.b("invert_vertex_group")?;
+                    skins.push((deform, m.string("vertex_group")?, invert));
                 }
                 gone => {
                     // An object gone from its library is an empty without data.
@@ -304,8 +361,8 @@ pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
             skipped.push(skip(&name, &reason));
             continue;
         }
-        let (w, read_evaluated) = weights(py, &scan, o, &deform, evaluated, (limit, top))?;
-        let (verts, bare, other_only, bare_at, over, over_at, most) = w;
+        let (w, read_evaluated) = weights(py, &scan, o, &skins, evaluated, (limit, top))?;
+        let (verts, out, bare, other_only, bare_at, over, over_at, most) = w;
         if evaluated && !read_evaluated {
             as_base.push((
                 format!(
@@ -318,8 +375,14 @@ pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
             skipped.push(skip(&name, "no vertices"));
             continue;
         }
+        if out == verts {
+            let reason = "its Armature modifier mask leaves out every vertex";
+            skipped.push(skip(&name, reason));
+            continue;
+        }
         checked += 1;
         vertices += verts;
+        masked_out += out;
         unweighted += bare;
         over_limit += over;
         let mut lines = Vec::new();
@@ -343,28 +406,34 @@ pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
             ));
         }
         if !lines.is_empty() {
-            meshes.push((
-                lines.join("\n  "),
-                json!({"object": name, "armatures": rigs, "vertices": verts,
+            let mut row = json!({"object": name, "armatures": rigs, "vertices": verts,
                        "unweighted": bare, "unweighted_in_other_groups": other_only,
                        "unweighted_sample": bare_at, "over_limit": over,
-                       "over_limit_sample": over_at, "most_influences": most}),
-            ));
+                       "over_limit_sample": over_at, "most_influences": most});
+            if out > 0 {
+                row["masked_out"] = json!(out);
+            }
+            meshes.push((lines.join("\n  "), row));
         }
     }
     // A cancel whose exception got lost in the last scan.
     check_cancel(0, 1)?;
 
-    let errors = broken.len() - parked + bare_meshes;
-    let warnings = parked + modifiers.len() + over_meshes;
-    let totals = json!({
+    let errors = broken.len() - mild + bare_meshes;
+    let warnings = mild + modifiers.len() + over_meshes;
+    let mut totals = json!({
         "objects": objects.len(), "constraints": constraints, "broken_constraints": broken.len(),
         "meshes": checked, "vertices": vertices, "unweighted": unweighted,
         "over_limit": over_limit, "skipped_meshes": skipped.len(),
         "errors": errors, "warnings": warnings,
     });
+    let mut left_out = String::new();
+    if masked_out > 0 {
+        totals["masked_out"] = json!(masked_out);
+        left_out = format!(", {masked_out} of them left out by modifier masks");
+    }
     let mut out = format!(
-        "Rig check of {} object(s), {} mesh, at most {limit} influences: {constraints} constraint(s), {checked} skinned mesh(es) with {vertices} vertices\n",
+        "Rig check of {} object(s), {} mesh, at most {limit} influences: {constraints} constraint(s), {checked} skinned mesh(es) with {vertices} vertices{left_out}\n",
         objects.len(),
         if evaluated { "evaluated" } else { "base" },
     );
